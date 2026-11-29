@@ -7,6 +7,8 @@ output).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
 - ACT003 no longer reports `to_pandas()` / `to_numpy()` on pandas-on-Spark data with a small constant row count (`ps.range(10)`) or built from driver data (`ps.DataFrame({..})`, `ps.Series([..])`, `ps.from_pandas(pdf)`); `spark.range` now also reads `start=` / `end=` / `step=`.
 - Config rules (CFG*, STM011, PDS005, ...) now read keys and values built from constants with `+` or f-strings (`PKG + ".HDFSBackedStateStoreProvider"`, `f"{PREFIX}.enabled"`).
 - IOD006 now reads the table of a `format("jdbc")` write from its `dbtable` option, and JDBC appends in a loop get their own message (connections and insert batches, not small files).
