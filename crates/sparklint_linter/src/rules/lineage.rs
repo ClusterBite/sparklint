@@ -13,8 +13,6 @@ use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use sparklint_semantic::call_run::RunKind;
-use sparklint_semantic::transform;
-use sparklint_semantic::udf_refs::UdfRefs;
 use sparklint_semantic::{BindingId, BindingKind, MODULE_SCOPE, SemanticModel, Ty};
 
 use super::Rule;
@@ -130,77 +128,6 @@ impl CountPolicy {
 }
 
 // ------------------------------------------------------------------ PRF006
-
-/// Whether the plan behind `e` contains an expensive node (join, aggregation,
-/// window, sort, UDF, or a JDBC/CSV/JSON source).
-pub fn lineage_expensive(ch: &Checker, e: &Expr, depth: u32) -> bool {
-    if depth > 6 {
-        return false;
-    }
-    let mut cur = e;
-    loop {
-        if let Some((c, recv, m)) = method_call(cur) {
-            let rt = ch.model.ty_of(recv);
-            if matches!(rt.ty, Ty::DataFrame | Ty::GroupedData)
-                && transform::row(rt.ty, m).is_some_and(|r| r.expensive())
-            {
-                return true;
-            }
-            if rt.ty.is_session()
-                && m == "sql"
-                && ch.model.sql_query(c).is_some_and(|q| q.is_expensive())
-            {
-                return true;
-            }
-            if matches!(rt.ty, Ty::DataFrameReader)
-                && (transform::COSTLY_FORMATS.contains(&m)
-                    || (m == "format"
-                        && c.arguments
-                            .args
-                            .first()
-                            .and_then(|a| ch.model.const_str(a))
-                            .is_some_and(transform::costly_format)))
-            {
-                return true;
-            }
-            // A Python UDF or a window (`.over(w)`) in the arguments.
-            if UdfRefs::of_call(ch.model, cur).any() {
-                return true;
-            }
-            let mut hit = false;
-            for a in c
-                .arguments
-                .args
-                .iter()
-                .chain(c.arguments.keywords.iter().map(|k| &k.value))
-            {
-                walk_exprs(a, &mut |x| {
-                    if let Some((_, _, "over")) = method_call(x) {
-                        hit = true;
-                    }
-                });
-            }
-            if hit {
-                return true;
-            }
-            cur = recv;
-            continue;
-        }
-        match cur {
-            Expr::Attribute(a) => cur = &a.value,
-            Expr::Subscript(s) => cur = &s.value,
-            Expr::Name(n) => {
-                return ch.model.reaching(n).iter().any(|b| {
-                    let b = ch.model.binding(*b);
-                    b.value.is_some_and(|v| {
-                        v.range() != cur.range() && lineage_expensive(ch, v, depth + 1)
-                    })
-                });
-            }
-            _ => return false,
-        }
-    }
-}
 
 /// One action/write/cache reached from a binding: the use site that ends the
 /// chain, its branch path and its loop weight.
@@ -341,7 +268,7 @@ pub fn finish_recomputed_lineage(ch: &mut Checker) {
         if child_carries {
             continue;
         }
-        if !lineage_expensive(counter.ch, value, 0) {
+        if !counter.ch.model.upstream_expensive(value) {
             continue;
         }
         let name = binding.name.clone();

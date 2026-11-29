@@ -1,3 +1,5 @@
+import os
+
 from pyspark.sql import SparkSession
 
 spark = SparkSession.builder.getOrCreate()
@@ -9,8 +11,8 @@ w = src.writeStream.trigger(processingTime="0 seconds", once=True)  # expect: ST
 w2 = src.writeStream.trigger("10 seconds", once=True)  # expect: STM002
 q = w.option("checkpointLocation", "/c").toTable("t")
 
-# Not reported: once=False, availableNow, a non-literal flag.
+# Not reported: once=False, availableNow, a flag that is not a constant.
 ok1 = src.writeStream.trigger(once=False)
 ok2 = src.writeStream.trigger(availableNow=True)
-FLAG = True
+FLAG = os.environ.get("ONCE") == "1"
 ok3 = src.writeStream.trigger(once=FLAG)

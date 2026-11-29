@@ -68,8 +68,8 @@ pub struct ConfigFile {
     pub distinct_aggregates_min: Option<u32>,
     /// IOD020: report `ZORDER BY` with more than this many columns (0 disables).
     pub zorder_max_columns: Option<u32>,
-    /// ACT005 / IOD006: loops over a literal / constant iterable of at most this many
-    /// items are info, not warning.
+    /// ACT005 / IOD006 / PRF001 / PRF002: loops over a literal / constant iterable of
+    /// at most this many items are info, not warning.
     pub driver_loop_small_max: Option<u32>,
     /// CFG007: report autoBroadcastJoinThreshold at or above this size (`"1g"`,
     /// `"512m"`, bytes; `"0"` disables).
@@ -213,8 +213,8 @@ pub struct LinterSettings {
     pub zorder_max_columns: u32,
     /// CFG007 threshold in bytes (0 = off).
     pub broadcast_threshold_max: u64,
-    /// ACT005 / IOD006: literal / constant loop iterables up to this size are info
-    /// (the shared loop verdict, `LoopCharacter::iterable().small(..)`).
+    /// ACT005 / IOD006 / PRF001 / PRF002: literal / constant loop iterables up to this
+    /// size are info (the shared loop verdict, `Repetition::small(..)`).
     pub driver_loop_small_max: u32,
     pub functions_aliases: Vec<String>,
     pub types_aliases: Vec<String>,

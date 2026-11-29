@@ -10,7 +10,7 @@ use sparklint_semantic::{Hops, Ty, call_arg};
 
 use super::Rule;
 use super::helpers::*;
-use super::io_settings::{IoSettings, SaveMode};
+use super::io_settings::{AddressKind, IoSettings, SaveMode};
 use super::msg::Msg;
 use crate::checker::Checker;
 use crate::diagnostic::{Edit, Fix, Severity};
@@ -29,7 +29,9 @@ pub const RULES: &[Rule] = &[
         IOD004_OVERWRITE,
         IOD004_LAYOUT,
     ]),
-    Rule::new("IOD006").call(write_in_loop).msgs(&[IOD006]),
+    Rule::new("IOD006")
+        .call(write_in_loop)
+        .msgs(&[IOD006, IOD006_JDBC]),
 ];
 
 const PRF010: Msg = Msg::new(
@@ -71,6 +73,12 @@ const IOD006: Msg = Msg::new(
     "Append to the same target {target} inside a loop: one commit and a new set of small files per iteration.",
 )
 .help("Build the per-iteration frames, union them (reduce(DataFrame.unionByName, frames)) and write once, or compute all iterations in one set-based query.");
+const IOD006_JDBC: Msg = Msg::new(
+    "IOD006",
+    "append-in-loop-jdbc",
+    "Append to the same JDBC table {target} inside a loop: one write job, a new set of database connections and separate insert batches per iteration.",
+)
+.help("Build the per-iteration frames, union them (reduce(DataFrame.unionByName, frames)) and write once, so the rows go out in one job with one set of connections.");
 
 /// One DataFrame method call below the writer: (method, its transformation row, call,
 /// call expr, receiver, whether it is in the same expression as the write).
@@ -426,7 +434,8 @@ pub fn write_in_loop(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
     if w.write_mode() != SaveMode::Append {
         return;
     }
-    let Some(target) = w.target() else {
+    let address = w.address();
+    let Some(target) = address.expr else {
         return;
     };
     // Only one target per iteration: a target derived from the loop variable is
@@ -435,10 +444,15 @@ pub fn write_in_loop(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
         return;
     }
     let small_literal = inner
-        .iterable(&ch.source.text)
+        .repetition()
         .small(ch.settings.driver_loop_small_max as usize);
     let target = ch.slice(target.range());
-    let mut d = msg!(IOD006, method_range(expr), target).with_site(expr.range());
+    let m = if address.kind == AddressKind::JdbcTable {
+        IOD006_JDBC
+    } else {
+        IOD006
+    };
+    let mut d = msg!(m, method_range(expr), target).with_site(expr.range());
     if small_literal {
         d = d.with_severity(Severity::Info);
     }

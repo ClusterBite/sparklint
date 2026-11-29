@@ -4,9 +4,11 @@
 //! IOD020 zorder-many-columns.
 
 use ruff_python_ast::{self as ast, Expr};
+use ruff_text_size::Ranged;
 use sparklint_semantic::call_run::{RunKind, run_of_ty};
-use sparklint_semantic::transform;
-use sparklint_semantic::{Hops, Ty, call_arg, int_literal, str_literal};
+use sparklint_semantic::columns::column_args;
+use sparklint_semantic::{Hops, Ty, call_arg, str_literal};
+use sparklint_semantic::{literal, transform};
 
 use super::Rule;
 use super::conf::{Conf, Finding, Setting};
@@ -193,7 +195,7 @@ pub fn read_schema_inference(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
     // `spark.read.json(sc.parallelize(['{"a": 1}']))`: inference over an RDD that fits the
     // driver (a few literal strings, a literal frame's `.rdd`) costs nothing (tests,
     // examples).
-    if io.target().is_some_and(|t| small_rdd(ch, t)) {
+    if io.address().expr.is_some_and(|t| small_rdd(ch, t)) {
         return;
     }
     if streaming && FILE_FORMATS.contains(&format.as_str()) && format != "text" {
@@ -277,10 +279,7 @@ pub fn unsplittable_compressed_read(ch: &mut Checker, _c: &ast::ExprCall, expr: 
         return;
     };
     let format = match io.format() {
-        Some("cloudfiles") => io
-            .option("cloudfiles.format")
-            .and_then(str_literal)
-            .map(str::to_ascii_lowercase),
+        Some("cloudfiles") => io.text("cloudfiles.format").map(|f| f.to_ascii_lowercase()),
         f => f.map(str::to_string),
     };
     let Some(format) = format.filter(|f| matches!(f.as_str(), "csv" | "json" | "text")) else {
@@ -291,20 +290,16 @@ pub fn unsplittable_compressed_read(ch: &mut Checker, _c: &ast::ExprCall, expr: 
     if io.flag("multiline") == Some(true) || io.flag("wholetext") == Some(true) {
         return;
     }
-    // The path argument (`paths=` for a batch `text` read) or a `path` option.
-    let Some(arg) = io.target() else {
-        return;
-    };
-    let paths: Vec<&Expr> = match arg {
-        Expr::List(l) => l.elts.iter().collect(),
-        Expr::Tuple(t) => t.elts.iter().collect(),
-        e => vec![e],
-    };
-    let Some((path, codec)) = paths
-        .iter()
-        .filter_map(|p| ch.model.resolve_text(p))
-        .find_map(|t| unsplittable_codec(&t).map(|c| (t, c)))
-    else {
+    // The paths read (the path argument, `paths=` for a batch `text` read, a list of
+    // them, or a `path` option): the exact text, else the extension an f-string ends
+    // with (`f"/raw/{day}.csv.gz"`, shown as written).
+    let Some((path, codec)) = io.address().paths().iter().find_map(|p| {
+        let (text, shown) = match ch.model.exact_text(p) {
+            Some(t) => (t.clone(), t),
+            None => (literal::fixed_tail(p)?, ch.slice(p.range()).to_string()),
+        };
+        unsplittable_codec(&text).map(|c| (shown, c))
+    }) else {
         return;
     };
     let chars: Vec<char> = path.chars().collect();
@@ -482,19 +477,6 @@ fn small_record_cap(v: &str) -> Option<i64> {
     (n > 0 && n < MAX_RECORDS_LOW).then_some(n)
 }
 
-/// Text of an option value: a literal (int or string) or a name bound once to one.
-fn option_value_text(ch: &Checker, e: &Expr) -> Option<String> {
-    let lit = |e: &Expr| {
-        int_literal(e)
-            .map(|n| n.to_string())
-            .or_else(|| str_literal(e).map(str::to_string))
-    };
-    if let Some(t) = lit(e) {
-        return Some(t);
-    }
-    lit(ch.model.value_of(e, Hops::DEFAULT))
-}
-
 const MAX_RECORDS_HELP: &str = "Remove the cap and let file size follow the data (Delta: optimized writes / OPTIMIZE, or delta.targetFileSize). Keep a cap only for very wide rows or a downstream reader with a hard row limit, sized in the millions.";
 
 /// `spark.sql.files.maxRecordsPerFile` set to a small row count: every task's output
@@ -525,7 +507,7 @@ pub fn small_max_records_per_file(ch: &mut Checker, _c: &ast::ExprCall, expr: &E
     };
     let Some(n) = io
         .option("maxrecordsperfile")
-        .and_then(|e| option_value_text(ch, e))
+        .and_then(|e| ch.model.option_text(e))
         .and_then(|v| small_record_cap(&v))
     else {
         return;
@@ -560,8 +542,9 @@ pub fn zorder_many_columns(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     ch.report(msg!(IOD020, method_range(expr), what, n).with_severity(Severity::Info));
 }
 
-/// Column count of `<DeltaTable>.optimize()[.where(..)].executeZOrderBy(cols...)`;
-/// `None` when it is another call or the count is unknown (`*cols`, a variable list).
+/// Column count of `<DeltaTable>.optimize()[.where(..)].executeZOrderBy(cols...)`
+/// (arguments unpacked by [`column_args`], lists counted by `values`, also through
+/// names and `*cols`); `None` when it is another call or the count is not exact.
 fn delta_zorder_columns(ch: &Checker, c: &ast::ExprCall) -> Option<usize> {
     let Expr::Attribute(a) = &*c.func else {
         return None;
@@ -586,19 +569,29 @@ fn delta_zorder_columns(ch: &Checker, c: &ast::ExprCall) -> Option<usize> {
     if !c.arguments.keywords.is_empty() {
         return None;
     }
+    // A column name (a string, or a variable holding one) is one column; any other
+    // argument holds as many as `values` counts (`cols = ["a", "b"]`, `*cols`).
+    let count = |e: &Expr| -> Option<usize> {
+        if str_literal(e).is_some() || ch.model.ty_of(e).ty == Ty::Str {
+            return Some(1);
+        }
+        let n = ch.model.item_count(e, Hops::DEFAULT).exact()?;
+        usize::try_from(n).ok()
+    };
+    let args = &c.arguments.args;
+    let cols = column_args(args.iter());
     let mut n = 0;
-    for arg in c.arguments.args.iter() {
-        n += match arg {
-            Expr::List(l) if l.elts.iter().all(|e| !e.is_starred_expr()) => l.elts.len(),
-            Expr::Tuple(t) if t.elts.iter().all(|e| !e.is_starred_expr()) => t.elts.len(),
-            Expr::List(_) | Expr::Tuple(_) | Expr::Starred(_) => return None,
-            e if str_literal(e).is_some() => 1,
-            // A column name in a variable: one column unless it is a list.
-            e => match ch.model.ty_of(e).ty {
-                Ty::Str => 1,
-                _ => return None,
-            },
-        };
+    if cols.unknown {
+        for a in args.iter() {
+            if let Expr::Starred(s) = a
+                && !matches!(&*s.value, Expr::List(_) | Expr::Tuple(_))
+            {
+                n += ch.model.item_count(&s.value, Hops::DEFAULT).exact()? as usize;
+            }
+        }
+    }
+    for e in cols.exprs {
+        n += count(e)?;
     }
     Some(n)
 }

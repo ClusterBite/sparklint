@@ -345,8 +345,8 @@ fn select_explode_outputs(ch: &Checker, c: &ast::ExprCall) -> Option<Vec<String>
         // `F.explode(x).alias("n")` / `.alias("p", "c")`
         if let Some((ac, _, "alias" | "name" | "as_")) = method_call(a) {
             for n in &ac.arguments.args {
-                if let Some(s) = str_literal(n) {
-                    out.push(s.to_string());
+                if let Some(s) = ch.model.exact_text(n) {
+                    out.push(s);
                 }
             }
         } else {
@@ -405,14 +405,18 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
             let (cc, r, mm) = (sc.call, sc.receiver, sc.method);
             match mm {
                 "withColumn" => {
-                    let name = cc.arguments.args.first().and_then(str_literal);
+                    let name = cc
+                        .arguments
+                        .args
+                        .first()
+                        .and_then(|a| ch.model.exact_text(a));
                     let (Some(n), Some(v)) = (name, cc.arguments.args.get(1)) else {
                         return; // a column we cannot name could be the filter's
                     };
                     if is_explode_call(ch, v) {
-                        break (method_range(e), vec![n.to_string()]);
+                        break (method_range(e), vec![n]);
                     }
-                    later.push((n.to_string(), v));
+                    later.push((n, v));
                 }
                 "select" => {
                     if let Some(outs) = select_explode_outputs(ch, cc) {
@@ -1084,7 +1088,7 @@ pub fn forced_nested_loop_join_hint(ch: &mut Checker, c: &ast::ExprCall, expr: &
     };
     let what = match sc.method {
         "hint" if sc.is_dataframe() => {
-            let Some(name) = sc.arg(0, "name").and_then(|a| ch.model.resolve_text(a)) else {
+            let Some(name) = sc.arg(0, "name").and_then(|a| ch.model.exact_text(a)) else {
                 return;
             };
             if !name.trim().eq_ignore_ascii_case(NL_HINT) {
@@ -1155,7 +1159,7 @@ fn reaches_sink(ch: &Checker, b: BindingId, seen: &mut FxHashSet<BindingId>) -> 
                     .value
                     .and_then(method_call)
                     .is_some_and(|(_, _, m)| {
-                        matches!(m, "select" | "selectExpr" | "agg" | "groupBy")
+                        transform::frame_row(m).is_some_and(|r| r.prunes_columns())
                     });
                 if !pruned && reaches_sink(ch, *d, seen) {
                     return true;

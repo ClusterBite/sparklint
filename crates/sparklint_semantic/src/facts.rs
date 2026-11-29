@@ -15,6 +15,8 @@
 use std::hash::{Hash, Hasher};
 
 use ruff_text_size::TextRange;
+#[cfg(test)]
+use ruff_text_size::TextSize;
 
 use crate::types::Ty;
 
@@ -66,8 +68,9 @@ pub enum Step {
     /// The second item of each pair: `rdd.values()`, `rdd.map(lambda kv: kv[1])`.
     Values,
     // ---- WindowSpec -> WindowSpec
-    /// `partitionBy(<at least one key>)`.
-    PartitionBy,
+    /// `partitionBy(<at least one key>)`; `call` = the call's range (its arguments are
+    /// the keys: [`crate::SemanticModel::window_keys`]).
+    PartitionBy { call: TextRange },
     /// `orderBy(..)`.
     OrderBy,
     /// `rowsBetween` / `rangeBetween`; `growing` = starts unbounded preceding and
@@ -77,7 +80,10 @@ pub enum Step {
 
 impl Step {
     fn is_window(&self) -> bool {
-        matches!(self, Step::PartitionBy | Step::OrderBy | Step::Frame { .. })
+        matches!(
+            self,
+            Step::PartitionBy { .. } | Step::OrderBy | Step::Frame { .. }
+        )
     }
 }
 
@@ -338,7 +344,41 @@ impl Fact for WinPartitioning {
     }
     fn step(v: Partitioning, s: &Step) -> Partitioning {
         match s {
-            Step::PartitionBy => Partitioning::Partitioned,
+            Step::PartitionBy { .. } => Partitioning::Partitioned,
+            _ => v,
+        }
+    }
+}
+
+/// Which `partitionBy` call gave a WindowSpec its keys, known on every path or not at
+/// all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PartitionKeys {
+    /// Origin unknown (a parameter, a helper in another file), or set by different
+    /// calls on different paths.
+    #[default]
+    Unknown,
+    /// Built from the `Window` class and never given a non-empty `partitionBy`.
+    None,
+    /// The `partitionBy(..)` call (its range) whose arguments are the keys: the last
+    /// one wins, as in Spark (`w.partitionBy("a").partitionBy("b")` is keyed by `b`).
+    Call(TextRange),
+}
+
+/// WindowSpec partition keys ([`PartitionKeys`]). Origin: [`PartitionKeys::None`] for
+/// the `Window` class ([`Facts::WINDOW_CLASS`]). Merge: the same call on both paths,
+/// else unknown. Step: `partitionBy(<keys>)` replaces them. A summary exported to
+/// other files forgets them (the call is in this file).
+pub struct WinKeys;
+impl Fact for WinKeys {
+    type Value = PartitionKeys;
+    const UNKNOWN: PartitionKeys = PartitionKeys::Unknown;
+    fn merge(a: PartitionKeys, b: PartitionKeys) -> PartitionKeys {
+        if a == b { a } else { PartitionKeys::Unknown }
+    }
+    fn step(v: PartitionKeys, s: &Step) -> PartitionKeys {
+        match s {
+            Step::PartitionBy { call } => PartitionKeys::Call(*call),
             _ => v,
         }
     }
@@ -434,7 +474,7 @@ impl Fact for FrameColumns {
             }
             Step::Project(c) => *c,
             Step::Aggregate | Step::Describe | Step::Other | Step::Values => Columns::Unknown,
-            Step::PartitionBy | Step::OrderBy | Step::Frame { .. } => v,
+            Step::PartitionBy { .. } | Step::OrderBy | Step::Frame { .. } => v,
         }
     }
 }
@@ -526,6 +566,8 @@ facts! {
     local: Local,
     /// See [`WinPartitioning`].
     win_partitioning: WinPartitioning,
+    /// See [`WinKeys`].
+    win_keys: WinKeys,
     /// See [`WinOrdered`].
     win_ordered: WinOrdered,
     /// See [`WinFramed`].
@@ -550,6 +592,7 @@ impl Facts {
     /// A spec built from the `Window` class: global until partitioned.
     pub const WINDOW_CLASS: Facts = Facts {
         win_partitioning: Partitioning::Global,
+        win_keys: PartitionKeys::None,
         ..Facts::NONE
     };
 
@@ -596,8 +639,11 @@ mod tests {
         Step::Other,
         Step::Values,
     ];
+    const PARTITION_BY: Step = Step::PartitionBy {
+        call: TextRange::new(TextSize::new(0), TextSize::new(0)),
+    };
     const WIN_STEPS: &[Step] = &[
-        Step::PartitionBy,
+        PARTITION_BY,
         Step::OrderBy,
         Step::Frame { growing: true },
         Step::Frame { growing: false },
@@ -642,7 +688,7 @@ mod tests {
             (Some(4), Step::Reduce, Some(4)),
             (Some(4), Step::Cache, Some(4)),
             (Some(4), Step::Other, Some(4)),
-            (Some(4), Step::PartitionBy, Some(4)),
+            (Some(4), PARTITION_BY, Some(4)),
         ] {
             assert_eq!(s(v, &step), want, "{v:?} after {step:?}");
         }
@@ -788,7 +834,7 @@ mod tests {
             assert_eq!(WinPartitioning::merge(b, a), want);
         }
         for v in [Global, Partitioned, Unknown] {
-            assert_eq!(WinPartitioning::step(v, &Step::PartitionBy), Partitioned);
+            assert_eq!(WinPartitioning::step(v, &PARTITION_BY), Partitioned);
             for s in [Step::OrderBy, Step::Frame { growing: true }, Step::Other] {
                 assert_eq!(WinPartitioning::step(v, &s), v);
             }
@@ -798,11 +844,37 @@ mod tests {
     }
 
     #[test]
+    fn win_keys() {
+        let at = |a: u32| TextRange::new(TextSize::new(a), TextSize::new(a + 1));
+        let (c1, c2) = (PartitionKeys::Call(at(1)), PartitionKeys::Call(at(5)));
+        use PartitionKeys::{None as NoKeys, Unknown};
+        for (a, b, want) in [
+            (NoKeys, NoKeys, NoKeys),
+            (c1, c1, c1),
+            (c1, c2, Unknown),
+            (NoKeys, c1, Unknown),
+            (c1, Unknown, Unknown),
+            (Unknown, Unknown, Unknown),
+        ] {
+            assert_eq!(WinKeys::merge(a, b), want);
+            assert_eq!(WinKeys::merge(b, a), want);
+        }
+        for v in [NoKeys, c1, Unknown] {
+            assert_eq!(WinKeys::step(v, &Step::PartitionBy { call: at(5) }), c2);
+            for s in [Step::OrderBy, Step::Frame { growing: true }, Step::Other] {
+                assert_eq!(WinKeys::step(v, &s), v);
+            }
+        }
+        assert_eq!(Facts::WINDOW_CLASS.win_keys, NoKeys);
+        assert_eq!(Facts::NONE.win_keys, Unknown);
+    }
+
+    #[test]
     fn window_order_and_frames() {
         merges::<WinOrdered>(false);
         merges::<WinFramed>(false);
         merges::<WinFrameGrowing>(true);
-        assert!(WinOrdered::step(F, &Step::OrderBy) && WinOrdered::step(T, &Step::PartitionBy));
+        assert!(WinOrdered::step(F, &Step::OrderBy) && WinOrdered::step(T, &PARTITION_BY));
         assert!(!WinOrdered::step(F, &Step::Frame { growing: true }));
         assert!(WinFramed::step(F, &Step::Frame { growing: false }));
         assert!(!WinFramed::step(F, &Step::OrderBy));
@@ -937,7 +1009,7 @@ mod tests {
             (Step::Aggregate, Unknown),
             (Step::Describe, Unknown),
             (Step::Other, Unknown),
-            (Step::PartitionBy, x),
+            (PARTITION_BY, x),
         ] {
             assert_eq!(FrameColumns::step(x, &step), want, "{step:?}");
         }

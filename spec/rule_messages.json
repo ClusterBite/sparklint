@@ -646,6 +646,11 @@
       "help": "Build the per-iteration frames, union them (reduce(DataFrame.unionByName, frames)) and write once, or compute all iterations in one set-based query.",
       "id": "append-in-loop",
       "message": "Append to the same target {target} inside a loop: one commit and a new set of small files per iteration."
+    },
+    {
+      "help": "Build the per-iteration frames, union them (reduce(DataFrame.unionByName, frames)) and write once, so the rows go out in one job with one set of connections.",
+      "id": "append-in-loop-jdbc",
+      "message": "Append to the same JDBC table {target} inside a loop: one write job, a new set of database connections and separate insert batches per iteration."
     }
   ],
   "IOD015": [

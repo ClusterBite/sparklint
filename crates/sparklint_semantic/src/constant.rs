@@ -18,18 +18,34 @@
 //! fall back to the default). [`SemanticModel::given_arg`] /
 //! [`crate::SparkCall::given`] read an argument that way.
 //!
+//! Integer overflow is no constant; [`SemanticModel::constant_with`] with
+//! [`Overflow::Saturate`] clamps instead (window frame bounds ask it that way).
+//!
 //! [`literal`] reads only what is written at the expression (no names, no arithmetic):
 //! for questions about the code's shape (a subscript key written as a literal, a
 //! comparison operand), never for an argument's value.
 
-use ruff_python_ast::{self as ast, Expr, Number, Operator, UnaryOp};
+use ruff_python_ast::{self as ast, ConversionFlag, Expr, Number, Operator, UnaryOp};
 
 use crate::infer::call_arg;
+use crate::literal::{PieceKind, pieces};
 use crate::model::SemanticModel;
 use crate::values::Hops;
 
 /// How deep constant following goes: every expression node and name hop counts one.
 pub const CONST_DEPTH: u32 = 8;
+
+/// How integer arithmetic that leaves the `i128` range (or an integer literal beyond
+/// `i64`) reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overflow {
+    /// No constant (the default, [`SemanticModel::constant`]: `2 ** 200` is unknown).
+    Unknown,
+    /// Clamped to `i128::MIN` / `i128::MAX` with the sign the exact result has
+    /// ([`SemanticModel::constant_with`]): for questions that only ask "how large", such
+    /// as a window frame bound (`-(2 ** 200)` still reaches the partition start).
+    Saturate,
+}
 
 /// A constant value.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -179,7 +195,23 @@ fn arith(op: Operator, l: i128, r: i128) -> Option<i128> {
             .ok()
             .filter(|r| *r < 100)
             .and_then(|r| l.checked_mul(1i128 << r)),
-        Operator::FloorDiv if r != 0 => Some(l.div_euclid(r)),
+        Operator::FloorDiv if r != 0 => l.checked_div_euclid(r),
+        _ => None,
+    }
+}
+
+/// [`arith`] where the exact result leaves the `i128` range: the bound on its side
+/// ([`Overflow::Saturate`]). `None` where Python has no integer result either (a
+/// negative exponent or shift, division by zero, another operator).
+fn saturated(op: Operator, l: i128, r: i128) -> Option<i128> {
+    let clamp = |negative: bool| if negative { i128::MIN } else { i128::MAX };
+    match op {
+        Operator::Mult => Some(l.saturating_mul(r)),
+        Operator::Add => Some(l.saturating_add(r)),
+        Operator::Sub => Some(l.saturating_sub(r)),
+        Operator::Pow if r >= 0 && l.unsigned_abs() > 1 => Some(clamp(l < 0 && r % 2 == 1)),
+        Operator::LShift if r >= 0 => Some(if l == 0 { 0 } else { clamp(l < 0) }),
+        Operator::FloorDiv if r != 0 => Some(i128::MAX),
         _ => None,
     }
 }
@@ -191,33 +223,55 @@ impl<'a> SemanticModel<'a> {
     where
         'a: 'e,
     {
-        self.constant_at(e, 0)
+        self.constant_at(e, 0, Overflow::Unknown)
     }
 
-    fn constant_at<'e>(&self, e: &'e Expr, depth: u32) -> Option<Const<'e>>
+    /// [`Self::constant`] with integer overflow read as `ov` says.
+    pub fn constant_with<'e>(&self, e: &'e Expr, ov: Overflow) -> Option<Const<'e>>
+    where
+        'a: 'e,
+    {
+        self.constant_at(e, 0, ov)
+    }
+
+    fn constant_at<'e>(&self, e: &'e Expr, depth: u32, ov: Overflow) -> Option<Const<'e>>
     where
         'a: 'e,
     {
         if depth > CONST_DEPTH {
             return None;
         }
+        let sat = ov == Overflow::Saturate;
         match e {
+            Expr::NumberLiteral(n)
+                if sat && matches!(&n.value, Number::Int(i) if i.as_i64().is_none()) =>
+            {
+                Some(Const::Int(i128::MAX))
+            }
             Expr::StringLiteral(_)
             | Expr::NumberLiteral(_)
             | Expr::BooleanLiteral(_)
             | Expr::NoneLiteral(_) => literal(e),
             Expr::UnaryOp(u) if matches!(u.op, UnaryOp::USub | UnaryOp::UAdd) => {
-                signed(u.op, self.constant_at(&u.operand, depth + 1)?)
+                let c = self.constant_at(&u.operand, depth + 1, ov)?;
+                match c {
+                    Const::Int(i128::MIN) if sat && u.op == UnaryOp::USub => {
+                        Some(Const::Int(i128::MAX))
+                    }
+                    _ => signed(u.op, c),
+                }
             }
             Expr::BinOp(b) => {
-                let l = self.constant_at(&b.left, depth + 1)?.as_int()?;
-                let r = self.constant_at(&b.right, depth + 1)?.as_int()?;
-                arith(b.op, l, r).map(Const::Int)
+                let l = self.constant_at(&b.left, depth + 1, ov)?.as_int()?;
+                let r = self.constant_at(&b.right, depth + 1, ov)?.as_int()?;
+                arith(b.op, l, r)
+                    .or_else(|| sat.then(|| saturated(b.op, l, r)).flatten())
+                    .map(Const::Int)
             }
             Expr::Name(_) => {
                 let mut acc: Option<Const<'e>> = None;
                 for v in self.const_bindings(e)? {
-                    let x = self.constant_at(v, depth + 1)?;
+                    let x = self.constant_at(v, depth + 1, ov)?;
                     acc = Some(match acc {
                         None => x,
                         Some(a) => agree(a, x)?,
@@ -226,6 +280,99 @@ impl<'a> SemanticModel<'a> {
                 acc
             }
             _ => None,
+        }
+    }
+
+    /// The EXACT text a string expression holds on every path: a string literal, `+` of
+    /// two texts, an f-string whose every hole is a constant (a text, an integer, a bool
+    /// or `None`, written as Python's `str()` would; no conversion or format spec), or a
+    /// name whose every reaching binding holds the same text (`PKG + ".Provider"`,
+    /// `f"{PREFIX}.enabled"`). `None` when any part is unknown: a hole is never written
+    /// as a placeholder, so a literal `"a{}b"` is the text `a{}b`. Same depth guard as
+    /// [`Self::constant`]. The reader for every plain Python string value (addresses,
+    /// paths, names); SQL templates with holes are [`Self::sql_text`]'s.
+    pub fn exact_text(&self, e: &Expr) -> Option<String> {
+        self.exact_text_at(e, 0)
+    }
+
+    /// A Spark option / config value as Spark reads its text: a constant string, `True`
+    /// / `False` as `"true"` / `"false"`, an integer's digits ([`Const::option_text`]),
+    /// else the [`Self::exact_text`] of the value (`f"{N}m"`, `str(64 * 1024)`). Floats,
+    /// `None` and anything with an unknown part (an f-string hole holding a parameter)
+    /// are `None`. Every option / conf reader (IoSettings, the config rules, the design
+    /// options) asks this; trimming is the config module's own normalisation.
+    pub fn option_text(&self, e: &Expr) -> Option<String> {
+        self.constant(e)
+            .and_then(Const::option_text)
+            .or_else(|| self.exact_text(e))
+    }
+
+    fn exact_text_at(&self, e: &Expr, depth: u32) -> Option<String> {
+        if depth > CONST_DEPTH {
+            return None;
+        }
+        match e {
+            Expr::StringLiteral(s) => Some(s.value.to_str().to_string()),
+            Expr::FString(_) => {
+                let mut out = String::new();
+                for p in pieces(e) {
+                    match p.kind {
+                        PieceKind::Text { value } => out.push_str(value?),
+                        PieceKind::Hole(h) => {
+                            if h.conversion != ConversionFlag::None
+                                || h.format_spec.is_some()
+                                || h.debug_text.is_some()
+                            {
+                                return None;
+                            }
+                            out.push_str(&self.hole_text(&h.expression, depth + 1)?);
+                        }
+                    }
+                }
+                Some(out)
+            }
+            // `str(x)` of a constant, as Python writes it.
+            Expr::Call(c)
+                if matches!(&*c.func, Expr::Name(f) if f.id.as_str() == "str")
+                    && c.arguments.args.len() == 1
+                    && c.arguments.keywords.is_empty()
+                    && !c.arguments.args[0].is_starred_expr() =>
+            {
+                self.hole_text(&c.arguments.args[0], depth + 1)
+            }
+            Expr::BinOp(b) if b.op == Operator::Add => {
+                let l = self.exact_text_at(&b.left, depth + 1)?;
+                let r = self.exact_text_at(&b.right, depth + 1)?;
+                Some(l + &r)
+            }
+            Expr::Name(_) => {
+                let mut acc: Option<String> = None;
+                for v in self.const_bindings(e)? {
+                    let x = self.exact_text_at(v, depth + 1)?;
+                    match &acc {
+                        Some(a) if *a != x => return None,
+                        Some(_) => {}
+                        None => acc = Some(x),
+                    }
+                }
+                acc
+            }
+            _ => None,
+        }
+    }
+
+    /// An f-string hole's text: a text, or an integer / bool / `None` constant as `str()`
+    /// writes it (floats are left out: Python's float repr is not reproduced here).
+    fn hole_text(&self, e: &Expr, depth: u32) -> Option<String> {
+        if let Some(t) = self.exact_text_at(e, depth) {
+            return Some(t);
+        }
+        match self.constant_at(e, depth, Overflow::Unknown)? {
+            Const::Int(i) => Some(i.to_string()),
+            Const::Bool(b) => Some(if b { "True" } else { "False" }.to_string()),
+            Const::None => Some("None".to_string()),
+            Const::Str(s) => Some(s.to_string()),
+            Const::Num(_) => None,
         }
     }
 
@@ -358,6 +505,127 @@ mod tests {
         for (src, constant, lit) in rows {
             let want = (constant.map(str::to_string), lit.map(str::to_string));
             assert_eq!(read(src), want, "{src}");
+        }
+    }
+
+    /// `exact_text()` and `option_text()` of the last statement's expression.
+    fn text(body: &str) -> (Option<String>, Option<String>) {
+        let m = ruff_python_parser::parse_module(body)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &m,
+            TextSize::of(body),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let Some(Stmt::Expr(e)) = m.body.last() else {
+            panic!("last statement is no expression: {body}");
+        };
+        (model.exact_text(&e.value), model.option_text(&e.value))
+    }
+
+    /// (source, exact text, option text) for every string shape: the seam's one table.
+    #[test]
+    fn text_shapes() {
+        let rows: &[(&str, Option<&str>, Option<&str>)] = &[
+            ("'k'", Some("k"), Some("k")),
+            ("' k '", Some(" k "), Some(" k ")),
+            ("'a' 'b'", Some("ab"), Some("ab")),
+            // a literal that really holds `{}` is that text, not a hole
+            ("'a{}b'", Some("a{}b"), Some("a{}b")),
+            ("'a' + 'b'", Some("ab"), Some("ab")),
+            ("P = 'org.x'\nP + '.Y'", Some("org.x.Y"), Some("org.x.Y")),
+            ("P = 'org.x'\nf'{P}.Y'", Some("org.x.Y"), Some("org.x.Y")),
+            ("N = 8\nf'{N}m'", Some("8m"), Some("8m")),
+            ("f'{2 * 4}g'", Some("8g"), Some("8g")),
+            ("f'{True}'", Some("True"), Some("True")),
+            ("f'{None}'", Some("None"), Some("None")),
+            ("f'a{{b}}'", Some("a{b}"), Some("a{b}")),
+            ("A = 'x'\nB = A + 'y'\nf'{B}z'", Some("xyz"), Some("xyz")),
+            (
+                "if c:\n    P = 'a'\nelse:\n    P = 'a'\nP + 'b'",
+                Some("ab"),
+                Some("ab"),
+            ),
+            (
+                "if c:\n    P = 'a'\nelse:\n    P = 'b'\nP + 'c'",
+                None,
+                None,
+            ),
+            // an f-string with a parameter (or any unknown hole) is unknown
+            ("def f(x):\n    return 1\nf'/mnt/{x}'", None, None),
+            ("f'{x}'", None, None),
+            ("f'{0.5}'", None, None),
+            ("P = 'a'\nf'{P!r}'", None, None),
+            ("P = 'a'\nf'{P:>4}'", None, None),
+            ("P = 'a'\nf'{P=}'", None, None),
+            ("str(64 * 1024)", Some("65536"), Some("65536")),
+            ("P = 'x'\nstr(P) + 'y'", Some("xy"), Some("xy")),
+            ("str(True)", Some("True"), Some("True")),
+            ("str(0.5)", None, None),
+            ("str(x)", None, None),
+            ("'a' + 1", None, None),
+            ("'a' * 2", None, None),
+            // non-text constants: no exact text, but an option text
+            ("8", None, Some("8")),
+            ("N = 2 ** 10\nN", None, Some("1024")),
+            ("True", None, Some("true")),
+            ("0.5", None, None),
+            ("None", None, None),
+            ("x", None, None),
+        ];
+        for (src, exact, option) in rows {
+            let (e, o) = text(src);
+            assert_eq!((e.as_deref(), o.as_deref()), (*exact, *option), "{src}");
+        }
+    }
+
+    /// `constant_with(.., Overflow::Saturate)` of the last statement's expression.
+    fn saturating(body: &str) -> Option<i128> {
+        let m = ruff_python_parser::parse_module(body)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &m,
+            TextSize::of(body),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let Some(Stmt::Expr(e)) = m.body.last() else {
+            panic!("last statement is no expression: {body}");
+        };
+        model
+            .constant_with(&e.value, Overflow::Saturate)
+            .and_then(Const::as_int)
+    }
+
+    /// (source, saturated int): overflow clamps with the exact result's sign; what has
+    /// no integer value stays unknown.
+    #[test]
+    fn overflow_saturates() {
+        // Negating the clamp gives -i128::MAX (the bound plus one).
+        let (max, min, neg) = (Some(i128::MAX), Some(i128::MIN), Some(-i128::MAX));
+        let rows: &[(&str, Option<i128>)] = &[
+            ("8", Some(8)),
+            ("-(2 ** 63)", Some(-(1i128 << 63))),
+            ("2 ** 200", max),
+            ("-(2 ** 200)", neg),
+            ("(-2) ** 201", min),
+            ("(-2) ** 200", max),
+            ("-2 ** 200", neg),
+            ("1 << 200", max),
+            ("-1 << 200", min),
+            ("0 << 200", Some(0)),
+            ("99999999999999999999999999999999999999999", max),
+            ("-99999999999999999999999999999999999999999", neg),
+            ("N = 2 ** 200\n-N", neg),
+            ("2 ** -1", None),
+            ("1 // 0", None),
+            ("x", None),
+        ];
+        for (src, want) in rows {
+            assert_eq!(saturating(src), *want, "{src}");
         }
     }
 

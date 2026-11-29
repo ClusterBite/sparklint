@@ -1,17 +1,19 @@
 //! Output formats: text (ruff-style with code frame), json, github, sarif, and
 //! `--statistics`.
 //!
-//! One renderer per format ([`text`], [`json`], [`github`], [`sarif`]) takes the findings
-//! in output order and a [`Hook`]: the caller's additions to each finding and after the
-//! last one. Plain `check` passes `()`, the hook that adds nothing.
+//! Every finding is one [`Row`] (location, code, severity, message, help, fix), rendered
+//! once per format ([`text`], [`json`], [`github`], [`sarif`]) in output order. A
+//! [`Hook`] adds the caller's extra rows (rendered by the same row code) and extra
+//! fields per row. Plain `check` passes `()`, the hook that adds nothing.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::time::Instant;
 
+use ruff_text_size::TextSize;
 use serde_json::{Value, json};
 use sparklint_linter::registry;
-use sparklint_linter::{Applicability, Diagnostic, Severity};
+use sparklint_linter::{Applicability, Diagnostic, Fix, Severity};
 use sparklint_source::{SourceFile, SourceKind};
 
 use crate::OutputFormat;
@@ -48,10 +50,103 @@ pub fn file_order(reports: &[FileReport]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// What a caller adds to the output of every format; `at` is the finding's
-/// `(report index, diagnostic index)`. Every method adds nothing by default, so `()` is
-/// the hook of plain `check`.
+/// Which row of the output: the finding `(report index, diagnostic index)` or the
+/// caller's extra row `k` (the `k`-th of [`Hook::rows`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowId {
+    Finding(usize, usize),
+    Extra(usize),
+}
+
+/// Where a row points.
+pub enum Place<'a> {
+    /// A diagnostic's span in its source (code frame, columns, notebook cell).
+    Span {
+        source: &'a SourceFile,
+        span: Span,
+        /// Where the diagnostic starts (its notebook cell).
+        start: TextSize,
+    },
+    /// Only a line (no code frame, no columns); only a caller's extra rows have it.
+    #[allow(dead_code)]
+    Line(u32),
+}
+
+/// One finding as every format renders it: a diagnostic ([`Row::finding`]) or one of
+/// the caller's extra rows ([`Hook::rows`]).
+pub struct Row<'a> {
+    pub display: &'a str,
+    pub place: Place<'a>,
+    pub code: &'a str,
+    pub name: &'a str,
+    pub severity: Severity,
+    pub message: &'a str,
+    pub help: Option<&'a str>,
+    pub fix: Option<&'a Fix>,
+    /// Text: after the code (` [*]` = a safe fix).
+    pub badge: String,
+    /// Text: after the message (` (cell 3)`).
+    pub detail: String,
+    /// The tool named in a GitHub annotation's title.
+    pub tool: &'a str,
+}
+
+impl<'a> Row<'a> {
+    /// The row of diagnostic `d` of report `r`.
+    pub fn finding(r: &'a FileReport, d: &'a Diagnostic) -> Row<'a> {
+        let sp = span(&r.source, d);
+        let detail = match (r.source.kind, sp.cell) {
+            (SourceKind::DatabricksNotebook, Some(c)) => format!(" (cell {c})"),
+            _ => String::new(),
+        };
+        Row {
+            display: &r.display,
+            place: Place::Span {
+                source: &r.source,
+                span: sp,
+                start: d.range.start(),
+            },
+            code: d.code,
+            name: d.name(),
+            severity: d.severity,
+            message: &d.message,
+            help: d.help.as_deref(),
+            fix: d.fix.as_ref(),
+            badge: fix_marker(d).to_string(),
+            detail,
+            tool: "sparklint",
+        }
+    }
+
+    /// `path:line:col` (Jupyter: `path:cell N:line:col`); a line-only row `path:line:1`.
+    fn text_location(&self) -> String {
+        match &self.place {
+            Place::Span { source, span, .. } => location_prefix(self.display, source, span),
+            Place::Line(l) => format!("{}:{l}:1", self.display),
+        }
+    }
+
+    /// As [`Row::text_location`], a line-only row without a column.
+    fn github_location(&self) -> String {
+        match &self.place {
+            Place::Span { source, span, .. } => location_prefix(self.display, source, span),
+            Place::Line(l) => format!("{}:{l}", self.display),
+        }
+    }
+}
+
+/// What a caller adds to the output of every format: extra rows after the findings
+/// and extra fields per row. Every method adds nothing by default, so `()` is the hook
+/// of plain `check`.
 pub trait Hook {
+    /// Rows after the findings, rendered by the same per-format row code.
+    fn rows(&self) -> Vec<Row<'_>> {
+        Vec::new()
+    }
+    /// Text: the line before the extra rows (written only when there are some).
+    fn text_rows_header(&self, _out: &mut impl Write) -> io::Result<()> {
+        Ok(())
+    }
     /// Text: lines between a finding's code frame and its `= help:` / `= fix:` notes.
     fn text_after_frame(&self, _out: &mut impl Write, _at: (usize, usize)) -> io::Result<()> {
         Ok(())
@@ -60,27 +155,14 @@ pub trait Hook {
     fn text_after_notes(&self, _out: &mut impl Write, _at: (usize, usize)) -> io::Result<()> {
         Ok(())
     }
-    /// Text: lines after the last finding.
-    fn text_end(&self, _out: &mut impl Write) -> io::Result<()> {
-        Ok(())
-    }
-    /// JSON: fields of a finding's object.
-    fn json_finding(&self, _v: &mut Value, _at: (usize, usize)) {}
-    /// JSON: objects after the findings.
-    fn json_end(&self, _all: &mut Vec<Value>) {}
-    /// GitHub: text appended to a finding's annotation message.
-    fn github_message(&self, _message: &mut String, _at: (usize, usize)) {}
-    /// GitHub: workflow commands after the findings' annotations.
-    fn github_end(&self, _out: &mut impl Write) -> io::Result<()> {
-        Ok(())
-    }
-    /// SARIF: rule descriptors after the findings' rules.
+    /// JSON: fields of a row's object.
+    fn json_fields(&self, _v: &mut Value, _row: RowId) {}
+    /// GitHub: text appended to a row's annotation message.
+    fn github_message(&self, _message: &mut String, _row: RowId) {}
+    /// SARIF: rule descriptors after the findings' rules (the extra rows' rules).
     fn sarif_rules(&self, _rules: &mut Vec<Value>) {}
-    /// SARIF: fields of a finding's result.
-    fn sarif_result(&self, _res: &mut Value, _at: (usize, usize)) {}
-    /// SARIF: results after the findings' (`n_rules`: how many rules the findings have,
-    /// so the first rule [`Hook::sarif_rules`] added has that index).
-    fn sarif_end(&self, _results: &mut Vec<Value>, _n_rules: usize) {}
+    /// SARIF: fields of a row's result.
+    fn sarif_fields(&self, _res: &mut Value, _row: RowId) {}
 }
 
 /// Adds nothing.
@@ -110,12 +192,12 @@ fn span(source: &SourceFile, d: &Diagnostic) -> Span {
 }
 
 /// `path:line:col` (Jupyter: `path:cell N:line:col` with cell-relative lines).
-fn location_prefix(r: &FileReport, sp: &Span) -> String {
-    match (r.source.kind, sp.cell, sp.cell_line) {
+fn location_prefix(display: &str, source: &SourceFile, sp: &Span) -> String {
+    match (source.kind, sp.cell, sp.cell_line) {
         (SourceKind::Jupyter, Some(c), Some(l)) => {
-            format!("{}:cell {c}:{l}:{}", r.display, sp.column)
+            format!("{display}:cell {c}:{l}:{}", sp.column)
         }
-        _ => format!("{}:{}:{}", r.display, sp.line, sp.column),
+        _ => format!("{display}:{}:{}", sp.line, sp.column),
     }
 }
 
@@ -126,30 +208,25 @@ fn fix_marker(d: &Diagnostic) -> &'static str {
     }
 }
 
-/// The `path:line:col: CODE message` line of a finding and its code frame.
-fn text_finding(out: &mut impl Write, r: &FileReport, d: &Diagnostic) -> io::Result<()> {
-    let sp = span(&r.source, d);
-    let cell = match (r.source.kind, sp.cell) {
-        (SourceKind::DatabricksNotebook, Some(c)) => format!(" (cell {c})"),
-        _ => String::new(),
-    };
+/// The `path:line:col: CODE message` line of a row.
+fn text_head(out: &mut impl Write, row: &Row) -> io::Result<()> {
     writeln!(
         out,
-        "{}: {}{} {}{cell}",
-        location_prefix(r, &sp),
-        d.code,
-        fix_marker(d),
-        d.message
-    )?;
-    code_frame(out, r, d, &sp)
+        "{}: {}{} {}{}",
+        row.text_location(),
+        row.code,
+        row.badge,
+        row.message,
+        row.detail
+    )
 }
 
-/// The `= help:` and `= fix:` lines of a finding.
-fn text_notes(out: &mut impl Write, d: &Diagnostic) -> io::Result<()> {
-    if let Some(h) = &d.help {
+/// The `= help:` and `= fix:` lines of a row.
+fn text_notes(out: &mut impl Write, row: &Row) -> io::Result<()> {
+    if let Some(h) = row.help {
         writeln!(out, "  = help: {h}")?;
     }
-    if let Some(f) = &d.fix {
+    if let Some(f) = row.fix {
         let kind = match f.applicability {
             Applicability::Safe => "fix",
             Applicability::Unsafe => "unsafe fix",
@@ -166,19 +243,37 @@ pub fn text(
     hook: &impl Hook,
 ) -> io::Result<()> {
     for &(ri, di) in order {
-        let r = &reports[ri];
-        let d = &r.diagnostics[di];
-        text_finding(out, r, d)?;
+        let row = Row::finding(&reports[ri], &reports[ri].diagnostics[di]);
+        text_head(out, &row)?;
+        code_frame(out, &row)?;
         hook.text_after_frame(out, (ri, di))?;
-        text_notes(out, d)?;
+        text_notes(out, &row)?;
         hook.text_after_notes(out, (ri, di))?;
         writeln!(out)?;
     }
-    hook.text_end(out)
+    let extra = hook.rows();
+    if !extra.is_empty() {
+        hook.text_rows_header(out)?;
+        for row in &extra {
+            text_head(out, row)?;
+            code_frame(out, row)?;
+            text_notes(out, row)?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
-fn code_frame(out: &mut impl Write, r: &FileReport, d: &Diagnostic, sp: &Span) -> io::Result<()> {
-    let src = &r.source;
+/// The code frame of a row with a span (nothing for a line-only row).
+fn code_frame(out: &mut impl Write, row: &Row) -> io::Result<()> {
+    let Place::Span {
+        source: src,
+        span: sp,
+        start,
+    } = &row.place
+    else {
+        return Ok(());
+    };
     let jupyter = src.kind == SourceKind::Jupyter && sp.cell_line.is_some();
     // Displayed number for a text line.
     let shown = |line: u32| -> u32 {
@@ -189,7 +284,7 @@ fn code_frame(out: &mut impl Write, r: &FileReport, d: &Diagnostic, sp: &Span) -
         }
     };
     let cell_first = if jupyter {
-        src.cell_at(d.range.start()).map_or(1, |c| c.first_line)
+        src.cell_at(*start).map_or(1, |c| c.first_line)
     } else {
         1
     };
@@ -221,7 +316,7 @@ fn code_frame(out: &mut impl Write, r: &FileReport, d: &Diagnostic, sp: &Span) -
                 out,
                 "{pad} | {lead}{} {}",
                 "^".repeat(end.saturating_sub(col).max(1)),
-                d.code
+                row.code
             )?;
         }
     }
@@ -294,35 +389,49 @@ pub fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-/// One finding as a JSON object.
-fn finding_json(r: &FileReport, d: &Diagnostic) -> Value {
-    let sp = span(&r.source, d);
-    let fix = d.fix.as_ref().map(|f| {
-        json!({
-            "applicability": f.applicability,
-            "message": f.message,
-            "edits": f.edits.iter().map(|e| {
-                let s = r.source.location(e.range.start());
-                let en = r.source.location(e.range.end());
-                json!({
-                    "content": e.content,
-                    "location": {"row": s.line, "column": s.column},
-                    "end_location": {"row": en.line, "column": en.column},
-                })
-            }).collect::<Vec<_>>(),
-        })
-    });
+/// A fix as a JSON object (edit locations in `source`).
+fn fix_json(source: &SourceFile, f: &Fix) -> Value {
     json!({
-        "code": d.code,
-        "name": d.name(),
-        "message": d.message,
-        "severity": d.severity,
-        "filename": r.display,
-        "location": {"row": sp.line, "column": sp.column},
-        "end_location": {"row": sp.end_line, "column": sp.end_column},
-        "cell": sp.cell,
-        "cell_line": sp.cell_line,
-        "help": d.help,
+        "applicability": f.applicability,
+        "message": f.message,
+        "edits": f.edits.iter().map(|e| {
+            let s = source.location(e.range.start());
+            let en = source.location(e.range.end());
+            json!({
+                "content": e.content,
+                "location": {"row": s.line, "column": s.column},
+                "end_location": {"row": en.line, "column": en.column},
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+/// One row as a JSON object (a line-only row: column 1, no cell, no fix).
+fn row_json(row: &Row) -> Value {
+    let (location, end_location, cell, cell_line, fix) = match &row.place {
+        Place::Span { source, span, .. } => (
+            json!({"row": span.line, "column": span.column}),
+            json!({"row": span.end_line, "column": span.end_column}),
+            span.cell,
+            span.cell_line,
+            row.fix.map(|f| fix_json(source, f)),
+        ),
+        Place::Line(l) => {
+            let at = json!({"row": l, "column": 1});
+            (at.clone(), at, None, None, None)
+        }
+    };
+    json!({
+        "code": row.code,
+        "name": row.name,
+        "message": row.message,
+        "severity": row.severity,
+        "filename": row.display,
+        "location": location,
+        "end_location": end_location,
+        "cell": cell,
+        "cell_line": cell_line,
+        "help": row.help,
         "fix": fix,
     })
 }
@@ -342,13 +451,16 @@ pub fn json(
     let mut all: Vec<Value> = order
         .iter()
         .map(|&(ri, di)| {
-            let r = &reports[ri];
-            let mut v = finding_json(r, &r.diagnostics[di]);
-            hook.json_finding(&mut v, (ri, di));
+            let mut v = row_json(&Row::finding(&reports[ri], &reports[ri].diagnostics[di]));
+            hook.json_fields(&mut v, RowId::Finding(ri, di));
             v
         })
         .collect();
-    hook.json_end(&mut all);
+    for (k, row) in hook.rows().iter().enumerate() {
+        let mut v = row_json(row);
+        hook.json_fields(&mut v, RowId::Extra(k));
+        all.push(v);
+    }
     write_json(out, &all)
 }
 
@@ -374,32 +486,32 @@ pub fn github_level(s: Severity) -> &'static str {
     }
 }
 
-/// The text of a finding's GitHub annotation: `path:line:col: CODE message`.
-fn github_message(r: &FileReport, d: &Diagnostic) -> String {
-    let sp = span(&r.source, d);
-    format!("{}: {} {}", location_prefix(r, &sp), d.code, d.message)
+/// The text of a row's GitHub annotation: `path:line:col: CODE message`.
+fn github_message(row: &Row) -> String {
+    format!("{}: {} {}", row.github_location(), row.code, row.message)
 }
 
-/// One `::level title=…,file=…,line=…::message` workflow command for a finding.
-fn github_annotation(
-    out: &mut impl Write,
-    r: &FileReport,
-    d: &Diagnostic,
-    message: &str,
-) -> io::Result<()> {
-    let sp = span(&r.source, d);
-    writeln!(
-        out,
-        "::{} title={},file={},line={},col={},endLine={},endColumn={}::{}",
-        github_level(d.severity),
-        escape_property(&format!("sparklint ({})", d.code)),
-        escape_property(&r.display),
-        sp.line,
-        sp.column,
-        sp.end_line,
-        sp.end_column,
-        escape_data(message)
-    )
+/// One `::level title=…,file=…,line=…::message` workflow command for a row (a
+/// line-only row has no columns).
+fn github_annotation(out: &mut impl Write, row: &Row, message: &str) -> io::Result<()> {
+    let head = format!(
+        "::{} title={},file={},line=",
+        github_level(row.severity),
+        escape_property(&format!("{} ({})", row.tool, row.code)),
+        escape_property(row.display),
+    );
+    match &row.place {
+        Place::Span { span: sp, .. } => writeln!(
+            out,
+            "{head}{},col={},endLine={},endColumn={}::{}",
+            sp.line,
+            sp.column,
+            sp.end_line,
+            sp.end_column,
+            escape_data(message)
+        ),
+        Place::Line(l) => writeln!(out, "{head}{l}::{}", escape_data(message)),
+    }
 }
 
 pub fn github(
@@ -408,14 +520,19 @@ pub fn github(
     order: &Order,
     hook: &impl Hook,
 ) -> io::Result<()> {
+    let row_out = |out: &mut _, row: &Row, id: RowId| {
+        let mut message = github_message(row);
+        hook.github_message(&mut message, id);
+        github_annotation(out, row, &message)
+    };
     for &(ri, di) in order {
-        let r = &reports[ri];
-        let d = &r.diagnostics[di];
-        let mut message = github_message(r, d);
-        hook.github_message(&mut message, (ri, di));
-        github_annotation(out, r, d, &message)?;
+        let row = Row::finding(&reports[ri], &reports[ri].diagnostics[di]);
+        row_out(out, &row, RowId::Finding(ri, di))?;
     }
-    hook.github_end(out)
+    for (k, row) in hook.rows().iter().enumerate() {
+        row_out(out, row, RowId::Extra(k))?;
+    }
+    Ok(())
 }
 
 pub fn sarif_level(s: Severity) -> &'static str {
@@ -453,23 +570,27 @@ fn sarif_rules(reports: &[FileReport]) -> (Vec<&'static str>, Vec<Value>) {
     (used, rules)
 }
 
-/// One finding as a SARIF result (`used`: the codes of [`sarif_rules`]).
-fn sarif_result(r: &FileReport, d: &Diagnostic, used: &[&str]) -> Value {
-    let sp = span(&r.source, d);
+/// One row as a SARIF result (`rule_index`: the row's rule in the run's rules; a
+/// line-only row's region has only its line).
+fn sarif_result(row: &Row, rule_index: Option<usize>) -> Value {
+    let region = match &row.place {
+        Place::Span { span: sp, .. } => json!({
+            "startLine": sp.line,
+            "startColumn": sp.column,
+            "endLine": sp.end_line,
+            "endColumn": sp.end_column,
+        }),
+        Place::Line(l) => json!({"startLine": l}),
+    };
     json!({
-        "ruleId": d.code,
-        "ruleIndex": used.iter().position(|c| *c == d.code),
-        "level": sarif_level(d.severity),
-        "message": {"text": d.message},
+        "ruleId": row.code,
+        "ruleIndex": rule_index,
+        "level": sarif_level(row.severity),
+        "message": {"text": row.message},
         "locations": [{
             "physicalLocation": {
-                "artifactLocation": {"uri": r.display.replace('\\', "/")},
-                "region": {
-                    "startLine": sp.line,
-                    "startColumn": sp.column,
-                    "endLine": sp.end_line,
-                    "endColumn": sp.end_column,
-                }
+                "artifactLocation": {"uri": row.display.replace('\\', "/")},
+                "region": region,
             }
         }],
     })
@@ -504,13 +625,24 @@ pub fn sarif(
     let mut results: Vec<Value> = order
         .iter()
         .map(|&(ri, di)| {
-            let r = &reports[ri];
-            let mut res = sarif_result(r, &r.diagnostics[di], &used);
-            hook.sarif_result(&mut res, (ri, di));
+            let row = Row::finding(&reports[ri], &reports[ri].diagnostics[di]);
+            let index = used.iter().position(|c| *c == row.code);
+            let mut res = sarif_result(&row, index);
+            hook.sarif_fields(&mut res, RowId::Finding(ri, di));
             res
         })
         .collect();
-    hook.sarif_end(&mut results, n_rules);
+    for (k, row) in hook.rows().iter().enumerate() {
+        // the extra rows' rules follow the findings' (first descriptor with the code)
+        let index = n_rules
+            + rules[n_rules..]
+                .iter()
+                .position(|r| r["id"] == row.code)
+                .unwrap_or(0);
+        let mut res = sarif_result(row, Some(index));
+        hook.sarif_fields(&mut res, RowId::Extra(k));
+        results.push(res);
+    }
     write_json(out, &sarif_log(rules, results))
 }
 

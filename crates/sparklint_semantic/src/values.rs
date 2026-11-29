@@ -18,6 +18,11 @@
 //! model.items_of(e, h)   // literal list/tuple/set items (spreads followed), dict keys,
 //!                        // `.items()` pairs, `.keys()` / `.values()`
 //! model.for_items(b, h)  // the loop target + constant items a for-loop binding takes
+//! model.item_count(e, h)  // how many items a container holds: exact / at most /
+//!                        // unknown, later stores and removals counted (Count)
+//! model.iterable_of(b)   // the iterable a loop / comprehension variable walks
+//! model.stores(b)        // what was put into the container `b` holds, later
+//!                        // (`b.append(v)`, `b[k] = v`, `b += v`)
 //! ```
 //!
 //! Callers that walk method chains between names (`w = df.write; w.mode(..)`) keep
@@ -26,12 +31,16 @@
 //! the same way.
 
 use ruff_python_ast::{self as ast, Expr};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::model::{BindingId, BindingKind, SemanticModel};
 
 /// How many names a lookup follows in a row (`a = b; b = c; c = [..]`).
 pub const NAME_HOPS: u32 = 4;
+
+/// Container methods that take values out of the receiver in place
+/// (`rows.pop()`): what the container holds afterwards is at most its items.
+pub const CONTAINER_REMOVERS: &[&str] = &["pop", "remove", "clear", "discard", "popitem"];
 
 /// Container methods that put a value into the receiver in place (`rows.append(x)`).
 pub const CONTAINER_MUTATORS: &[&str] = &[
@@ -43,6 +52,50 @@ pub const CONTAINER_MUTATORS: &[&str] = &[
     "appendleft",
     "setdefault",
 ];
+
+/// How a store puts a value into a container in place.
+#[derive(Debug, Clone, Copy)]
+pub enum Put<'a> {
+    /// `x[key] = value` (a direct assignment target).
+    Item { key: &'a Expr, value: &'a Expr },
+    /// `x[key] += value`.
+    ItemAug { key: &'a Expr, value: &'a Expr },
+    /// `x += value`.
+    Aug { value: &'a Expr },
+    /// `x.method(..)` with a [`CONTAINER_MUTATORS`] method.
+    Call {
+        method: &'static str,
+        call: &'a ast::ExprCall,
+    },
+}
+
+/// One in-place store into the container a name holds (`rows.append(r)`,
+/// `d[k] = v`, `acc += part`), recorded by the model builder.
+#[derive(Debug, Clone, Copy)]
+pub struct Store<'a> {
+    /// The container name as written (an `Expr::Name`: a use of the binding stored
+    /// into).
+    pub container: &'a Expr,
+    pub put: Put<'a>,
+}
+
+impl<'a> Store<'a> {
+    /// Every expression the store puts in: the assigned / added value, or each
+    /// argument (positional and keyword) of the mutator call.
+    pub fn values(&self) -> Vec<&'a Expr> {
+        match self.put {
+            Put::Item { value, .. } | Put::ItemAug { value, .. } | Put::Aug { value } => {
+                vec![value]
+            }
+            Put::Call { call, .. } => call
+                .arguments
+                .args
+                .iter()
+                .chain(call.arguments.keywords.iter().map(|k| &k.value))
+                .collect(),
+        }
+    }
+}
 
 /// The hop policy: every binding that reaches a name counts (an if/else-bound name
 /// holds two values), a binding holds its value only when the name really has it
@@ -59,6 +112,12 @@ pub struct Hops {
 impl Hops {
     /// A fresh budget.
     pub const DEFAULT: Hops = Hops { left: NAME_HOPS };
+
+    /// The budget for following collected driver data (rows pulled by `collect()` /
+    /// `toPandas()`) back to its pull: such data is typically reshaped through a few
+    /// more local names (rows -> ids -> id list) than a frame or a setting, so six names
+    /// in a row are followed instead of four. Same hop policy, larger budget.
+    pub const DRIVER_DATA: Hops = Hops { left: 6 };
 
     /// Names that may still be followed.
     pub const fn left(&self) -> u32 {
@@ -114,6 +173,103 @@ pub struct Items<'e> {
     pub complete: bool,
 }
 
+/// How many items a container holds ([`SemanticModel::item_count`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Count {
+    /// Exactly this many, on every path.
+    Exact(u64),
+    /// At most this many (paths that differ, a set that may merge equal items).
+    AtMost(u64),
+    /// Not known: some path holds something else, an unknown spread, or a store
+    /// that is not written out or may run more than once (in a loop or function the
+    /// container was not bound in).
+    Unknown,
+}
+
+impl Count {
+    /// The upper bound, when there is one.
+    pub fn at_most(self) -> Option<u64> {
+        match self {
+            Count::Exact(n) | Count::AtMost(n) => Some(n),
+            Count::Unknown => None,
+        }
+    }
+
+    /// The count, when it is exact.
+    pub fn exact(self) -> Option<u64> {
+        match self {
+            Count::Exact(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The count of a value reached on one of several paths: the largest bound,
+    /// exact only when every path agrees.
+    fn or(self, other: Count) -> Count {
+        match (self, other) {
+            (Count::Exact(a), Count::Exact(b)) if a == b => Count::Exact(a),
+            (a, b) => match (a.at_most(), b.at_most()) {
+                (Some(a), Some(b)) => Count::AtMost(a.max(b)),
+                _ => Count::Unknown,
+            },
+        }
+    }
+
+    /// The items of `self` followed by those of `other`.
+    fn plus(self, other: Count) -> Count {
+        match (self, other) {
+            (Count::Exact(a), Count::Exact(b)) => Count::Exact(a.saturating_add(b)),
+            (a, b) => match (a.at_most(), b.at_most()) {
+                (Some(a), Some(b)) => Count::AtMost(a.saturating_add(b)),
+                _ => Count::Unknown,
+            },
+        }
+    }
+
+    /// The shorter of two iterables walked together (`zip`).
+    fn shortest(self, other: Count) -> Count {
+        match (self, other) {
+            (Count::Exact(a), Count::Exact(b)) => Count::Exact(a.min(b)),
+            (a, b) => match (a.at_most(), b.at_most()) {
+                (Some(a), Some(b)) => Count::AtMost(a.min(b)),
+                _ => Count::Unknown,
+            },
+        }
+    }
+
+    /// At most as many (a set or `set(..)` may merge equal items).
+    fn loose(self) -> Count {
+        match self {
+            Count::Exact(n) => Count::AtMost(n),
+            c => c,
+        }
+    }
+}
+
+/// How an iteration sees a container's entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// Iterating the container itself (elements, dict keys).
+    Iter,
+    /// `d.items()`.
+    Items,
+    /// `d.keys()`.
+    Keys,
+    /// `d.values()`.
+    Values,
+}
+
+impl View {
+    /// Push the item a dict entry `k: v` gives under this view.
+    fn push<'e>(self, k: &'e Expr, v: &'e Expr, out: &mut Items<'e>) {
+        out.items.push(match self {
+            View::Items => Item::Pair(k, v),
+            View::Iter | View::Keys => Item::Value(k),
+            View::Values => Item::Value(v),
+        });
+    }
+}
+
 impl<'a> SemanticModel<'a> {
     /// The value binding `b` holds: what an assignment, annotated assignment, walrus,
     /// unpacking of a literal (`a, b = 1, 2`) or cache marker gave the name. `None` for
@@ -142,6 +298,50 @@ impl<'a> SemanticModel<'a> {
                     .is_some_and(|a| CONTAINER_MUTATORS.contains(&a)))
                 || self.item_stores.contains(&u.range.start())
         })
+    }
+
+    /// The in-place stores into the container binding `b` holds, in source order:
+    /// those made through a use `b` reaches (`rows = []` then `rows.append(r)`; an
+    /// append before the binding, or to another binding of the name, does not count).
+    pub fn stores(&self, b: BindingId) -> impl Iterator<Item = &Store<'a>> {
+        self.binding_uses(b)
+            .filter_map(|u| self.stores.get(&u.range.start()))
+    }
+
+    /// For an augmented assignment binding (`acc += part`): the target as read (a
+    /// name reaching its earlier value) and the value added.
+    pub fn augmented(&self, b: BindingId) -> Option<(&'a Expr, &'a Expr)> {
+        let binding = self.binding(b);
+        if binding.kind != BindingKind::AugAssign {
+            return None;
+        }
+        match self.stores.get(&binding.range.start())? {
+            Store {
+                container,
+                put: Put::Aug { value },
+            } => Some((container, value)),
+            _ => None,
+        }
+    }
+
+    /// The iterable a loop or comprehension variable binding walks: the `for`
+    /// loop's iterable, or the iterable of the comprehension generator whose target
+    /// binds it (`y` of `[.. for x in xs for y in x]` walks `x`). `None` for any other
+    /// binding.
+    pub fn iterable_of(&self, b: BindingId) -> Option<&'a Expr> {
+        let binding = self.binding(b);
+        if !matches!(
+            binding.kind,
+            BindingKind::LoopVar | BindingKind::ComprehensionVar
+        ) {
+            return None;
+        }
+        let node = self.loop_nodes.get(&binding.stmt_range)?;
+        node.targets
+            .iter()
+            .zip(&node.iters)
+            .find(|(t, _)| t.range().contains_range(binding.range))
+            .map(|(_, it)| *it)
     }
 
     /// One name hop: every binding that reaches `e` (a name) with the value it holds.
@@ -253,8 +453,11 @@ impl<'a> SemanticModel<'a> {
     /// The items iterating `e` yields, when they are written out: list / tuple / set
     /// literals (`*spread` items followed), dict literals (keys), `d.items()` (pairs),
     /// `d.keys()`, `d.values()`, through names under `h`, on every path that holds
-    /// one. `None` when no path does; `complete` is false when some path does not or
-    /// an item is not written out (an unknown `*spread`, a `**` entry).
+    /// one, plus what later stores put into a named container ([`Self::stores`]:
+    /// `append` / `add` / `insert` / `setdefault` items, `extend` / `update`
+    /// iterables, `d[k] = v` on a dict literal). `None` when no path does;
+    /// `complete` is false when some path does not or an item is not written out
+    /// (an unknown `*spread`, a `**` entry, a store of unknown items).
     pub fn items_of<'e>(&self, e: &'e Expr, h: Hops) -> Option<Items<'e>>
     where
         'a: 'e,
@@ -279,7 +482,112 @@ impl<'a> SemanticModel<'a> {
             out.complete &= ok;
             any |= ok;
         }
+        if any {
+            // `rows = [a]` then `rows.append(b)`: the literal is only the start.
+            self.stored_into(e, h, View::Iter, out);
+        }
         any
+    }
+
+    /// The items stores add to the containers `e`'s paths hold (see
+    /// [`Self::stores`]), as `view` sees them; a store whose items are not written
+    /// out (or a mutation not recorded as a store) makes `out` incomplete.
+    fn stored_into<'e>(&self, e: &'e Expr, h: Hops, view: View, out: &mut Items<'e>)
+    where
+        'a: 'e,
+    {
+        let Some((reached, h)) = self.hop(e, h) else {
+            return;
+        };
+        for r in reached {
+            let Some(v) = r.value else { continue };
+            self.binding_stored_into(r.binding, v, h, view, out);
+            if matches!(v, Expr::Name(_)) {
+                self.stored_into(v, h, view, out);
+            }
+        }
+    }
+
+    fn binding_stored_into<'e>(
+        &self,
+        b: BindingId,
+        held: &'e Expr,
+        h: Hops,
+        view: View,
+        out: &mut Items<'e>,
+    ) where
+        'a: 'e,
+    {
+        for u in self.binding_uses(b) {
+            let at = u.range.start();
+            let Some(s) = self.stores.get(&at) else {
+                // An unrecorded store, or a removal (`rows.pop()`): the written-out
+                // items are no longer exactly what the container holds.
+                if self.item_stores.contains(&at)
+                    || (u.called
+                        && u.attr.as_deref().is_some_and(|a| {
+                            CONTAINER_MUTATORS.contains(&a) || CONTAINER_REMOVERS.contains(&a)
+                        }))
+                {
+                    out.complete = false;
+                }
+                continue;
+            };
+            let known = match (s.put, view) {
+                (Put::Call { method, call }, _) if call.arguments.keywords.is_empty() => {
+                    let args = &call.arguments.args[..];
+                    let pos = |i: usize| args.get(i).filter(|a| !a.is_starred_expr());
+                    match (view, method, args.len()) {
+                        (View::Iter, "append" | "appendleft" | "add", 1) => {
+                            pos(0).map(|v| out.items.push(Item::Value(v))).is_some()
+                        }
+                        (View::Iter, "insert", 2) => {
+                            pos(1).map(|v| out.items.push(Item::Value(v))).is_some()
+                        }
+                        (View::Iter, "setdefault", 1 | 2) => {
+                            pos(0).map(|k| out.items.push(Item::Value(k))).is_some()
+                        }
+                        (View::Iter, "extend" | "update", 1) => {
+                            pos(0).is_some_and(|x| self.items_into(x, h, out))
+                        }
+                        (_, "setdefault", 2) => match (pos(0), pos(1)) {
+                            (Some(k), Some(v)) => {
+                                view.push(k, v, out);
+                                true
+                            }
+                            _ => false,
+                        },
+                        (_, "update", 1) => {
+                            let (dicts, complete) = match pos(0) {
+                                Some(x) => self.dicts_of(x, h),
+                                None => (Vec::new(), false),
+                            };
+                            for d in &dicts {
+                                for it in &d.items {
+                                    match &it.key {
+                                        Some(k) => view.push(k, &it.value, out),
+                                        None => out.complete = false,
+                                    }
+                                }
+                            }
+                            complete && !dicts.is_empty()
+                        }
+                        _ => false,
+                    }
+                }
+                // `d[k] = v` adds a key to a dict literal (on a list it replaces an
+                // element: unknown).
+                (Put::Item { key, value }, _) if matches!(held, Expr::Dict(_)) => {
+                    match view {
+                        View::Iter => out.items.push(Item::Value(key)),
+                        _ => view.push(key, value, out),
+                    }
+                    true
+                }
+                _ => false,
+            };
+            out.complete &= known;
+        }
     }
 
     /// The items of one value (no name): false when it is no written-out iterable.
@@ -323,23 +631,230 @@ impl<'a> SemanticModel<'a> {
                     return false;
                 }
                 out.complete &= complete;
+                let view = match method {
+                    "items" => View::Items,
+                    "keys" => View::Keys,
+                    _ => View::Values,
+                };
                 for d in dicts {
                     for it in &d.items {
                         let Some(k) = &it.key else {
                             out.complete = false;
                             continue;
                         };
-                        out.items.push(match method {
-                            "items" => Item::Pair(k, &it.value),
-                            "keys" => Item::Value(k),
-                            _ => Item::Value(&it.value),
-                        });
+                        view.push(k, &it.value, out);
                     }
                 }
+                // `d[k] = v` / `d.update({..})` after the literal.
+                self.stored_into(&a.value, inner, view, out);
             }
             _ => return false,
         }
         true
+    }
+
+    /// How many items the container `e` holds: list / tuple / set / dict literals
+    /// (`*spread` / `**spread` parts followed), `d.items()` / `.keys()` /
+    /// `.values()`, `enumerate` / `sorted` / `reversed` / `list` / `tuple` / `set` /
+    /// `iter` / `zip` (the shortest) and comprehensions without `if` (their first
+    /// iterable), through names on every reaching binding: the largest, exact only
+    /// when every path agrees. What later stores put into a named container counts
+    /// too ([`Self::stores`]: `rows = []` then `rows.append(r)` holds at most one
+    /// row); a store not written out, or one that may run more than once (inside a
+    /// loop or a function the container was not bound in), makes it unknown, a
+    /// removal (`rows.pop()`) makes it "at most". [`Count::Unknown`] for anything
+    /// else (`range(n)`, call results, parameters).
+    pub fn item_count(&self, e: &Expr, h: Hops) -> Count {
+        let elts = |elts: &[Expr]| -> Count {
+            let mut n = Count::Exact(0);
+            for x in elts {
+                n = n.plus(match x {
+                    Expr::Starred(st) => self.item_count(&st.value, h),
+                    _ => Count::Exact(1),
+                });
+            }
+            n
+        };
+        match e {
+            Expr::List(l) => elts(&l.elts),
+            Expr::Tuple(t) => elts(&t.elts),
+            Expr::Set(st) => elts(&st.elts).loose(),
+            Expr::Dict(d) => {
+                let mut n = Count::Exact(0);
+                for it in &d.items {
+                    n = n.plus(match &it.key {
+                        Some(_) => Count::Exact(1),
+                        // Keys of a `**spread` may repeat the dict's own.
+                        None => self.item_count(&it.value, h).loose(),
+                    });
+                }
+                n
+            }
+            Expr::Name(_) => {
+                let Some((reached, h)) = self.hop(e, h) else {
+                    return Count::Unknown;
+                };
+                let mut acc: Option<Count> = None;
+                for r in reached {
+                    let c = match r.value {
+                        Some(v) => self
+                            .item_count(v, h)
+                            .plus(self.stored_count(r.binding, v, h)),
+                        None => Count::Unknown,
+                    };
+                    acc = Some(acc.map_or(c, |a| a.or(c)));
+                }
+                acc.unwrap_or(Count::Unknown)
+            }
+            Expr::Call(c) => self.call_count(c, h),
+            Expr::ListComp(ast::ExprListComp { generators, .. })
+            | Expr::SetComp(ast::ExprSetComp { generators, .. })
+            | Expr::Generator(ast::ExprGenerator { generators, .. }) => match generators.first() {
+                Some(g) if g.ifs.is_empty() => {
+                    let n = self.item_count(&g.iter, h);
+                    if matches!(e, Expr::SetComp(_)) {
+                        n.loose()
+                    } else {
+                        n
+                    }
+                }
+                _ => Count::Unknown,
+            },
+            _ => Count::Unknown,
+        }
+    }
+
+    /// [`Self::item_count`] of a call: builtin wrappers keep their argument's items
+    /// (`zip` the shortest), `x.items()` / `.keys()` / `.values()` those of `x`.
+    fn call_count(&self, c: &ast::ExprCall, h: Hops) -> Count {
+        if let Some(q) = self.qualified_name(&c.func) {
+            match q.as_str() {
+                "builtins.enumerate" | "builtins.sorted" | "builtins.reversed"
+                | "builtins.list" | "builtins.tuple" | "builtins.iter" => {
+                    return c
+                        .arguments
+                        .args
+                        .first()
+                        .map_or(Count::Unknown, |a| self.item_count(a, h));
+                }
+                "builtins.set" => {
+                    return c
+                        .arguments
+                        .args
+                        .first()
+                        .map_or(Count::Unknown, |a| self.item_count(a, h).loose());
+                }
+                "builtins.zip" => {
+                    return c
+                        .arguments
+                        .args
+                        .iter()
+                        .map(|a| self.item_count(a, h))
+                        .reduce(Count::shortest)
+                        .unwrap_or(Count::Unknown);
+                }
+                _ => {}
+            }
+        }
+        match &*c.func {
+            Expr::Attribute(a) if matches!(a.attr.as_str(), "items" | "keys" | "values") => {
+                self.item_count(&a.value, h)
+            }
+            _ => Count::Unknown,
+        }
+    }
+
+    /// How many items the stores after binding `b` (holding `held`) add
+    /// ([`Self::item_count`]): "at most" once there is any store or removal, since
+    /// it may sit in a branch.
+    fn stored_count(&self, b: BindingId, held: &Expr, h: Hops) -> Count {
+        let binding = self.binding(b);
+        if !self.uses_final {
+            // Mid-walk (a binding's type is inferred when it is bound): the uses
+            // after this statement are not known yet, so ask pass 1's finished model.
+            return match &self.prior.stored_counts {
+                Some(counts) => counts
+                    .get(&(binding.range, binding.kind))
+                    .copied()
+                    .unwrap_or(Count::Exact(0)),
+                None => Count::Unknown,
+            };
+        }
+        let bound = binding.range.start();
+        let mut n = Count::Exact(0);
+        let mut any = false;
+        for u in self.binding_uses(b) {
+            let at = u.range.start();
+            let method = u.attr.as_deref().filter(|_| u.called);
+            let Some(s) = self.stores.get(&at) else {
+                if self.item_stores.contains(&at)
+                    || method.is_some_and(|m| CONTAINER_MUTATORS.contains(&m))
+                {
+                    return Count::Unknown;
+                }
+                any |= method.is_some_and(|m| CONTAINER_REMOVERS.contains(&m));
+                continue;
+            };
+            // `for r in data: rows.append(r)`: as many as the loop runs.
+            if self.in_loop_not_containing(at, bound)
+                || self.function_scope_at(at) != self.function_scope_at(bound)
+            {
+                return Count::Unknown;
+            }
+            any = true;
+            n = n.plus(match s.put {
+                Put::Call { method, call } if call.arguments.keywords.is_empty() => {
+                    let args = &call.arguments.args[..];
+                    if args.iter().any(Expr::is_starred_expr) {
+                        return Count::Unknown;
+                    }
+                    match (method, args.len()) {
+                        ("append" | "appendleft", 1) | ("insert", 2) => Count::Exact(1),
+                        ("add", 1) | ("setdefault", 1 | 2) => Count::AtMost(1),
+                        ("extend", 1) => self.item_count(&args[0], h),
+                        ("update", 1) => self.item_count(&args[0], h).loose(),
+                        _ => Count::Unknown,
+                    }
+                }
+                // `d[k] = v` adds a key to a dict (or replaces one); on a list it
+                // replaces an element (a slice store may resize it).
+                Put::Item { key, .. } | Put::ItemAug { key, .. } => match (held, key) {
+                    (_, Expr::Slice(_)) => Count::Unknown,
+                    (Expr::Dict(_), _) if matches!(s.put, Put::Item { .. }) => Count::AtMost(1),
+                    _ => Count::Exact(0),
+                },
+                _ => Count::Unknown,
+            });
+        }
+        if any { n.loose() } else { n }
+    }
+
+    /// [`Self::stored_count`] of every binding holding a value that some store or
+    /// removal touches, by target range and kind (carried into pass 2, see
+    /// [`crate::model::Prior`]).
+    pub(crate) fn stored_counts(&self) -> rustc_hash::FxHashMap<(TextRange, BindingKind), Count> {
+        let mut out = rustc_hash::FxHashMap::default();
+        for (i, binding) in self.bindings.iter().enumerate() {
+            let b = i as BindingId;
+            let Some(held) = self.held_value(b) else {
+                continue;
+            };
+            let touched = self.binding_uses(b).any(|u| {
+                self.stores.contains_key(&u.range.start())
+                    || self.item_stores.contains(&u.range.start())
+                    || (u.called
+                        && u.attr.as_deref().is_some_and(|a| {
+                            CONTAINER_MUTATORS.contains(&a) || CONTAINER_REMOVERS.contains(&a)
+                        }))
+            });
+            if touched {
+                out.insert(
+                    (binding.range, binding.kind),
+                    self.stored_count(b, held, Hops::DEFAULT),
+                );
+            }
+        }
+        out
     }
 
     /// For a `for` loop variable binding: the loop's whole target and the items its
@@ -509,6 +1024,226 @@ mod tests {
                         .as_deref(),
                     "items_of {src:?}"
                 );
+            });
+        }
+    }
+
+    /// Store shapes → the values `stores` finds for the bindings reaching the last
+    /// load of the name (order-aware, per binding).
+    #[test]
+    fn store_shapes() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "rows = []\nfor r in xs:\n    rows.append(r)\nrows",
+                "rows",
+                &["r"],
+            ),
+            ("d = {}\nd['k'] = v\nd", "d", &["v"]),
+            ("d = {}\nd['k'] += v\nd", "d", &["v"]),
+            (
+                "rows = []\nrows.extend(a, key=c)\nrows",
+                "rows",
+                &["a", "c"],
+            ),
+            ("s = set()\ns.add(a)\ns.update(b)\ns", "s", &["a", "b"]),
+            ("q = []\nq.insert(0, a)\nq", "q", &["0", "a"]),
+            // An append before the binding fills another value.
+            ("rows = f()\nrows.append(a)\nrows = []\nrows", "rows", &[]),
+            // Through an alias: not followed.
+            (
+                "rows = []\nother = rows\nother.append(z)\nrows",
+                "rows",
+                &[],
+            ),
+            // Not a mutator / not a name receiver.
+            (
+                "rows = []\nrows.count(a)\nself.rows.append(b)\nrows",
+                "rows",
+                &[],
+            ),
+            (
+                "if c:\n    rows = []\n    rows.append(a)\nelse:\n    rows = [b]\nrows",
+                "rows",
+                &["a"],
+            ),
+            ("x = []\nx += y\nx", "x", &[]),
+        ];
+        for (src, name, want) in cases {
+            at(src, name, |m, e| {
+                let Expr::Name(n) = e else { unreachable!() };
+                let got: Vec<String> = m
+                    .reaching(n)
+                    .iter()
+                    .flat_map(|b| m.stores(*b).flat_map(|s| s.values()))
+                    .map(|v| text(src, v))
+                    .collect();
+                assert_eq!(got, *want, "stores {src:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn augmented_binding() {
+        let src = "x = []\nx += y\nx";
+        at(src, "x", |m, e| {
+            let Expr::Name(n) = e else { unreachable!() };
+            let b = m.single_binding(n).expect("aug binding");
+            let (target, value) = m.augmented(b).expect("augmented");
+            assert_eq!(text(src, value), "y");
+            // The target as read reaches the earlier binding, which the `+=` stores into.
+            let Expr::Name(target) = target else {
+                panic!("a name")
+            };
+            let [prev] = m.reaching(target) else {
+                panic!("one earlier binding")
+            };
+            assert_eq!(text(src, m.held_value(*prev).expect("held")), "[]");
+            let put: Vec<_> = m.stores(*prev).flat_map(|s| s.values()).collect();
+            assert_eq!(put.len(), 1);
+            assert!(m.augmented(*prev).is_none());
+        });
+    }
+
+    /// Loop / comprehension variables → the iterable `iterable_of` answers.
+    #[test]
+    fn iterable_shapes() {
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            ("for k, v in d.items():\n    k", "k", Some("d.items()")),
+            ("for r in rows:\n    r", "r", Some("rows")),
+            ("[y for x in xs for y in x]", "y", Some("x")),
+            ("[x for x in xs for y in x]", "x", Some("xs")),
+            ("{k: v for k, v in pairs}", "v", Some("pairs")),
+            (
+                "[i for i, r in enumerate(rows)]",
+                "i",
+                Some("enumerate(rows)"),
+            ),
+            ("(r for r in it)", "r", Some("it")),
+            ("x = 1\nx", "x", None),
+            ("def f(p):\n    p", "p", None),
+        ];
+        for (src, name, want) in cases {
+            at(src, name, |m, e| {
+                let Expr::Name(n) = e else { unreachable!() };
+                let got = m
+                    .reaching(n)
+                    .first()
+                    .and_then(|b| m.iterable_of(*b))
+                    .map(|v| text(src, v));
+                assert_eq!(got.as_deref(), *want, "iterable_of {src:?}");
+            });
+        }
+    }
+
+    /// Containers filled after their literal: `items_of` adds what the stores put in
+    /// (texts) and is complete only when every store's items are written out.
+    #[test]
+    fn items_after_stores() {
+        let cases: &[(&str, &str, &[&str], bool)] = &[
+            ("x = [1]\nx.append(2)\nx", "x", &["1", "2"], true),
+            (
+                "x = [1]\nx.insert(0, 2)\nx.extend([3, 4])\nx",
+                "x",
+                &["1", "2", "3", "4"],
+                true,
+            ),
+            ("x = [1]\nx.extend(f())\nx", "x", &["1"], false),
+            ("x = [1]\nx[0] = 5\nx", "x", &["1"], false),
+            ("d = {'a': 1}\nd['b'] = 2\nd", "d", &["'a'", "'b'"], true),
+            (
+                "D = {'a': 1}\nD['b'] = 2\nD.update({'c': 3})\nP = D.items()\nP",
+                "P",
+                &["'a':1", "'b':2", "'c':3"],
+                true,
+            ),
+            (
+                "D = {'a': 1}\nD.update(e)\nV = D.values()\nV",
+                "V",
+                &["1"],
+                false,
+            ),
+            (
+                "D = {'a': 1}\nD.setdefault('b', 2)\nK = D.keys()\nK",
+                "K",
+                &["'a'", "'b'"],
+                true,
+            ),
+            // An append to an earlier value of the name is not this list's.
+            ("x = [1]\nx.append(2)\nx = [3]\nx", "x", &["3"], true),
+            // Through a name bound to the container.
+            ("A = [1]\nA.add(2)\nB = A\nB", "B", &["1", "2"], true),
+            // A removal: the items are no longer exactly what it holds.
+            ("x = [1]\nx.pop()\nx", "x", &["1"], false),
+        ];
+        for (src, name, want, complete) in cases {
+            at(src, name, |m, e| {
+                let it = m.items_of(e, Hops::DEFAULT).expect("literal items");
+                let got: Vec<String> = it
+                    .items
+                    .iter()
+                    .map(|it| match it {
+                        Item::Value(v) => text(src, v),
+                        Item::Pair(k, v) => format!("{}:{}", text(src, k), text(src, v)),
+                    })
+                    .collect();
+                assert_eq!(got, *want, "items {src:?}");
+                assert_eq!(it.complete, *complete, "complete {src:?}");
+            });
+        }
+    }
+
+    /// One table for "how many items does this hold?".
+    #[test]
+    fn item_counts() {
+        use Count::{AtMost, Exact, Unknown};
+        let cases: &[(&str, Count)] = &[
+            // Literals.
+            ("x = [1, 2, 3]\nx", Exact(3)),
+            ("x = (1, 2)\nx", Exact(2)),
+            ("x = []\nx", Exact(0)),
+            ("x = {1, 2}\nx", AtMost(2)),
+            ("x = {'a': 1, 'b': 2}\nx", Exact(2)),
+            ("o = {'a': 1}\nx = {'b': 1, **o}\nx", AtMost(2)),
+            ("x = {'a': 1, **o}\nx", Unknown),
+            // Names: every path, the largest; exact only when they agree.
+            ("if c:\n    x = [1]\nelse:\n    x = [1, 2]\nx", AtMost(2)),
+            ("if c:\n    x = [1, 2]\nelse:\n    x = [3, 4]\nx", Exact(2)),
+            ("if c:\n    x = [1]\nelse:\n    x = f()\nx", Unknown),
+            ("a = [1, 2]\nx = a\nx", Exact(2)),
+            ("def f(x):\n    return x", Unknown),
+            // Spreads.
+            ("a = [1, 2]\nx = [*a, 3]\nx", Exact(3)),
+            ("x = [*a, 3]\nx", Unknown),
+            // Later stores: counted once, "at most" (a store may sit in a branch).
+            ("x = [1]\nx.append(2)\nx", AtMost(2)),
+            ("x = [1]\nx.extend([2, 3])\nx", AtMost(3)),
+            ("x = [1]\nx.extend(f())\nx", Unknown),
+            ("x = [1]\nx[0] = 2\nx", AtMost(1)),
+            ("x = [1]\nx[1:] = y\nx", Unknown),
+            ("x = {}\nx['k'] = 2\nx", AtMost(1)),
+            ("x = [1, 2]\nx.pop()\nx", AtMost(2)),
+            ("a = [1]\na.append(2)\nx = a\nx", AtMost(2)),
+            // A store that may run more than once: unknown.
+            ("x = []\nfor r in data:\n    x.append(r)\nx", Unknown),
+            ("x = []\ndef f(r):\n    x.append(r)\nx", Unknown),
+            ("x = []\n[x.append(r) for r in data]\nx", Unknown),
+            // Views and wrappers.
+            ("d = {'a': 1, 'b': 2}\nx = d.items()\nx", Exact(2)),
+            ("x = sorted([3, 1])\nx", Exact(2)),
+            ("x = set([1, 1])\nx", AtMost(2)),
+            ("x = zip([1, 2, 3], (4, 5))\nx", Exact(2)),
+            ("x = [y for y in [1, 2]]\nx", Exact(2)),
+            ("x = [y for y in [1, 2] if y]\nx", Unknown),
+            ("x = range(3)\nx", Unknown),
+            (
+                "x = []\nfor b in bikes:\n  for d in reversed(range(3)):\n    if c:\n      x.append({'a': 1})\ndf = f(x, s)\nx",
+                Unknown,
+            ),
+            ("x = []\nfor i in range(800):\n    x.append(i)\nx", Unknown),
+        ];
+        for (src, want) in cases {
+            at(src, "x", |m, e| {
+                assert_eq!(m.item_count(e, Hops::DEFAULT), *want, "{src:?}");
             });
         }
     }

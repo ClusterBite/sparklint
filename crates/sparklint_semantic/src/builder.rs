@@ -11,10 +11,12 @@ use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::annotation::Annotation;
 use crate::api::{self, canonical_qualified};
 use crate::evidence::{self, Evidence};
 use crate::model::*;
 use crate::types::{Elem, Ty, TypeInfo};
+use crate::values::{Put, Store};
 
 type Env = FxHashMap<String, Vec<BindingId>>;
 
@@ -48,6 +50,7 @@ pub fn build_model<'a>(
     prior.class_attrs = pass1.class_attrs.clone();
     prior.arg_evidence = pass1.arg_evidence.clone();
     prior.pandas_used = pandas_used;
+    prior.stored_counts = Some(pass1.stored_counts());
     drop(pass1);
     // Pass 2: the final model.
     let mut m = Walker::run(module, source_len, opts, external, prior);
@@ -138,6 +141,7 @@ impl<'a> Walker<'a> {
             }
         }
         self.m.binding_uses = per_binding;
+        self.m.uses_final = true;
         self.m
     }
 
@@ -323,19 +327,12 @@ impl<'a> Walker<'a> {
         }
         self.m.loop_nodes.insert(range, node);
         let func_scope = self.func_scope_of(self.scope);
-        let literal_len = iter.and_then(|i| match i {
-            Expr::List(l) => Some(l.elts.len()),
-            Expr::Tuple(t) => Some(t.elts.len()),
-            Expr::Set(s) => Some(s.elts.len()),
-            _ => None,
-        });
         self.m.loops.push(LoopInfo {
             kind,
             range,
             body,
             iter: iter.map(Ranged::range),
             func_scope,
-            literal_len,
             once: crate::loop_exit::once_regions(stmts),
         });
     }
@@ -492,6 +489,11 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Record an in-place store into the container the name `n` holds.
+    fn record_store(&mut self, n: &'a Expr, put: Put<'a>) {
+        self.m.stores.insert(n.start(), Store { container: n, put });
+    }
+
     /// Bind a `for` / comprehension target with element typing (enumerate, zip).
     fn bind_loop_target(
         &mut self,
@@ -561,104 +563,14 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// The normalised annotation `e` (names resolved in the current scope).
+    fn annotation(&self, e: &Expr) -> Annotation {
+        Annotation::read(e, &|x| self.qualified_of_annotation_name(x))
+    }
+
+    /// The oracle's type for annotation `e`.
     fn resolve_annotation(&self, e: &Expr) -> Option<TypeInfo> {
-        match e {
-            Expr::StringLiteral(s) => {
-                let parsed = ruff_python_parser::parse_expression(s.value.to_str()).ok()?;
-                self.resolve_annotation(parsed.expr())
-            }
-            Expr::NoneLiteral(_) => Some(TypeInfo::certain(Ty::NoneTy)),
-            Expr::Name(_) | Expr::Attribute(_) => {
-                if let Some(q) = self.qualified_of_annotation_name(e) {
-                    if q.starts_with("py4j.") {
-                        // JVM handles (`self._jdf: JavaObject`) are never Spark values.
-                        return Some(TypeInfo::certain(Ty::Object));
-                    }
-                    return api::annotation_type(&q).map(TypeInfo::certain);
-                }
-                // Unresolved bare names (forward refs without import).
-                let last = match e {
-                    Expr::Name(n) => n.id.as_str(),
-                    Expr::Attribute(a) => a.attr.as_str(),
-                    _ => return None,
-                };
-                let t = match last {
-                    "DataFrame" if matches!(e, Expr::Name(_)) => Ty::DataFrame,
-                    "SparkSession" => Ty::SparkSession,
-                    "Column" => Ty::Column,
-                    "WindowSpec" => Ty::WindowSpec,
-                    "GroupedData" => Ty::GroupedData,
-                    "JavaObject" | "JavaMember" | "JavaClass" | "JVMView" | "JavaGateway" => {
-                        return Some(TypeInfo::certain(Ty::Object));
-                    }
-                    _ => return None,
-                };
-                Some(TypeInfo::likely(t))
-            }
-            Expr::Subscript(s) => {
-                let base = self
-                    .qualified_of_annotation_name(&s.value)
-                    .unwrap_or_else(|| match &*s.value {
-                        Expr::Name(n) => format!("typing.{}", n.id.as_str()),
-                        _ => String::new(),
-                    });
-                let last = base.rsplit('.').next().unwrap_or("");
-                match last {
-                    "Optional" | "Annotated" | "Final" | "ClassVar" => {
-                        let inner = match &*s.slice {
-                            Expr::Tuple(t) => t.elts.first()?,
-                            other => other,
-                        };
-                        self.resolve_annotation(inner)
-                    }
-                    "Union" => {
-                        let Expr::Tuple(t) = &*s.slice else {
-                            return self.resolve_annotation(&s.slice);
-                        };
-                        let tys: Vec<TypeInfo> = t
-                            .elts
-                            .iter()
-                            .filter_map(|x| self.resolve_annotation(x))
-                            .filter(|t| t.ty != Ty::NoneTy)
-                            .collect();
-                        match tys.as_slice() {
-                            [one] => Some(*one),
-                            _ => None,
-                        }
-                    }
-                    "list" | "List" | "Sequence" | "Iterable" | "Iterator" | "Generator"
-                    | "Collection" | "MutableSequence" => {
-                        let inner = match &*s.slice {
-                            Expr::Tuple(t) => t.elts.first(),
-                            other => Some(other),
-                        };
-                        let elem = inner
-                            .and_then(|i| self.resolve_annotation(i))
-                            .map(|t| t.ty.elem())
-                            .unwrap_or(Elem::Unknown);
-                        Some(TypeInfo::certain(Ty::List(elem)))
-                    }
-                    "dict" | "Dict" | "Mapping" | "MutableMapping" => {
-                        Some(TypeInfo::certain(Ty::Dict))
-                    }
-                    "tuple" | "Tuple" => Some(TypeInfo::certain(Ty::Tuple)),
-                    "set" | "Set" | "FrozenSet" | "frozenset" => Some(TypeInfo::certain(Ty::Set)),
-                    _ => None,
-                }
-            }
-            Expr::BinOp(b) if b.op == ast::Operator::BitOr => {
-                let l = self.resolve_annotation(&b.left);
-                let r = self.resolve_annotation(&b.right);
-                match (l, r) {
-                    (Some(l), Some(r)) if l.ty == Ty::NoneTy => Some(r),
-                    (Some(l), Some(r)) if r.ty == Ty::NoneTy => Some(l),
-                    (Some(l), Some(r)) if l.ty == r.ty => Some(l),
-                    (Some(l), None) if l.ty != Ty::NoneTy => None,
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
+        self.annotation(e).type_info()
     }
 
     // ---------------------------------------------------------------- functions
@@ -731,7 +643,12 @@ impl<'a> Walker<'a> {
                 .class_methods
                 .insert((cls, f.name.as_str().to_string()), fscope);
         }
-        let annotated_return = f.returns.as_ref().and_then(|r| self.resolve_annotation(r));
+        let annotated_return = f.returns.as_ref().and_then(|r| {
+            let ann = self.annotation(r);
+            let ti = ann.type_info();
+            self.m.return_annotations.insert(r.range(), ann);
+            ti
+        });
         let idx = if let Some(i) = self.m.func_by_scope.get(&fscope) {
             *i
         } else {
@@ -1063,11 +980,37 @@ impl<'a> Walker<'a> {
                 self.visit_expr(&a.value);
                 let ti = self.m.ty_of(&a.value);
                 for t in &a.targets {
+                    if let Expr::Subscript(s) = t
+                        && let n @ Expr::Name(_) = &*s.value
+                    {
+                        self.record_store(
+                            n,
+                            Put::Item {
+                                key: &s.slice,
+                                value: &a.value,
+                            },
+                        );
+                    }
                     self.bind_target(t, Some(&a.value), ti, BindingKind::Assign, stmt.range());
                 }
             }
             Stmt::AugAssign(a) => {
                 self.visit_expr(&a.value);
+                match &*a.target {
+                    n @ Expr::Name(_) => self.record_store(n, Put::Aug { value: &a.value }),
+                    Expr::Subscript(s) => {
+                        if let n @ Expr::Name(_) = &*s.value {
+                            self.record_store(
+                                n,
+                                Put::ItemAug {
+                                    key: &s.slice,
+                                    value: &a.value,
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
                 if let Expr::Name(n) = &*a.target {
                     let reaching = self.lookup(n.id.as_str());
                     let old = self.type_of_reaching(&reaching, n.id.as_str());
@@ -1149,6 +1092,7 @@ impl<'a> Walker<'a> {
                     crate::loop_character::LoopNode {
                         iter: Some(&f.iter),
                         targets: vec![&f.target],
+                        iters: vec![&f.iter],
                         test: None,
                         body: &f.body,
                     },
@@ -1172,6 +1116,7 @@ impl<'a> Walker<'a> {
                     crate::loop_character::LoopNode {
                         iter: None,
                         targets: Vec::new(),
+                        iters: Vec::new(),
                         test: Some(&wh.test),
                         body: &wh.body,
                     },
@@ -1337,6 +1282,7 @@ impl<'a> Walker<'a> {
             crate::loop_character::LoopNode {
                 iter: Some(&first.iter),
                 targets: generators.iter().map(|g| &g.target).collect(),
+                iters: generators.iter().map(|g| &g.iter).collect(),
                 test: None,
                 body: &[],
             },
@@ -1431,8 +1377,18 @@ impl<'a> Visitor<'a> for Walker<'a> {
                 self.pending_attr = None;
             }
             Expr::Call(c) => {
-                if let Expr::Attribute(_) = &*c.func {
+                if let Expr::Attribute(a) = &*c.func {
+                    if let n @ Expr::Name(_) = &*a.value
+                        && let Some(method) = crate::values::CONTAINER_MUTATORS
+                            .iter()
+                            .find(|m| **m == a.attr.as_str())
+                    {
+                        self.record_store(n, Put::Call { method, call: c });
+                    }
                     self.pending_attr = Some(("\0call".to_string(), true));
+                    if a.attr.as_str() == "partitionBy" {
+                        self.m.partition_calls.insert(c.range(), c);
+                    }
                 }
                 self.visit_expr(&c.func);
                 self.pending_attr = None;

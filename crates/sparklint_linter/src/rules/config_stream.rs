@@ -436,20 +436,28 @@ pub fn trigger_once_deprecated(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr)
     if sc.class() != Ty::DataStreamWriter {
         return;
     }
+    // pyspark accepts only `once=True` (anything else raises), so read the flag as a
+    // constant: `ONCE = True` ... `trigger(once=ONCE)` is the same call.
     let Some(kw) = c.arguments.keywords.iter().find(|k| {
         k.arg.as_ref().is_some_and(|a| a.as_str() == "once")
-            && matches!(&k.value, Expr::BooleanLiteral(b) if b.value)
+            && ch.model.constant(&k.value).and_then(|v| v.as_bool()) == Some(true)
     }) else {
         return;
     };
     let mut d = msg!(STM002, kw.range);
     // Only one trigger may be set: with another trigger keyword the call already raises
     // ("Multiple triggers not allowed"), and swapping the keyword would not fix that.
+    // pyspark counts only arguments that are not None (`processingTime=None` is unset).
     let other_trigger = c.arguments.keywords.iter().any(|k| {
         k.arg
             .as_ref()
             .is_some_and(|a| matches!(a.as_str(), "processingTime" | "continuous" | "availableNow"))
-    }) || !c.arguments.args.is_empty();
+            && ch.model.given(&k.value).is_some()
+    }) || c
+        .arguments
+        .args
+        .iter()
+        .any(|a| a.is_starred_expr() || ch.model.given(a).is_some());
     if ch.settings.spark_version >= (3, 3) && !other_trigger {
         d = d.with_fix(Fix::safe(
             "Replace with `availableNow=True`",

@@ -151,9 +151,10 @@ types-aliases = ["T"]
   at least this many distinct aggregates over different columns. `0` turns it off.
 - **`zorder-max-columns`**: [IOD020](rules/IOD020.md) reports `ZORDER BY` with more
   columns than this. `0` turns it off.
-- **`driver-loop-small-max`**: [ACT005](rules/ACT005.md) and [IOD006](rules/IOD006.md)
-  report a loop over a literal or constant list of at most this many items as info (a few
-  iterations, not N); only the loop the action or write sits in counts.
+- **`driver-loop-small-max`**: [ACT005](rules/ACT005.md), [IOD006](rules/IOD006.md),
+  [PRF001](rules/PRF001.md) and [PRF002](rules/PRF002.md) report a loop over a literal or
+  constant list of at most this many items as info (a few iterations, not N); only the loop
+  the action, write or loop-carried frame sits in counts.
 - **`broadcast-threshold-max`**: [CFG007](rules/CFG007.md) reports
   `autoBroadcastJoinThreshold` at or above this size (`"1g"`, `"512m"`, bytes). `"0"`
   turns it off.

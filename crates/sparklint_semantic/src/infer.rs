@@ -1,6 +1,6 @@
 //! The type oracle: `ty_of(expr)` and `qualified_name(expr)`.
 
-use crate::constant::int_literal;
+use crate::constant::{Const, Overflow};
 use ruff_python_ast::{self as ast, Expr, Number, Operator, UnaryOp};
 use ruff_text_size::Ranged;
 
@@ -10,6 +10,7 @@ use crate::facts::Columns;
 use crate::facts::{Facts, FileText, Local, Step};
 use crate::library;
 use crate::model::{BindingId, BindingKind, SemanticModel};
+use crate::returns;
 use crate::sql::SqlText;
 use crate::transform::{self, Cols, Combine, Rows};
 use crate::types::{Confidence, Elem, Ty, TypeInfo};
@@ -648,7 +649,7 @@ impl<'a> SemanticModel<'a> {
             });
         }
         if let Some(m) = q.strip_prefix("pyspark.sql.Window.") {
-            let facts = window_facts(Facts::WINDOW_CLASS, m, c);
+            let facts = window_facts(self, Facts::WINDOW_CLASS, m, c);
             return Some(TypeInfo::certain(Ty::WindowSpec).with_facts(facts));
         }
         let t = match q {
@@ -673,18 +674,6 @@ impl<'a> SemanticModel<'a> {
             | "structlog.getLogger"
             | "logging.LoggerAdapter"
             | "logging.Logger" => Ty::Logger,
-            "builtins.len" | "builtins.int" | "builtins.hash" | "builtins.id" => Ty::Int,
-            "builtins.str" | "builtins.repr" | "builtins.format" => Ty::Str,
-            "builtins.float" => Ty::Float,
-            "builtins.bool"
-            | "builtins.isinstance"
-            | "builtins.hasattr"
-            | "builtins.any"
-            | "builtins.all" => Ty::Bool,
-            "builtins.dict" => Ty::Dict,
-            "builtins.set" | "builtins.frozenset" => Ty::Set,
-            "builtins.tuple" => Ty::Tuple,
-            "builtins.print" => Ty::NoneTy,
             "builtins.list" | "builtins.sorted" | "builtins.reversed" => {
                 let inner = c.arguments.args.first().map(|a| self.ty_of(a));
                 let mut t = TypeInfo::certain(Ty::List(match inner.map(|t| t.ty) {
@@ -698,10 +687,12 @@ impl<'a> SemanticModel<'a> {
                 }
                 return Some(t);
             }
-            "builtins.range" | "builtins.enumerate" | "builtins.zip" | "builtins.map"
-            | "builtins.filter" => Ty::List(Elem::Unknown),
             "functools.reduce" => return Some(self.reduce_type(c)),
             _ => {
+                // Python builtins / stdlib: the one result table.
+                if let Some(t) = returns::call_ty(q) {
+                    return Some(TypeInfo::certain(t));
+                }
                 if let Some(rest) = q.strip_prefix("pandas.") {
                     if rest == "DataFrame"
                         || rest.starts_with("read_")
@@ -724,7 +715,31 @@ impl<'a> SemanticModel<'a> {
                         || rest.starts_with("read_")
                         || matches!(rest, "concat" | "from_pandas" | "range" | "sql")
                     {
-                        return Some(TypeInfo::certain(Ty::PandasOnSparkFrame));
+                        let mut t = TypeInfo::certain(Ty::PandasOnSparkFrame);
+                        match rest {
+                            // `ps.range(10)` / `ps.range(0, 10, 2)`: as many rows as Spark's.
+                            "range" => {
+                                if let Some(n) = self.range_rows(c, "end") {
+                                    t.facts.bounded = Some(n);
+                                    t.facts.row_limited = true;
+                                }
+                            }
+                            // `ps.DataFrame({..})`, `ps.Series([..])`, `ps.from_pandas(pdf)`:
+                            // built from data already in driver memory.
+                            "DataFrame" | "Series" | "from_pandas" => {
+                                let kw = if rest == "from_pandas" {
+                                    "pobj"
+                                } else {
+                                    "data"
+                                };
+                                if let Some(data) = call_arg(c, 0, kw) {
+                                    let d = self.ty_of(data).ty;
+                                    t.facts.local = Local::of_data(d) || d == Ty::Dict;
+                                }
+                            }
+                            _ => {}
+                        }
+                        return Some(t);
                     }
                     return None;
                 }
@@ -841,7 +856,7 @@ impl<'a> SemanticModel<'a> {
             },
             Ty::SparkSession | Ty::SqlContext => self.session_method(recv, m, c),
             Ty::WindowSpec => {
-                let facts = window_facts(recv.facts, m, c);
+                let facts = window_facts(self, recv.facts, m, c);
                 TypeInfo::certain(Ty::WindowSpec)
                     .with_confidence(conf)
                     .with_facts(facts)
@@ -891,16 +906,9 @@ impl<'a> SemanticModel<'a> {
             },
             Ty::List(_) | Ty::Str | Ty::Dict | Ty::Set | Ty::Tuple | Ty::Int | Ty::Float => {
                 match (recv.ty, m) {
-                    (Ty::Str, "join" | "format" | "lower" | "upper" | "strip" | "replace") => {
-                        TypeInfo::certain(Ty::Str)
-                    }
-                    (Ty::Str, "split") => TypeInfo::certain(Ty::List(Elem::Str)),
-                    (Ty::List(_) | Ty::Str, "count" | "index") => TypeInfo::certain(Ty::Int),
                     (Ty::List(_), "copy") => recv,
-                    (Ty::Set, "union" | "intersection" | "difference") => {
-                        TypeInfo::certain(Ty::Set)
-                    }
-                    _ => TypeInfo::UNKNOWN,
+                    // The one Python result table.
+                    (t, m) => returns::method_ty(t, m).map_or(TypeInfo::UNKNOWN, TypeInfo::certain),
                 }
             }
             Ty::SparkContext => self.context_method(recv, m, c),
@@ -924,12 +932,9 @@ impl<'a> SemanticModel<'a> {
                 if t == Ty::Rdd && matches!(mi.returns, Ty::List(_)) {
                     out.facts.from_spark = true;
                     out.facts.bounded = match m {
-                        "take" | "takeOrdered" | "top" | "takeSample" => c
-                            .arguments
-                            .args
-                            .first()
-                            .and_then(int_literal)
-                            .map(|n| n.max(0) as u64),
+                        "take" | "takeOrdered" | "top" | "takeSample" => {
+                            c.arguments.args.first().and_then(|a| self.row_count(a))
+                        }
                         _ => recv.facts.bounded,
                     };
                 }
@@ -947,7 +952,7 @@ impl<'a> SemanticModel<'a> {
             // Driver-built rows, as many as the literal holds.
             "parallelize" => {
                 if let Some(n) =
-                    call_arg(c, 0, "c").and_then(|a| self.literal_rows(a, Hops::DEFAULT))
+                    call_arg(c, 0, "c").and_then(|a| self.item_count(a, Hops::DEFAULT).at_most())
                 {
                     out.facts.bounded = Some(n);
                     out.facts.row_limited = true;
@@ -959,32 +964,6 @@ impl<'a> SemanticModel<'a> {
             _ => {}
         }
         out
-    }
-
-    /// How many items a literal list / tuple `e` holds (the largest, when a name holds
-    /// one on every path and is never filled later). `None` for anything else, a
-    /// starred item, or a container mutated after its literal (`rows.append(..)`).
-    fn literal_rows(&self, e: &Expr, h: Hops) -> Option<u64> {
-        let elts = match e {
-            Expr::List(l) => &l.elts,
-            Expr::Tuple(t) => &t.elts,
-            Expr::Name(_) => {
-                let (reached, h) = self.hop(e, h)?;
-                return reached
-                    .iter()
-                    .map(|r| {
-                        if self.mutated(r.binding) {
-                            return None;
-                        }
-                        self.literal_rows(r.value?, h)
-                    })
-                    .collect::<Option<Vec<_>>>()?
-                    .into_iter()
-                    .max();
-            }
-            _ => return None,
-        };
-        (!elts.iter().any(Expr::is_starred_expr)).then_some(elts.len() as u64)
     }
 
     /// `rdd.m(..)`: the API model's result. An RDD result takes the step's facts (row
@@ -1037,9 +1016,10 @@ impl<'a> SemanticModel<'a> {
     }
 
     /// `f` picks the second item of a pair: `lambda kv: kv[1]` (any parameter name,
-    /// `kv[-1]`), a name bound to such a lambda on every path, `operator.itemgetter(1)`.
+    /// `kv[-1]`, an index held in a constant), a name bound to such a lambda on every
+    /// path, `operator.itemgetter(1)`.
     fn second_item(&self, f: &Expr) -> bool {
-        let second = |i: &Expr| matches!(int_literal(i), Some(1 | -1));
+        let second = |i: &Expr| matches!(self.const_int(i), Some(1 | -1));
         match f {
             Expr::Lambda(l) => {
                 let Some(p) = l.parameters.as_deref() else {
@@ -1073,17 +1053,37 @@ impl<'a> SemanticModel<'a> {
         }
     }
 
+    /// Row count of `spark.range(..)` / `ps.range(..)` (`range(n)`, `range(start, end
+    /// [, step])`, also as `start=` / `end=` / `step=` keywords) when it is a constant of
+    /// at most [`SMALL_RANGE`] rows. A step that is not a positive constant keeps
+    /// `end - start` (an upper bound for any step).
+    fn range_rows(&self, c: &ast::ExprCall, end_kw: &str) -> Option<u64> {
+        let start = call_arg(c, 0, "start").and_then(|a| self.const_int(a));
+        let end = call_arg(c, 1, end_kw);
+        let span = match (start, end) {
+            (Some(s), Some(e)) => self.const_int(e)?.checked_sub(s)?,
+            // `range(n)`: rows 0..n.
+            (Some(n), None) => n,
+            _ => return None,
+        };
+        let rows = match call_arg(c, 2, "step").and_then(|a| self.const_int(a)) {
+            Some(step) if step > 0 && span > 0 => (span - 1) / step + 1,
+            _ => span,
+        };
+        (0..=i128::from(SMALL_RANGE))
+            .contains(&rows)
+            .then_some(rows as u64)
+    }
+
     fn session_method(&self, recv: TypeInfo, m: &str, c: &ast::ExprCall) -> TypeInfo {
         let conf = recv.confidence;
         match m {
             "createDataFrame" => {
                 let mut t = TypeInfo::certain(Ty::DataFrame).with_confidence(conf);
                 if let Some(data) = call_arg(c, 0, "data") {
-                    match data {
-                        Expr::List(l) => t.facts.bounded = Some(l.elts.len() as u64),
-                        Expr::Tuple(l) => t.facts.bounded = Some(l.elts.len() as u64),
-                        _ => {}
-                    }
+                    // As many rows as the data holds, the same count as
+                    // `sc.parallelize(data)` (names, spreads, later stores).
+                    t.facts.bounded = self.item_count(data, Hops::DEFAULT).at_most();
                     t.facts.row_limited = t.facts.bounded.is_some();
                     let d = self.ty_of(data).ty;
                     t.facts.local = Local::of_data(d);
@@ -1092,19 +1092,8 @@ impl<'a> SemanticModel<'a> {
             }
             "range" => {
                 let mut t = TypeInfo::certain(Ty::DataFrame).with_confidence(conf);
-                let args = &c.arguments.args;
-                let n = match (
-                    args.first().and_then(int_literal),
-                    args.get(1).and_then(int_literal),
-                ) {
-                    (Some(s), Some(e)) => Some(e - s),
-                    (Some(n), None) if args.len() == 1 => Some(n),
-                    _ => None,
-                };
-                if let Some(n) = n
-                    && (0..=SMALL_RANGE).contains(&n)
-                {
-                    t.facts.bounded = Some(n as u64);
+                if let Some(n) = self.range_rows(c, "end") {
+                    t.facts.bounded = Some(n);
                     t.facts.row_limited = true;
                 }
                 t
@@ -1124,6 +1113,10 @@ impl<'a> SemanticModel<'a> {
                         t.facts.row_limited = !q.aggregates_table();
                     } else if q.catalog_metadata() {
                         t.facts.local = true;
+                    } else if q.reduces_rows() {
+                        // `WHERE` / `GROUP BY` / `DISTINCT` / `TABLESAMPLE` at the top
+                        // level, like the DataFrame reducing steps.
+                        t.facts.reduced = true;
                     }
                 }
                 t
@@ -1513,29 +1506,29 @@ fn is_fluent_method(m: &str) -> bool {
 }
 
 /// WindowSpec fact transitions for `Window.<m>(…)` / `spec.<m>(…)`.
-fn window_facts(facts: Facts, m: &str, c: &ast::ExprCall) -> Facts {
-    match window_step(m, c) {
+fn window_facts(model: &SemanticModel, facts: Facts, m: &str, c: &ast::ExprCall) -> Facts {
+    match window_step(model, m, c) {
         Some(step) => facts.after(&step),
         None => facts,
     }
 }
 
 /// The [`Step`] a WindowSpec method takes, if it changes any fact.
-fn window_step(m: &str, c: &ast::ExprCall) -> Option<Step> {
+fn window_step(model: &SemanticModel, m: &str, c: &ast::ExprCall) -> Option<Step> {
     match m {
         "partitionBy" => {
             let any_key = !c.arguments.args.is_empty() || !c.arguments.keywords.is_empty();
             let only_empty_list = c.arguments.args.len() == 1
                 && matches!(&c.arguments.args[0], Expr::List(l) if l.elts.is_empty());
-            (any_key && !only_empty_list).then_some(Step::PartitionBy)
+            (any_key && !only_empty_list).then_some(Step::PartitionBy { call: c.range() })
         }
         "orderBy" => Some(Step::OrderBy),
         "rowsBetween" | "rangeBetween" => {
             let start = ast_arg(c, 0, "start");
             let end = ast_arg(c, 1, "end");
             Some(Step::Frame {
-                growing: start.is_some_and(|s| frame_bound(s) == Some(Bound::Unbounded))
-                    && end.is_some_and(|e| frame_bound(e) == Some(Bound::Finite)),
+                growing: start.is_some_and(|s| frame_bound(model, s) == Some(Bound::Unbounded))
+                    && end.is_some_and(|e| frame_bound(model, e) == Some(Bound::Finite)),
             })
         }
         _ => None,
@@ -1562,10 +1555,15 @@ enum Bound {
 /// (pyspark maps |n| ≥ sys.maxsize to unbounded) and constant ints reaching
 /// [`crate::sql::RUNNING_FRAME_OFFSET`] rows or more (`-10**9`, `-(2**63)`: the
 /// partition start in practice) are unbounded; `Window.currentRow` and other constant
-/// ints are finite. Anything else is unknown.
-fn frame_bound(e: &Expr) -> Option<Bound> {
+/// ints are finite. Ints are read by the shared constant reader (names followed) with
+/// [`Overflow::Saturate`]: an int too large for `i128` is still unbounded. Anything
+/// else is unknown.
+fn frame_bound(model: &SemanticModel, e: &Expr) -> Option<Bound> {
     const HUGE: u64 = crate::sql::RUNNING_FRAME_OFFSET;
-    if let Some(v) = const_int(e) {
+    if let Some(v) = model
+        .constant_with(e, Overflow::Saturate)
+        .and_then(Const::as_int)
+    {
         return Some(if v.unsigned_abs() >= u128::from(HUGE) {
             Bound::Unbounded
         } else {
@@ -1578,58 +1576,14 @@ fn frame_bound(e: &Expr) -> Option<Bound> {
             "currentRow" => Some(Bound::Finite),
             _ => None,
         },
-        Expr::NumberLiteral(n) => match &n.value {
-            Number::Int(i) => Some(match i.as_u64() {
-                Some(v) if v < HUGE => Bound::Finite,
-                _ => Bound::Unbounded,
-            }),
-            _ => None,
-        },
         Expr::UnaryOp(u) if matches!(u.op, UnaryOp::USub | UnaryOp::UAdd) => {
-            frame_bound(&u.operand)
+            frame_bound(model, &u.operand)
         }
         // `-sys.maxsize - 1`
         Expr::BinOp(b) if matches!(b.op, Operator::Sub | Operator::Add) => {
-            match (frame_bound(&b.left), frame_bound(&b.right)) {
+            match (frame_bound(model, &b.left), frame_bound(model, &b.right)) {
                 (Some(Bound::Unbounded), Some(Bound::Finite)) => Some(Bound::Unbounded),
                 (Some(Bound::Finite), Some(Bound::Finite)) => Some(Bound::Finite),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-/// A constant integer expression (literals, unary `-`/`+`, `+ - * **`), saturating at
-/// the i128 range; `None` for anything else.
-fn const_int(e: &Expr) -> Option<i128> {
-    match e {
-        Expr::NumberLiteral(n) => match &n.value {
-            Number::Int(i) => Some(i.as_u64().map_or(i128::MAX, i128::from)),
-            _ => None,
-        },
-        Expr::UnaryOp(u) => {
-            let v = const_int(&u.operand)?;
-            match u.op {
-                UnaryOp::USub => Some(v.saturating_neg()),
-                UnaryOp::UAdd => Some(v),
-                _ => None,
-            }
-        }
-        Expr::BinOp(b) => {
-            let (l, r) = (const_int(&b.left)?, const_int(&b.right)?);
-            match b.op {
-                Operator::Add => Some(l.saturating_add(r)),
-                Operator::Sub => Some(l.saturating_sub(r)),
-                Operator::Mult => Some(l.saturating_mul(r)),
-                Operator::Pow => {
-                    let r = u32::try_from(r).ok()?;
-                    Some(l.checked_pow(r).unwrap_or(if l < 0 && r % 2 == 1 {
-                        i128::MIN
-                    } else {
-                        i128::MAX
-                    }))
-                }
                 _ => None,
             }
         }

@@ -3,7 +3,7 @@
 
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::Ranged;
-use sparklint_semantic::{Const, Ty, call_arg, static_text};
+use sparklint_semantic::{Const, Ty, call_arg};
 
 use super::Rule;
 use super::conf::{Conf, Finding, Setting};
@@ -76,7 +76,10 @@ pub fn ops_on_diff_frames_call(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr)
     let q = ch.model.qualified_name(&c.func);
     let hit = match q.as_deref() {
         Some("pyspark.pandas.set_option" | "pyspark.pandas.config.set_option") => {
-            call_arg(c, 0, "key").and_then(static_text).as_deref() == Some(OPS_ON_DIFF)
+            call_arg(c, 0, "key")
+                .and_then(|k| ch.model.exact_text(k))
+                .as_deref()
+                == Some(OPS_ON_DIFF)
                 && call_arg(c, 1, "value").is_some_and(|v| is_true(ch, v))
         }
         Some("pyspark.pandas.option_context" | "pyspark.pandas.config.option_context") => {
@@ -84,7 +87,7 @@ pub fn ops_on_diff_frames_call(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr)
             args.iter().all(|a| !a.is_starred_expr())
                 && args.chunks(2).any(|p| {
                     p.len() == 2
-                        && static_text(&p[0]).as_deref() == Some(OPS_ON_DIFF)
+                        && ch.model.exact_text(&p[0]).as_deref() == Some(OPS_ON_DIFF)
                         && is_true(ch, &p[1])
                 })
         }

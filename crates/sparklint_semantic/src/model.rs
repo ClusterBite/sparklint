@@ -142,8 +142,6 @@ pub struct LoopInfo {
     pub iter: Option<TextRange>,
     /// Innermost function/lambda/module scope containing the loop.
     pub func_scope: ScopeId,
-    /// Number of elements when the iterable is a literal list/tuple/set.
-    pub literal_len: Option<usize>,
     /// Body regions that run at most once per loop (followed by an unconditional
     /// `break` / `return` in the same block; see `loop_exit`).
     pub once: Vec<(TextRange, crate::loop_exit::LoopExit)>,
@@ -209,6 +207,12 @@ pub(crate) struct Prior {
     /// whether that is their only evidence (no DataFrame-only use): usage evidence
     /// against the DataFrame heuristics (see [`crate::evidence`]).
     pub pandas_used: FxHashMap<TextRange, bool>,
+    /// What later stores add to the container each binding (by target range and
+    /// kind) holds, as pass 1's finished model counted it
+    /// ([`crate::values`] `stored_count`): while a pass walks the module, the uses
+    /// after the current statement are not known yet. Only bindings with a store or
+    /// removal are listed; `None` in pass 1 itself (no count through stores then).
+    pub stored_counts: Option<FxHashMap<(TextRange, BindingKind), crate::values::Count>>,
 }
 
 /// The semantic model of one module: scopes, bindings, uses, loops and summaries,
@@ -219,11 +223,22 @@ pub struct SemanticModel<'a> {
     pub(crate) bindings: Vec<Binding<'a>>,
     pub(crate) uses: FxHashMap<TextSize, UseSite>,
     pub(crate) binding_uses: Vec<Vec<TextSize>>,
+    /// `binding_uses` holds every use (set when the walk is finished).
+    pub(crate) uses_final: bool,
     pub(crate) loops: Vec<LoopInfo>,
     /// The AST of each loop, by loop range (see [`crate::loop_character`]).
     pub(crate) loop_nodes: FxHashMap<TextRange, crate::loop_character::LoopNode<'a>>,
+    /// Every `x.partitionBy(..)` call, by range: the calls the window keys fact
+    /// ([`crate::facts::PartitionKeys::Call`]) names (see [`crate::transform`]).
+    pub(crate) partition_calls: FxHashMap<TextRange, &'a ruff_python_ast::ExprCall>,
+    /// Normalised def return annotations, by annotation range (strings parsed with the
+    /// scope at the def).
+    pub(crate) return_annotations: FxHashMap<TextRange, crate::annotation::Annotation>,
     /// Names whose item is assigned (`d[k] = v`, `d[k] += v`), by use offset.
     pub(crate) item_stores: FxHashSet<TextSize>,
+    /// What each in-place store puts into a container, by the container name's
+    /// offset (see [`crate::values::Store`]).
+    pub(crate) stores: FxHashMap<TextSize, crate::values::Store<'a>>,
     pub(crate) branches: Vec<BranchInfo>,
     pub(crate) functions: Vec<FunctionSummary>,
     pub(crate) func_by_scope: FxHashMap<ScopeId, usize>,
@@ -250,9 +265,13 @@ impl<'a> SemanticModel<'a> {
             bindings: Vec::new(),
             uses: FxHashMap::default(),
             binding_uses: Vec::new(),
+            uses_final: false,
             loops: Vec::new(),
             loop_nodes: FxHashMap::default(),
+            partition_calls: FxHashMap::default(),
+            return_annotations: FxHashMap::default(),
             item_stores: FxHashSet::default(),
+            stores: FxHashMap::default(),
             branches: Vec::new(),
             functions: Vec::new(),
             func_by_scope: FxHashMap::default(),
@@ -376,7 +395,12 @@ impl<'a> SemanticModel<'a> {
 
     /// Innermost function/lambda/module scope containing `offset`.
     pub fn function_scope_at(&self, offset: TextSize) -> ScopeId {
-        let mut s = self.scope_at(offset);
+        self.function_scope_of(self.scope_at(offset))
+    }
+
+    /// The function / lambda / module scope scope `s` belongs to (`s` itself when it
+    /// is one; a comprehension or class climbs to its parent).
+    pub fn function_scope_of(&self, mut s: ScopeId) -> ScopeId {
         loop {
             let sc = self.scope(s);
             match sc.kind {
@@ -534,7 +558,9 @@ impl<'a> SemanticModel<'a> {
             .iter()
             .filter_map(|f| {
                 let p = f.path.clone()?;
-                let r = f.return_type();
+                let mut r = f.return_type();
+                // The window keys fact names a call of this file.
+                r.facts.win_keys = crate::facts::PartitionKeys::Unknown;
                 (!r.is_unknown()).then_some((p, r))
             })
             .collect()

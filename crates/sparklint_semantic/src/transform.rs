@@ -11,16 +11,27 @@
 //! one row here plus a [`tests`] case.
 //!
 //! Argument-dependent answers stay next to their row: the shuffle keys
-//! ([`Shuffle::key_args`]), a checkpoint's `eager=` ([`checkpoint_runs_now`]) and the
-//! join type / `allowMissingColumns=` that decide whether the columns are kept
+//! ([`Shuffle::key_args`]; a window's are the oracle's window keys fact,
+//! [`SemanticModel::window_keys`]), a checkpoint's `eager=` ([`checkpoint_runs_now`]) and
+//! the join type / `allowMissingColumns=` that decide whether the columns are kept
 //! ([`Cols`]).
+//!
+//! "Is the plan behind this frame expensive?" is one answer: [`call_cost`] says what
+//! one step of a chain adds (an expensive row, expensive SQL, a costly read, a Python
+//! UDF or a window in its arguments) and [`SemanticModel::upstream_expensive`] asks it
+//! along the chain and through every binding a name holds. The project-level
+//! analysis asks [`call_cost`] for each step it records.
 
+use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr};
 
+use crate::facts::PartitionKeys;
 use crate::infer::call_arg;
 use crate::model::SemanticModel;
 use crate::spark_call::SparkCall;
 use crate::types::Ty;
+use crate::udf_refs::UdfRefs;
+use crate::values::Hops;
 
 /// How a shuffle distributes the rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,7 +50,8 @@ pub enum Part {
 pub enum Keys {
     /// Every positional argument (`groupBy("a", "b")`, `orderBy(..)`).
     Args,
-    /// Every positional argument except number literals (`repartition(8, "k")`).
+    /// Every positional argument except number constants (`repartition(8, "k")`,
+    /// `repartition(N, "k")` with `N = 8`): the shared constant reader asks.
     NonNumberArgs,
     /// One argument, by position or keyword (`join(o, on=..)`, `dropDuplicates(subset)`).
     Arg(usize, &'static str),
@@ -47,7 +59,8 @@ pub enum Keys {
     AllColumns,
     /// The keys of the `groupBy` the grouped data came from.
     Grouping,
-    /// The `partitionBy` of the window specification (`F.x().over(w)`).
+    /// The `partitionBy` of the window specification (`F.x().over(w)`): the oracle's
+    /// window keys fact of the `window` argument.
     Window,
     /// No keys (a keyless aggregate).
     None,
@@ -62,19 +75,32 @@ pub struct Shuffle {
 
 impl Shuffle {
     /// The key argument expressions of `call` (empty when the keys are not arguments or
-    /// absent). `None` for [`Keys::Grouping`] / [`Keys::Window`] / [`Keys::None`]: the
-    /// keys are elsewhere or there are none.
-    pub fn key_args<'e>(&self, call: &'e ast::ExprCall) -> Option<Vec<&'e Expr>> {
+    /// absent). For [`Keys::Window`] (`call` = the `over(w)` call) the arguments of the
+    /// `partitionBy` that keyed `w` on every path (empty when unpartitioned or unknown).
+    /// `None` for [`Keys::Grouping`] / [`Keys::None`]: the keys are elsewhere or there
+    /// are none.
+    pub fn key_args<'a, 'e>(
+        &self,
+        model: &SemanticModel<'a>,
+        call: &'e ast::ExprCall,
+    ) -> Option<Vec<&'e Expr>>
+    where
+        'a: 'e,
+    {
         let args = &call.arguments.args;
         Some(match self.keys {
             Keys::Args => args.iter().collect(),
             Keys::NonNumberArgs => args
                 .iter()
-                .filter(|a| !matches!(a, Expr::NumberLiteral(_)))
+                .filter(|a| !model.constant(a).is_some_and(|c| c.as_num().is_some()))
                 .collect(),
             Keys::Arg(i, kw) => call_arg(call, i, kw).into_iter().collect(),
             Keys::AllColumns => Vec::new(),
-            Keys::Grouping | Keys::Window | Keys::None => return None,
+            Keys::Window => match call_arg(call, 0, "window").map(|w| model.window_keys(w)) {
+                Some(WindowKeys::Keys(k)) => k.iter().collect(),
+                _ => Vec::new(),
+            },
+            Keys::Grouping | Keys::None => return None,
         })
     }
 }
@@ -149,6 +175,9 @@ pub enum Cols {
     Keep,
     /// The columns the arguments pick (`select(..)`): read from the arguments.
     Select,
+    /// Only the columns the arguments name, in a form the column list cannot read
+    /// (`selectExpr` SQL text, `agg` / `groupBy` aggregates): the step prunes a `*`.
+    Named,
     /// A join: a `left_semi` / `left_anti` join keeps the receiver's columns, any other
     /// join type changes them.
     Join,
@@ -213,6 +242,30 @@ impl Transform {
         )
     }
 
+    /// A shuffle that only moves or orders the rows (`repartition`, `orderBy`): every
+    /// row and column kept, nothing derived.
+    pub fn reshapes_only(&self) -> bool {
+        self.shuffle.is_some()
+            && self.combine.is_none()
+            && self.rows == Rows::Other
+            && self.cols == Cols::Keep
+    }
+
+    /// Computes per key: a join, a grouping (`groupBy` / `rollup` / `cube`) or a
+    /// window, the steps a `repartition` by other keys does not prepare.
+    pub fn per_key(&self) -> bool {
+        self.combine == Some(Combine::Join)
+            || self.shuffle.is_some_and(|s| {
+                s.part == Part::Hash && matches!(s.keys, Keys::Args | Keys::Window)
+            })
+    }
+
+    /// The result keeps only the columns the arguments name (`select`, `selectExpr`,
+    /// `agg`, `groupBy`): a `*` upstream is pruned there.
+    pub fn prunes_columns(&self) -> bool {
+        matches!(self.cols, Cols::Select | Cols::Named)
+    }
+
     /// A projection-only step (or a per-partition sort) that does no work worth a
     /// shuffle of its own.
     pub fn cheap(&self) -> bool {
@@ -240,7 +293,7 @@ impl Transform {
             }
             Cols::UnionByName => call_arg(call, 1, "allowMissingColumns")
                 .is_none_or(|a| matches!(a, Expr::BooleanLiteral(b) if !b.value)),
-            Cols::Select | Cols::Change => false,
+            Cols::Select | Cols::Named | Cols::Change => false,
         }
     }
 
@@ -361,13 +414,14 @@ pub const ROWS: &[Transform] = &[
         .rows(Rows::Reduce)
         .keep(),
     // ---- aggregation and de-duplication
-    t(DF, "groupBy").shuffle(HASH, Keys::Args),
-    t(DF, "groupby").shuffle(HASH, Keys::Args),
-    t(DF, "rollup").shuffle(HASH, Keys::Args),
-    t(DF, "cube").shuffle(HASH, Keys::Args),
+    t(DF, "groupBy").shuffle(HASH, Keys::Args).cols(Cols::Named),
+    t(DF, "groupby").shuffle(HASH, Keys::Args).cols(Cols::Named),
+    t(DF, "rollup").shuffle(HASH, Keys::Args).cols(Cols::Named),
+    t(DF, "cube").shuffle(HASH, Keys::Args).cols(Cols::Named),
     t(DF, "agg")
         .shuffle(SINGLE, Keys::None)
-        .rows(Rows::Aggregate),
+        .rows(Rows::Aggregate)
+        .cols(Cols::Named),
     t(DF, "distinct")
         .shuffle(HASH, Keys::AllColumns)
         .rows(Rows::Reduce)
@@ -465,7 +519,9 @@ pub const ROWS: &[Transform] = &[
     t(DF, "explain").effect(Effect::Print),
     // ---- narrow per-row steps
     t(DF, "select").narrow(Narrow::Project).cols(Cols::Select),
-    t(DF, "selectExpr").narrow(Narrow::Project),
+    t(DF, "selectExpr")
+        .narrow(Narrow::Project)
+        .cols(Cols::Named),
     t(DF, "withColumn").narrow(Narrow::Project),
     t(DF, "withColumns").narrow(Narrow::Project),
     t(DF, "withColumnRenamed").narrow(Narrow::Project),
@@ -496,9 +552,12 @@ pub const ROWS: &[Transform] = &[
     t(DF, "sample").rows(Rows::Reduce).keep(),
     t(DF, "sampleBy").rows(Rows::Reduce).keep(),
     t(DF, "withWatermark").keep(),
+    // ---- column steps
+    WINDOW,
 ];
 
-/// The window shuffle of `F.x().over(w)` (a `window` step of the project-level analysis).
+/// The window shuffle of `F.x().over(w)`: hash-partitioned by the spec's
+/// `partitionBy` keys (the oracle's window keys fact).
 pub const WINDOW: Transform = t(Ty::Column, "over").shuffle(HASH, Keys::Window);
 
 /// The row for `recv.method(..)`, if it is a transformation the table knows.
@@ -525,6 +584,168 @@ pub fn costly_format(format: &str) -> bool {
     COSTLY_FORMATS.contains(&format.to_ascii_lowercase().as_str())
 }
 
+// ------------------------------------------------------------------- window keys
+
+/// The partition keys of a window specification, from the oracle's window keys fact
+/// ([`PartitionKeys`]).
+#[derive(Debug, Clone, Copy)]
+pub enum WindowKeys<'a> {
+    /// Not known on every path (a parameter, a helper in another file, different
+    /// `partitionBy` calls on different paths).
+    Unknown,
+    /// Built from the `Window` class without `partitionBy` keys: one partition.
+    Global,
+    /// The arguments of the `partitionBy(..)` that keyed it (the last one).
+    Keys(&'a [Expr]),
+}
+
+impl<'a> SemanticModel<'a> {
+    /// The partition keys of the window specification `spec` (`w` of `.over(w)`).
+    pub fn window_keys(&self, spec: &Expr) -> WindowKeys<'a> {
+        let t = self.ty_of(spec);
+        if t.ty != Ty::WindowSpec {
+            return WindowKeys::Unknown;
+        }
+        match t.facts.win_keys {
+            PartitionKeys::Unknown => WindowKeys::Unknown,
+            PartitionKeys::None => WindowKeys::Global,
+            PartitionKeys::Call(r) => match self.partition_calls.get(&r) {
+                Some(c) => WindowKeys::Keys(&c.arguments.args),
+                None => WindowKeys::Unknown,
+            },
+        }
+    }
+}
+
+/// The first `x.over(..)` call in `call`'s arguments (not inside lambdas): the step
+/// computes a window over the frame (`withColumn("r", F.rank().over(w))`).
+pub fn window_of(call: &ast::ExprCall) -> Option<&ast::ExprCall> {
+    struct W<'e> {
+        found: Option<&'e ast::ExprCall>,
+    }
+    impl<'e> Visitor<'e> for W<'e> {
+        fn visit_expr(&mut self, e: &'e Expr) {
+            if self.found.is_some() {
+                return;
+            }
+            if let Expr::Call(c) = e
+                && let Expr::Attribute(a) = &*c.func
+                && a.attr.as_str() == "over"
+            {
+                self.found = Some(c);
+                return;
+            }
+            if !matches!(e, Expr::Lambda(_)) {
+                visitor::walk_expr(self, e);
+            }
+        }
+    }
+    let mut w = W { found: None };
+    for a in call
+        .arguments
+        .args
+        .iter()
+        .chain(call.arguments.keywords.iter().map(|k| &k.value))
+    {
+        w.visit_expr(a);
+    }
+    w.found
+}
+
+// ------------------------------------------------------------------- expensive lineage
+
+/// What makes one step of a frame chain expensive enough that recomputing the plan
+/// behind the frame costs real work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cost {
+    /// A row of the table that shuffles, joins or runs Python ([`Transform::expensive`]).
+    Row(&'static Transform),
+    /// `spark.sql(..)` whose text joins, aggregates, sorts or windows
+    /// ([`crate::SqlText::is_expensive`]).
+    Sql,
+    /// A reader in a [`COSTLY_FORMATS`] format (`read.csv(..)`, `format("jdbc")`).
+    CostlyRead,
+    /// A Python UDF in the arguments.
+    Udf,
+    /// A window in the arguments (`F.rank().over(w)`, the [`WINDOW`] row).
+    Window,
+}
+
+/// What the call `e` (`recv.<m>(..)`, `c` its call node, `recv` the receiver's type)
+/// adds to the plan's cost, if anything.
+pub fn call_cost(
+    model: &SemanticModel,
+    recv: Ty,
+    m: &str,
+    c: &ast::ExprCall,
+    e: &Expr,
+) -> Option<Cost> {
+    if matches!(recv, Ty::DataFrame | Ty::GroupedData)
+        && let Some(r) = row(recv, m).filter(|r| r.expensive())
+    {
+        return Some(Cost::Row(r));
+    }
+    if recv.is_session() && m == "sql" && model.sql_query(c).is_some_and(|q| q.is_expensive()) {
+        return Some(Cost::Sql);
+    }
+    if recv == Ty::DataFrameReader
+        && (COSTLY_FORMATS.contains(&m)
+            || (m == "format"
+                && c.arguments
+                    .args
+                    .first()
+                    .and_then(|a| model.const_str(a))
+                    .is_some_and(costly_format)))
+    {
+        return Some(Cost::CostlyRead);
+    }
+    if UdfRefs::of_call(model, e).any() {
+        return Some(Cost::Udf);
+    }
+    window_of(c).map(|_| Cost::Window)
+}
+
+impl<'a> SemanticModel<'a> {
+    /// Whether the plan behind the frame `e` has an expensive step ([`call_cost`]):
+    /// along its method chain (attributes and subscripts included) and through every
+    /// binding of the names it is built from, on the shared name budget
+    /// ([`Hops::DEFAULT`]).
+    pub fn upstream_expensive(&self, e: &Expr) -> bool {
+        self.upstream_expensive_hops(e, Hops::DEFAULT)
+    }
+
+    fn upstream_expensive_hops(&self, e: &Expr, h: Hops) -> bool {
+        let mut cur = e;
+        loop {
+            match cur {
+                Expr::Call(c) if matches!(&*c.func, Expr::Attribute(_)) => {
+                    let Expr::Attribute(a) = &*c.func else {
+                        unreachable!()
+                    };
+                    let recv = &*a.value;
+                    let rt = self.ty_of(recv).ty;
+                    if call_cost(self, rt, a.attr.as_str(), c, cur).is_some() {
+                        return true;
+                    }
+                    cur = recv;
+                }
+                Expr::Attribute(a) => cur = &a.value,
+                Expr::Subscript(s) => cur = &s.value,
+                Expr::Name(_) => {
+                    let Some((reached, h)) = self.hop(cur, h) else {
+                        return false;
+                    };
+                    return reached
+                        .iter()
+                        .filter_map(|r| r.value)
+                        .any(|v| self.upstream_expensive_hops(v, h));
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
 /// For a `checkpoint()` / `localCheckpoint()` call: whether it materialises the frame
 /// now. `eager=False` (keyword or first argument, a literal) only marks the frame it
 /// returns. `None` for any other call.
@@ -545,7 +766,7 @@ mod tests {
 
     /// One letter per attribute: S shuffle (h/r/1 = hash/range/single), C combine
     /// (j/u/s), P python, K cache (m/c/l), E effect (v/p/u), N narrow (p/f/x/s/m),
-    /// R rows (r/l/a/d), cols (k/s/j/n), commutes (a/0).
+    /// R rows (r/l/a/d), cols (k/s/j/u/p/n), commutes (a/0).
     fn code(r: &Transform) -> String {
         let mut s = String::new();
         if let Some(sh) = r.shuffle {
@@ -605,6 +826,7 @@ mod tests {
             Cols::Select => 's',
             Cols::Join => 'j',
             Cols::UnionByName => 'u',
+            Cols::Named => 'p',
             Cols::Change => 'n',
         });
         match r.commutes {
@@ -629,11 +851,11 @@ mod tests {
             (DF, "intersectAll", "ShCsRrk"),
             (DF, "subtract", "ShCsRrk"),
             (DF, "exceptAll", "ShCsRrk"),
-            (DF, "groupBy", "Shn"),
-            (DF, "groupby", "Shn"),
-            (DF, "rollup", "Shn"),
-            (DF, "cube", "Shn"),
-            (DF, "agg", "S1Ran"),
+            (DF, "groupBy", "Shp"),
+            (DF, "groupby", "Shp"),
+            (DF, "rollup", "Shp"),
+            (DF, "cube", "Shp"),
+            (DF, "agg", "S1Rap"),
             (DF, "distinct", "ShRrka"),
             (DF, "dropDuplicates", "ShRrk0"),
             (DF, "drop_duplicates", "ShRrk0"),
@@ -676,7 +898,7 @@ mod tests {
             (DF, "printSchema", "Epn"),
             (DF, "explain", "Epn"),
             (DF, "select", "Nps"),
-            (DF, "selectExpr", "Npn"),
+            (DF, "selectExpr", "Npp"),
             (DF, "withColumn", "Npn"),
             (DF, "withColumns", "Npn"),
             (DF, "withColumnRenamed", "Npn"),
@@ -694,6 +916,7 @@ mod tests {
             (DF, "sample", "Rrk"),
             (DF, "sampleBy", "Rrk"),
             (DF, "withWatermark", "k"),
+            (Ty::Column, "over", "Shn"),
         ];
         for (ty, m, want) in cases {
             let r = row(*ty, m).unwrap_or_else(|| panic!("no row for {ty:?}.{m}"));
@@ -831,6 +1054,35 @@ mod tests {
                 "explain"
             ]
         );
+        assert_eq!(
+            names(Transform::reshapes_only),
+            ["orderBy", "sort", "repartition", "repartitionByRange"]
+        );
+        assert_eq!(
+            names(Transform::per_key),
+            [
+                "join",
+                "crossJoin",
+                "lateralJoin",
+                "groupBy",
+                "groupby",
+                "rollup",
+                "cube",
+                "over"
+            ]
+        );
+        assert_eq!(
+            names(Transform::prunes_columns),
+            [
+                "groupBy",
+                "groupby",
+                "rollup",
+                "cube",
+                "agg",
+                "select",
+                "selectExpr"
+            ]
+        );
         assert!(costly_format("CSV") && costly_format("jdbc") && !costly_format("delta"));
     }
 
@@ -850,6 +1102,9 @@ df.checkpoint()
 df.checkpoint(eager=False)
 df.localCheckpoint(False)
 df.cache()
+N = 2 * 4
+df.repartition(N, 'k')
+df.repartition(n, 'k')
 ";
         let module = ruff_python_parser::parse_module(src)
             .expect("valid test source")
@@ -868,7 +1123,10 @@ df.cache()
             .collect();
         let keys = |e: &Expr| -> Option<usize> {
             let sc = model.spark_call(e)?;
-            of_call(&sc)?.shuffle?.key_args(sc.call).map(|v| v.len())
+            of_call(&sc)?
+                .shuffle?
+                .key_args(&model, sc.call)
+                .map(|v| v.len())
         };
         assert_eq!(keys(calls[0]), Some(2));
         assert_eq!(keys(calls[1]), Some(1));
@@ -879,5 +1137,121 @@ df.cache()
         assert_eq!(eager(calls[5]), Some(false));
         assert_eq!(eager(calls[6]), Some(false));
         assert_eq!(eager(calls[7]), None);
+        // a partition count held in a constant is no key; an unknown name may be one
+        assert_eq!(keys(calls[8]), Some(1));
+        assert_eq!(keys(calls[9]), Some(2));
+    }
+
+    /// Window shapes → the window keys fact (`window_keys`) and the window row's
+    /// key arguments of `.over(..)`.
+    #[test]
+    fn window_shapes() {
+        use crate::{NoSummaries, SemanticOptions, build_model};
+        use ruff_text_size::{Ranged, TextSize};
+        let src = "\
+from pyspark.sql import SparkSession, Window, WindowSpec
+from pyspark.sql import functions as F
+spark = SparkSession.builder.getOrCreate()
+df = spark.table('t')
+def mk():
+    return Window.partitionBy('m').orderBy('t')
+def top(win: WindowSpec):
+    return win
+w1 = Window.partitionBy('k')
+w2 = Window.partitionBy('a', F.col('b')).orderBy('t')
+w3 = Window.orderBy('t')
+w4 = w3.partitionBy('k2').rowsBetween(-1, 0)
+w5 = Window.partitionBy('a').partitionBy('b')
+w6 = Window.partitionBy('a') if c else Window.partitionBy('a')
+if c:
+    w7 = w1
+else:
+    w7 = w1.orderBy('t')
+if c:
+    w8 = Window.partitionBy('x')
+else:
+    w8 = Window.orderBy('t')
+w9 = Window.partitionBy()
+w10 = Window.partitionBy(*keys)
+w11 = mk()
+w12 = top(w1)
+w13 = Window.partitionBy([])
+w1
+w2
+w3
+w4
+w5
+w6
+w7
+w8
+w9
+w10
+w11
+w12
+w13
+df.withColumn('r', F.rank().over(w2))
+df.withColumn('r', F.rank().over())
+df.withColumn('r', F.rank().over(window=w1))
+df.withColumn('r', F.rank().over(w3))
+";
+        let module = ruff_python_parser::parse_module(src)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &module,
+            TextSize::of(src),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let text = |e: &Expr| src[e.range()].to_string();
+        let shown = |k: WindowKeys| match k {
+            WindowKeys::Unknown => "?".to_string(),
+            WindowKeys::Global => "global".to_string(),
+            WindowKeys::Keys(a) => a.iter().map(text).collect::<Vec<_>>().join(", "),
+        };
+        let exprs: Vec<&Expr> = module
+            .body
+            .iter()
+            .filter_map(|s| s.as_expr_stmt().map(|e| &*e.value))
+            .collect();
+        let cases = [
+            ("w1", "'k'"),
+            ("w2", "'a', F.col('b')"),
+            ("w3", "global"),
+            ("w4", "'k2'"),
+            // Spark replaces the keys: the last `partitionBy` wins.
+            ("w5", "'b'"),
+            // Two calls with the same text are still two calls.
+            ("w6", "?"),
+            // `orderBy` keeps the keys: the same call on both paths.
+            ("w7", "'k'"),
+            ("w8", "?"),
+            ("w9", "global"),
+            ("w10", "*keys"),
+            ("w11", "'m'"),
+            ("w12", "?"),
+            ("w13", "global"),
+        ];
+        for (i, (name, want)) in cases.iter().enumerate() {
+            assert_eq!(text(exprs[i]), *name);
+            assert_eq!(shown(model.window_keys(exprs[i])), *want, "{name}");
+        }
+        let over_keys = |e: &Expr| -> Vec<String> {
+            let Expr::Call(c) = e else { panic!("call") };
+            let over = window_of(c).expect("over");
+            let row = row(Ty::Column, "over").expect("window row");
+            assert_eq!(row, &WINDOW);
+            let sh = row.shuffle.expect("shuffle");
+            sh.key_args(&model, over)
+                .expect("window keys are key args")
+                .into_iter()
+                .map(text)
+                .collect()
+        };
+        let rest = &exprs[cases.len()..];
+        assert_eq!(over_keys(rest[0]), ["'a'", "F.col('b')"]);
+        assert!(over_keys(rest[1]).is_empty());
+        assert_eq!(over_keys(rest[2]), ["'k'"]);
+        assert!(over_keys(rest[3]).is_empty());
     }
 }

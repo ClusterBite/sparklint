@@ -19,3 +19,6 @@ stats = df.describe().toPandas()
 detail = spark.sql("DESCRIBE DETAIL events").toPandas()
 head = ps.read_table("events").head(10).to_pandas()
 local = pa.table({"a": [1, 2]}).to_pandas()
+
+# SQL text that aggregates at the top level is the reduced (info) variant too.
+by_kind = spark.sql("SELECT kind, count(*) AS n FROM events GROUP BY kind").toPandas()  # expect: ACT003[info]

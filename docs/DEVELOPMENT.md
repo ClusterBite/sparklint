@@ -125,7 +125,7 @@ rollup-min-columns = 8          # PRF024: rollup() with >= N columns (N+1 sets);
 pipeline-fanout-min-flows = 3   # DBX017: source streamed by >= N pipeline datasets; 0 = off
 distinct-aggregates-min = 3     # PRF026: >= N distinct aggregates over different columns in one aggregation; 0 = off
 zorder-max-columns = 3          # IOD020: ZORDER BY with more than N columns; 0 = off
-driver-loop-small-max = 10      # ACT005 / IOD006: loops over a literal / constant list of <= N items are info
+driver-loop-small-max = 10      # ACT005 / IOD006 / PRF001 / PRF002: loops over a literal / constant list of <= N items are info
 broadcast-threshold-max = "1g"  # CFG007: autoBroadcastJoinThreshold at or above this size; "0" = off
 functions-aliases = ["F", "sf"]
 

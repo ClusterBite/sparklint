@@ -1,12 +1,12 @@
 //! UDF002 udf-in-filter, UDF006 udf-missing-return-type, UDF013 udf-whole-row-struct,
 //! UDF014 udf-in-join-condition.
 
-use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr, Operator, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use sparklint_semantic::columns;
+use sparklint_semantic::returns::{Kind, Kinds};
 use sparklint_semantic::udf_refs::{UdfCall, UdfRef, UdfRefs};
-use sparklint_semantic::{Hops, SqlSiteKind, SqlText, Ty, call_arg, str_literal};
+use sparklint_semantic::{Hops, SqlSiteKind, SqlText, Ty, call_arg};
 
 use super::Rule;
 use super::describe::short;
@@ -109,8 +109,8 @@ enum Piece {
 /// The first UDF called inside `e` (a Python/pandas UDF value, or SQL text calling a
 /// UDF registered in this file), with the frames its arguments reference.
 fn udf_inside(ch: &Checker, e: &Expr) -> Option<(String, Vec<String>)> {
-    let refs = match str_literal(e) {
-        Some(s) => UdfRefs::of_sql(ch.model, &SqlText::new(s)),
+    let refs = match ch.model.exact_text(e) {
+        Some(s) => UdfRefs::of_sql(ch.model, &SqlText::new(&s)),
         None => UdfRefs::of(ch.model, e),
     };
     let r = refs.first()?;
@@ -216,220 +216,18 @@ pub fn udf_in_join(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
 
 // ------------------------------------------------------------------ UDF006
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ret {
-    Str,
-    NonStr,
-    NoneOnly,
-    Unknown,
-}
-
-fn join(a: Ret, b: Ret) -> Ret {
-    match (a, b) {
-        (Ret::NonStr, _) | (_, Ret::NonStr) => Ret::NonStr,
-        (Ret::Unknown, _) | (_, Ret::Unknown) => Ret::Unknown,
-        (Ret::Str, _) | (_, Ret::Str) => Ret::Str,
-        _ => Ret::NoneOnly,
-    }
-}
-
-const STR_METHODS: &[&str] = &[
-    "upper",
-    "lower",
-    "strip",
-    "lstrip",
-    "rstrip",
-    "title",
-    "capitalize",
-    "casefold",
-    "format",
-    "join",
-    "replace",
-    "zfill",
-    "ljust",
-    "rjust",
-    "center",
-    "isoformat",
-    "strftime",
-    "hexdigest",
-    "decode",
-    "swapcase",
-];
-
-fn classify(ch: &Checker, e: &Expr) -> Ret {
-    match e {
-        Expr::StringLiteral(_) | Expr::FString(_) => Ret::Str,
-        Expr::NoneLiteral(_) => Ret::NoneOnly,
-        Expr::NumberLiteral(_) | Expr::BooleanLiteral(_) => Ret::NonStr,
-        Expr::List(_)
-        | Expr::Tuple(_)
-        | Expr::Dict(_)
-        | Expr::Set(_)
-        | Expr::ListComp(_)
-        | Expr::DictComp(_)
-        | Expr::SetComp(_) => Ret::NonStr,
-        Expr::Compare(_) => Ret::NonStr,
-        Expr::UnaryOp(u) => match u.op {
-            ast::UnaryOp::Not => Ret::NonStr,
-            _ => {
-                if matches!(&*u.operand, Expr::NumberLiteral(_)) {
-                    Ret::NonStr
-                } else {
-                    Ret::Unknown
-                }
-            }
-        },
-        Expr::BinOp(b) => {
-            let (l, r) = (classify(ch, &b.left), classify(ch, &b.right));
-            if l == Ret::Str || r == Ret::Str {
-                return Ret::Str;
-            }
-            match b.op {
-                Operator::Add => {
-                    if l == Ret::NonStr || r == Ret::NonStr {
-                        Ret::NonStr
-                    } else {
-                        Ret::Unknown
-                    }
-                }
-                Operator::Mod => {
-                    if l == Ret::NonStr || r == Ret::NonStr {
-                        Ret::NonStr
-                    } else {
-                        Ret::Unknown
-                    }
-                }
-                Operator::Mult => {
-                    // `s * 2` (string repetition) is rare in UDFs; `x * 2` is not.
-                    if l == Ret::NonStr || r == Ret::NonStr {
-                        Ret::NonStr
-                    } else {
-                        Ret::Unknown
-                    }
-                }
-                Operator::Sub
-                | Operator::Div
-                | Operator::FloorDiv
-                | Operator::Pow
-                | Operator::MatMult => Ret::NonStr,
-                _ => Ret::Unknown,
-            }
-        }
-        Expr::If(i) => join(classify(ch, &i.body), classify(ch, &i.orelse)),
-        Expr::Call(c) => {
-            if let Some(q) = ch.model.qualified_name(&c.func) {
-                match q.as_str() {
-                    "builtins.str" | "builtins.repr" | "builtins.format" | "json.dumps" => {
-                        return Ret::Str;
-                    }
-                    "builtins.int" | "builtins.float" | "builtins.bool" | "builtins.len"
-                    | "builtins.round" | "builtins.abs" | "builtins.sum" | "builtins.list"
-                    | "builtins.dict" | "builtins.set" | "builtins.tuple" | "builtins.sorted"
-                    | "json.loads" => return Ret::NonStr,
-                    q if q.starts_with("math.") => return Ret::NonStr,
-                    _ => {}
-                }
-            }
-            if let Some((_, _, m)) = method_call(e) {
-                if STR_METHODS.contains(&m) {
-                    return Ret::Str;
-                }
-                if matches!(
-                    m,
-                    "split" | "splitlines" | "count" | "find" | "index" | "items"
-                ) {
-                    return Ret::NonStr;
-                }
-            }
-            Ret::Unknown
-        }
-        _ => Ret::Unknown,
-    }
-}
-
-fn annotation_kind(ch: &Checker, ann: &Expr) -> Ret {
-    // `Optional[X]`, `Union[X, None]` and `X | None`: the non-None members decide.
-    match ann {
-        Expr::NoneLiteral(_) => return Ret::NoneOnly,
-        Expr::BinOp(b) if b.op == Operator::BitOr => {
-            return join(annotation_kind(ch, &b.left), annotation_kind(ch, &b.right));
-        }
-        Expr::Subscript(s) => match ch.model.qualified_name(&s.value).as_deref() {
-            Some("typing.Optional") => return join(Ret::NoneOnly, annotation_kind(ch, &s.slice)),
-            Some("typing.Union") => {
-                return match &*s.slice {
-                    Expr::Tuple(t) => t
-                        .elts
-                        .iter()
-                        .map(|e| annotation_kind(ch, e))
-                        .fold(Ret::NoneOnly, join),
-                    one => annotation_kind(ch, one),
-                };
-            }
-            _ => {}
-        },
-        _ => {}
-    }
-    let q = ch.model.qualified_name(ann);
-    match q.as_deref() {
-        Some("builtins.str") => Ret::Str,
-        Some(
-            "builtins.int" | "builtins.float" | "builtins.bool" | "builtins.list" | "builtins.dict"
-            | "builtins.tuple" | "builtins.set" | "typing.List" | "typing.Dict",
-        ) => Ret::NonStr,
-        _ => match ann {
-            Expr::StringLiteral(s) => match s.value.to_str() {
-                "str" => Ret::Str,
-                "int" | "float" | "bool" => Ret::NonStr,
-                _ => Ret::Unknown,
-            },
-            Expr::Subscript(s) => annotation_kind(ch, &s.value),
-            _ => Ret::Unknown,
-        },
-    }
-}
-
-fn def_returns(ch: &Checker, f: &ast::StmtFunctionDef) -> Ret {
-    if let Some(r) = &f.returns {
-        let k = annotation_kind(ch, r);
-        if k != Ret::Unknown {
-            return k;
-        }
-    }
-    struct V<'c, 'a> {
-        ch: &'c Checker<'a>,
-        acc: Option<Ret>,
-    }
-    impl<'b> Visitor<'b> for V<'_, '_> {
-        fn visit_stmt(&mut self, s: &'b Stmt) {
-            match s {
-                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
-                Stmt::Return(r) => {
-                    let k = r
-                        .value
-                        .as_deref()
-                        .map_or(Ret::NoneOnly, |v| classify(self.ch, v));
-                    self.acc = Some(self.acc.map_or(k, |a| join(a, k)));
-                }
-                _ => visitor::walk_stmt(self, s),
-            }
-        }
-        fn visit_expr(&mut self, _: &'b Expr) {}
-    }
-    let mut v = V { ch, acc: None };
-    for s in &f.body {
-        v.visit_stmt(s);
-    }
-    v.acc.unwrap_or(Ret::NoneOnly)
+/// What a decorated def returns (see [`sparklint_semantic::returns`]).
+fn def_returns(ch: &Checker, f: &ast::StmtFunctionDef) -> Kind {
+    ch.model.def_return_kinds(f).top()
 }
 
 /// What the wrapped function returns, joined over every binding of a name argument
 /// (`None` unless every binding is a plain lambda or def).
-fn target_kind(ch: &Checker, t: &UdfTarget) -> Option<Ret> {
+fn target_kind(ch: &Checker, t: &UdfTarget) -> Option<Kind> {
     if !t.resolved.complete() {
         return None;
     }
-    let mut acc: Option<Ret> = None;
+    let mut acc = Kinds::EMPTY;
     for w in &t.resolved.fns {
         if w.binding
             .is_some_and(|b| ch.model.binding(b).ty.ty == Ty::Udf)
@@ -438,12 +236,12 @@ fn target_kind(ch: &Checker, t: &UdfTarget) -> Option<Ret> {
         }
         let k = match w.func {
             // `udf(lambda x: ..)`, `f = lambda x: x * 2; udf(f)`
-            UdfFn::Lambda(l) => classify(ch, &l.body),
-            UdfFn::Def(def) => def_returns(ch, def),
+            UdfFn::Lambda(l) => ch.model.lambda_return_kinds(l),
+            UdfFn::Def(def) => ch.model.def_return_kinds(def),
         };
-        acc = Some(acc.map_or(k, |a| join(a, k)));
+        acc = acc.union(k);
     }
-    acc
+    (!acc.is_empty()).then(|| acc.top())
 }
 
 fn is_return_type_arg(e: &Expr) -> bool {
@@ -452,10 +250,12 @@ fn is_return_type_arg(e: &Expr) -> bool {
         || matches!(e, Expr::Name(n) if n.id.as_str().ends_with("Type") || n.id.as_str().chars().all(|c| c.is_ascii_uppercase() || c == '_'))
 }
 
-fn report(ch: &mut Checker, kind: Ret, range: TextRange) {
+/// The verdict over what the function returns: StringType is wrong for a
+/// non-string, worth stating for an unknown, fine for strings / None.
+fn report(ch: &mut Checker, kind: Kind, range: TextRange) {
     let (sev, m) = match kind {
-        Ret::NonStr => (Severity::Warning, &UDF006_NON_STRING),
-        Ret::Unknown => (Severity::Info, &UDF006_UNKNOWN),
+        Kind::NonStr => (Severity::Warning, &UDF006_NON_STRING),
+        Kind::Unknown => (Severity::Info, &UDF006_UNKNOWN),
         _ => return,
     };
     ch.report(msg!(m, range).with_severity(sev));

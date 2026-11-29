@@ -240,9 +240,8 @@ pub struct State {
     /// Config-value rows (`conf::Conf`): config writes of watched keys, reported at
     /// the end (a later write of the same key downgrades an earlier flagged one).
     pub conf_writes: Vec<conf::ConfWrite>,
-    /// Lower-cased config keys some call in the file sets (`conf::file_sets`, built
-    /// on first use).
-    pub conf_keys_set: Option<FxHashSet<String>>,
+    /// The file's config writes by key (`conf::file_settings`, built on first use).
+    pub(crate) conf_index: std::cell::OnceCell<conf::FileSettings>,
     /// CFG003: what the file says about a session that already runs (built on first
     /// use).
     pub session_evidence: Option<config_stream::SessionEvidence>,

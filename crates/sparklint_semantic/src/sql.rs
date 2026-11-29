@@ -527,6 +527,43 @@ impl SqlText {
                 .all(|it| is_aggregate_item(self.code_of(it)))
     }
 
+    /// Whether a `SELECT` (or `WITH .. SELECT`) query reduces its rows at its outermost
+    /// level, like `filter` / `groupBy().agg()` / `distinct()` / `sample()` on a
+    /// DataFrame: its one top-level block has a `WHERE`, `GROUP BY`, `HAVING` or
+    /// `QUALIFY` clause, selects `DISTINCT`, or samples with `TABLESAMPLE` in its
+    /// `FROM`. A top-level set operator (`UNION`, ...) or a reduction only inside a
+    /// subquery or CTE is not (a union clears the DataFrame fact too).
+    pub fn reduces_rows(&self) -> bool {
+        if !matches!(self.word_at(0), Some("SELECT" | "WITH")) {
+            return false;
+        }
+        let c = self.clauses();
+        let mut top = c
+            .queries
+            .iter()
+            .filter(|q| q.scope.is_none() && q.select.is_some());
+        let (Some(q), None) = (top.next(), top.next()) else {
+            return false;
+        };
+        let Some(select) = q.select else {
+            return false;
+        };
+        [
+            ClauseKind::Where,
+            ClauseKind::GroupBy,
+            ClauseKind::Having,
+            ClauseKind::Qualify,
+        ]
+        .into_iter()
+        .any(|k| q.clause(k).is_some())
+            || self.word_at(select + 1) == Some("DISTINCT")
+            || q.clause(ClauseKind::From).is_some_and(|f| {
+                f.body
+                    .clone()
+                    .any(|i| self.word_at(i) == Some("TABLESAMPLE"))
+            })
+    }
+
     /// Whether the text, read as ONE select-list expression (a `selectExpr` argument),
     /// is a global aggregate: `min(d) AS lo`, `count(*)`, `variance(a - b)`. A window
     /// aggregate (`OVER`) or a list of several expressions is not.
@@ -553,6 +590,67 @@ impl SqlText {
             ["DESCRIBE" | "DESC", second, ..] => !matches!(*second, "HISTORY" | "QUERY"),
             _ => false,
         }
+    }
+
+    /// A full catalog listing: `SHOW TABLES [IN|FROM name]` or `SHOW SCHEMAS|DATABASES
+    /// [IN|FROM name]` with nothing after it. A `LIKE` / pattern makes the metastore
+    /// filter (not a full listing); other `SHOW` statements list something else.
+    pub fn catalog_listing(&self) -> Option<CatalogListing> {
+        let words = self.words();
+        let kind = match words.as_slice() {
+            ["SHOW", "TABLES", ..] => CatalogListing::Tables,
+            ["SHOW", "SCHEMAS" | "DATABASES", ..] => CatalogListing::Schemas,
+            _ => return None,
+        };
+        match &words[2..] {
+            [] => Some(kind),
+            ["IN" | "FROM", _] => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// Whether the condition text compares one of the columns `names` (matched
+    /// case-insensitively) for equality with something else: `tableName = 'orders'`,
+    /// `'orders' = t.tableName`, `` `tableName` <=> x ``. Only the parsed condition's
+    /// comparisons count (`=` / `==` / `<=>` with exactly one side a reference to one
+    /// of the names), never text inside strings or comments.
+    pub fn name_equality(&self, names: &[&str]) -> bool {
+        let is_name = |r: &Range<usize>| self.names_column(r, names);
+        self.clauses().whole.comparisons().into_iter().any(|c| {
+            matches!(c.kind, clauses::CmpOp::Eq | clauses::CmpOp::NullSafeEq)
+                && !c.right.is_empty()
+                && is_name(&c.left) != is_name(&c.right)
+        })
+    }
+
+    /// Tokens `r` are one column reference (`name`, `` `name` ``, `t.name`) whose last
+    /// part is one of `names` (case-insensitive).
+    fn names_column(&self, r: &Range<usize>, names: &[&str]) -> bool {
+        let Some(ts) = self.toks.get(r.clone()) else {
+            return false;
+        };
+        let part = |t: &Tok| match t.kind {
+            Kind::Word => Some(&self.raw[t.start..t.end]),
+            Kind::Ident => {
+                let body = &self.raw[t.start + 1..t.end];
+                Some(body.strip_suffix('`').unwrap_or(body))
+            }
+            _ => None,
+        };
+        // Parts at even positions, `.` between them.
+        let dotted = ts.len() % 2 == 1
+            && ts.iter().enumerate().all(|(i, t)| {
+                if i % 2 == 0 {
+                    part(t).is_some()
+                } else {
+                    self.is_punct(t, ".")
+                }
+            });
+        dotted
+            && ts
+                .last()
+                .and_then(part)
+                .is_some_and(|p| names.iter().any(|n| n.eq_ignore_ascii_case(p)))
     }
 
     /// Whether the query contains `NOT IN (SELECT|WITH ...)`.
@@ -1074,6 +1172,13 @@ impl SqlText {
 
 // What a statement reads (loop verdicts: is a table named per item?).
 impl SqlText {
+    /// A name read from SQL text ([`Self::source_tables`], a write target) that holds an
+    /// f-string hole (`{}`): it changes with the hole's value, so it names no one
+    /// table. Callers outside this module ask this, never look for the placeholder.
+    pub fn names_hole(name: &str) -> bool {
+        name.contains("{}")
+    }
+
     /// Tables and paths the statement reads: the relation
     /// names after `FROM` / `JOIN` (and `USING` in a `MERGE`), comma-joined
     /// relations included, in order. Names are unquoted (backticks removed) and
@@ -1320,6 +1425,15 @@ pub struct CubeGrouping {
     pub parts: usize,
 }
 
+/// What a full catalog listing ([`SqlText::catalog_listing`]) enumerates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogListing {
+    /// `SHOW TABLES [IN db]`.
+    Tables,
+    /// `SHOW SCHEMAS` / `SHOW DATABASES`.
+    Schemas,
+}
+
 /// A comparison with a `NULL` literal found by [`SqlText::null_comparisons`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NullComparison {
@@ -1522,9 +1636,10 @@ fn paren_body(s: &str, open: usize) -> Option<&str> {
 }
 
 impl SemanticModel<'_> {
-    /// Static text of a string literal / f-string (holes become `{}`), or of a name
-    /// whose every reaching binding holds the same such text ([`Self::sql_text`]).
-    pub fn resolve_text(&self, e: &Expr) -> Option<String> {
+    /// SQL template text of a string literal / f-string (holes become `{}`), or of a
+    /// name whose every reaching binding holds the same such text ([`Self::sql_text`]).
+    /// SQL readers only: a plain Python string value is [`Self::exact_text`].
+    pub(crate) fn resolve_text(&self, e: &Expr) -> Option<String> {
         self.sql_text(e).map(|(t, _)| t)
     }
 
@@ -1730,6 +1845,38 @@ mod tests {
     }
 
     #[test]
+    fn reduces_rows_queries() {
+        let r = |x: &str| q(x).reduces_rows();
+        assert!(r("SELECT * FROM t WHERE x = 1"));
+        assert!(r("select a, count(*) from t group by a"));
+        assert!(r("SELECT a, sum(x) FROM t GROUP BY a HAVING sum(x) > 3"));
+        assert!(r("SELECT DISTINCT a FROM t"));
+        assert!(r("SELECT * FROM t TABLESAMPLE (10 PERCENT)"));
+        assert!(r(
+            "SELECT *, row_number() OVER (ORDER BY d) rn FROM t QUALIFY rn = 1"
+        ));
+        assert!(r("SELECT * FROM a JOIN b ON a.k = b.k WHERE a.d = '{}'"));
+        assert!(r("WITH x AS (SELECT * FROM t) SELECT * FROM x WHERE y > 1"));
+        assert!(r("-- note\nSELECT * FROM t WHERE x = 1;"));
+        assert!(!r("SELECT * FROM t"));
+        assert!(!r("SELECT * FROM (SELECT * FROM t WHERE x = 1) s"));
+        assert!(!r(
+            "WITH x AS (SELECT * FROM t WHERE y > 1) SELECT * FROM x"
+        ));
+        assert!(!r("SELECT * FROM t WHERE x = 1 UNION ALL SELECT * FROM u"));
+        assert!(!r(
+            "SELECT a FROM t WHERE x IN (SELECT k FROM u) UNION SELECT b FROM v"
+        ));
+        assert!(!r(
+            "SELECT count(*) FILTER (WHERE x > 1), max(d) OVER (PARTITION BY k) FROM t"
+        ));
+        assert!(!r("SELECT 'WHERE' AS w FROM t -- where x"));
+        assert!(!r("INSERT INTO t SELECT * FROM u WHERE x = 1"));
+        assert!(!r("DELETE FROM t WHERE x = 1"));
+        assert!(!r("SHOW TABLES"));
+    }
+
+    #[test]
     fn aggregates_table_queries() {
         let a = |x: &str| q(x).aggregates_table();
         assert!(a("SELECT max(usage_date) FROM cat.sch.t"));
@@ -1785,6 +1932,64 @@ mod tests {
         assert!(!m("SELECT * FROM t"));
         assert!(!m("SELECT 'SHOW TABLES' FROM t"));
         assert!(!m("SHOW"));
+    }
+
+    #[test]
+    fn catalog_listing() {
+        use CatalogListing::*;
+        let cases: &[(&str, Option<CatalogListing>)] = &[
+            ("SHOW TABLES", Some(Tables)),
+            ("  show tables in sales;", Some(Tables)),
+            ("SHOW TABLES FROM main.sales", Some(Tables)),
+            ("SHOW SCHEMAS", Some(Schemas)),
+            ("SHOW DATABASES", Some(Schemas)),
+            ("SHOW SCHEMAS IN main", Some(Schemas)),
+            ("SHOW TABLES IN `sales` -- all", Some(Tables)),
+            ("SHOW TABLES IN {}", Some(Tables)),
+            ("SHOW TABLES IN {}.{}", Some(Tables)),
+            // Patterns filter in the metastore; other SHOW statements are not listings.
+            ("SHOW TABLES IN sales LIKE 'ord*'", None),
+            ("SHOW TABLES 'ord*'", None),
+            ("SHOW SCHEMAS LIKE 'x*'", None),
+            ("SHOW COLUMNS IN sales.orders", None),
+            ("SHOW TBLPROPERTIES t", None),
+            ("SELECT * FROM t", None),
+            ("SELECT 'SHOW TABLES'", None),
+            ("SHOW", None),
+        ];
+        for (s, want) in cases {
+            assert_eq!(q(s).catalog_listing(), *want, "{s}");
+        }
+    }
+
+    #[test]
+    fn name_equality() {
+        let names = ["tableName", "databaseName", "namespace"];
+        let cases: &[(&str, bool)] = &[
+            ("tableName = 'orders'", true),
+            ("`tableName`='orders'", true),
+            ("namespace == 'sales'", true),
+            ("TABLENAME = 'orders' AND isTemporary = false", true),
+            ("isTemporary = false OR tableName = 'x'", true),
+            ("t.tableName = 'x'", true),
+            ("'orders' = tableName", true),
+            ("tableName <=> 'orders'", true),
+            ("NOT (`namespace` = 'x')", true),
+            ("tableName != 'orders'", false),
+            ("tableName LIKE 'ord%'", false),
+            ("isTemporary = false", false),
+            ("mytableName = 'x'", false),
+            ("tableName = namespace", false),
+            // Strings, comments and named arguments are no comparisons.
+            ("note = 'tableName = x'", false),
+            ("isTemporary -- tableName = 'x'\n", false),
+            ("f(tableName => 'x')", false),
+            ("lower(tableName) = 'x'", false),
+            ("tableName =", false),
+        ];
+        for (s, want) in cases {
+            assert_eq!(q(s).name_equality(&names), *want, "{s}");
+        }
     }
 
     #[test]

@@ -6,7 +6,8 @@
 //! run inside an f-string) and f-string holes (`{..}` replacement fields), each with
 //! its part's [`Prefix`] (raw / bytes / u / f). On top of it:
 //!
-//! - [`static_text`]: the text with every hole as `{}` (SQL text, option values).
+//! - [`static_text`]: the text with every hole as `{}` (SQL templates only; a plain
+//!   string value is `SemanticModel::exact_text`).
 //! - [`holes`]: the interpolated expressions, format-spec ones included.
 //! - [`escapes`]: the backslash escapes of a non-raw body, valid or not.
 //! - [`Piece::raw_prefix_at`]: the one answer to "can this piece take an `r` prefix
@@ -253,6 +254,31 @@ pub fn static_text(e: &Expr) -> Option<String> {
     }
 }
 
+/// The fixed text a string literal or f-string ENDS with: a literal's whole text, an
+/// f-string's text after its last hole (`f"/raw/{day}.csv.gz"` ends with `.csv.gz`).
+/// A question about what is written (a file extension), not the value: a value's text
+/// is `SemanticModel::exact_text`.
+pub fn fixed_tail(e: &Expr) -> Option<String> {
+    match e {
+        Expr::StringLiteral(s) => Some(s.value.to_str().to_string()),
+        Expr::FString(_) => {
+            let ps = pieces(e);
+            let after = ps
+                .iter()
+                .rposition(|p| matches!(p.kind, PieceKind::Hole(_)))
+                .map_or(0, |i| i + 1);
+            ps[after..]
+                .iter()
+                .map(|p| match p.kind {
+                    PieceKind::Text { value } => value,
+                    PieceKind::Hole(_) => None,
+                })
+                .collect()
+        }
+        _ => None,
+    }
+}
+
 /// The interpolated expressions of an f-string (format-spec interpolations included),
 /// in source order.
 pub fn holes(e: &Expr) -> Vec<&Expr> {
@@ -348,6 +374,17 @@ mod tests {
         assert_eq!(static_text(parsed.expr()).as_deref(), Some("ab"));
         let parsed = parse_expression(r#"b"a""#).unwrap();
         assert_eq!(static_text(parsed.expr()), None);
+    }
+
+    #[test]
+    fn fixed_tail_after_last_hole() {
+        let tail = |src: &str| fixed_tail(parse_expression(src).unwrap().expr());
+        assert_eq!(tail(r#"f"/raw/{day}.csv.gz""#).as_deref(), Some(".csv.gz"));
+        assert_eq!(tail(r#"f"/a/{x}/b" ".gz""#).as_deref(), Some("/b.gz"));
+        assert_eq!(tail(r#"f"/a/{x}""#).as_deref(), Some(""));
+        assert_eq!(tail(r#"f"/a.gz""#).as_deref(), Some("/a.gz"));
+        assert_eq!(tail(r#""/a.gz""#).as_deref(), Some("/a.gz"));
+        assert_eq!(tail("p"), None);
     }
 
     #[test]

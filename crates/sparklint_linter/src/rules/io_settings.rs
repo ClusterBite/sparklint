@@ -1,6 +1,13 @@
 //! What a reader/writer call ends up configured with: format, options, schema and
 //! target, and whether that picture is complete.
 //!
+//! The target is answered as an [`Address`] ([`IoSettings::address`]): its kind
+//! (table, paths, JDBC table, topic, nothing in view), the expression as written, the
+//! text it resolves to and one normalised key. Rules never classify or normalise a
+//! target themselves; shapes outside a reader/writer chain (`DeltaTable.forName` /
+//! `forPath`, SQL relations and write targets, a pipeline `read_stream(name)`) build
+//! their address with [`Address::delta`] / [`Address::sql`] / [`Address::table`].
+//!
 //! Every IO rule asks this module instead of walking the
 //! `.format().option().options()` chain itself. [`IoSettings::of`] starts at a
 //! terminal call (`load`, `csv`, `jdbc`, `save`, `saveAsTable`, `start`, `toTable` …)
@@ -29,9 +36,7 @@ use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::Ranged;
 use rustc_hash::FxHashMap;
 use sparklint_semantic::call_run::{RunKind, run_of_ty};
-use sparklint_semantic::{
-    BindingId, Const, Hops, SemanticModel, SparkCall, Ty, call_arg, static_text,
-};
+use sparklint_semantic::{BindingId, Const, Hops, SemanticModel, SparkCall, SqlText, Ty, call_arg};
 
 use super::helpers::method_call;
 use crate::checker::Checker;
@@ -134,6 +139,151 @@ impl Layout {
     }
 }
 
+/// Options that name a message-bus topic (Kafka `subscribe` / `subscribePattern` /
+/// `assign`, a writer's `topic`, Event Hubs `eventhubs.name`), first match wins.
+const TOPIC_OPTIONS: &[&str] = &[
+    "subscribe",
+    "subscribepattern",
+    "assign",
+    "topic",
+    "eventhubs.name",
+];
+
+/// What kind of data a read or write addresses ([`Address::kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AddressKind {
+    /// A catalog table: `spark.table(t)`, `read.table(t)`, `readStream.table(t)`,
+    /// `saveAsTable(t)`, `insertInto(t)`, `writeTo(t)`, `toTable(t)`,
+    /// `DeltaTable.forName(spark, t)`, `mergeInto(t, ..)`, a SQL relation or SQL write
+    /// target without a `/`.
+    Table,
+    /// File paths: `load(p)`, `csv([a, b])`, the `path` option, `DeltaTable.forPath`,
+    /// a SQL `` delta.`/p` `` relation.
+    Paths,
+    /// A JDBC table: `jdbc(url, t)`, `format("jdbc")` with the `dbtable` option.
+    JdbcTable,
+    /// A message-bus topic named by an option (`subscribe`, `subscribePattern`,
+    /// `assign`, `topic`, `eventhubs.name`) when no path or table is given.
+    Topic,
+    /// Nothing addressed in view (another reader, no target given).
+    Other,
+}
+
+impl AddressKind {
+    /// The one normalised key of an address text of this kind: tables (catalog and
+    /// JDBC) trimmed, unquoted (backticks removed) and lower-cased; paths, topics and
+    /// others trimmed with a trailing `/` removed. `None` for an empty text (a dynamic
+    /// one has no text: [`SemanticModel::exact_text`], [`SqlText::names_hole`]).
+    pub fn key(self, text: &str) -> Option<String> {
+        let n = text.trim();
+        if n.is_empty() {
+            return None;
+        }
+        Some(match self {
+            AddressKind::Table | AddressKind::JdbcTable => n.replace('`', "").to_ascii_lowercase(),
+            _ => n.trim_end_matches('/').to_string(),
+        })
+    }
+}
+
+/// Which data a read or write touches: the one answer every rule asking "which table /
+/// path / topic is this?" shares (ask [`IoSettings::address`], or
+/// [`Address::table`] / [`Address::delta`] / [`Address::sql`] for the shapes that
+/// are no reader/writer chain).
+#[derive(Debug, Clone)]
+pub struct Address<'e> {
+    pub kind: AddressKind,
+    /// The expression naming it, as written (the terminal's target argument, the
+    /// `writeTo(..)` table, the `path` / `dbtable` / topic option value). `None` for
+    /// an address read from SQL text or when nothing is given.
+    pub expr: Option<&'e Expr>,
+    /// [`AddressKind::Topic`]: the option naming it (`subscribe` …, lower-case).
+    pub option: Option<&'static str>,
+    /// Its exact text ([`SemanticModel::exact_text`]: a literal, `+` of texts, an
+    /// f-string whose every hole is a constant, a name every binding of which agrees),
+    /// as written; `None` when any part is unknown (a parameter in an f-string).
+    pub text: Option<String>,
+}
+
+impl<'e> Address<'e> {
+    /// Nothing addressed.
+    pub fn other() -> Self {
+        Address {
+            kind: AddressKind::Other,
+            expr: None,
+            option: None,
+            text: None,
+        }
+    }
+
+    fn of_expr(model: &SemanticModel, kind: AddressKind, e: Option<&'e Expr>) -> Self {
+        Address {
+            kind,
+            expr: e,
+            option: None,
+            text: e.and_then(|e| model.exact_text(e)),
+        }
+    }
+
+    /// A catalog table named by `e` (`spark.table(e)`, `mergeInto(e, ..)`,
+    /// `dlt.read_stream(e)`).
+    pub fn table(model: &SemanticModel, e: Option<&'e Expr>) -> Self {
+        Self::of_expr(model, AddressKind::Table, e)
+    }
+
+    /// A relation or write target read from SQL text (lower-cased, unquoted): a path
+    /// when it holds a `/` (`` delta.`/mnt/x` ``), else a table. A name with an
+    /// f-string hole ([`SqlText::names_hole`]) has no text.
+    pub fn sql(text: &str) -> Address<'static> {
+        Address {
+            kind: if text.contains('/') {
+                AddressKind::Paths
+            } else {
+                AddressKind::Table
+            },
+            expr: None,
+            option: None,
+            text: (!SqlText::names_hole(text)).then(|| text.to_string()),
+        }
+    }
+
+    /// The table of a `DeltaTable` value: `DeltaTable.forName(spark, t)` (a table) /
+    /// `forPath(spark, p)` (a path), followed through names; else nothing in view.
+    pub fn delta(model: &SemanticModel<'e>, e: &'e Expr) -> Self {
+        let cur = model.value_of(e, Hops::DEFAULT);
+        match method_call(cur) {
+            Some((c, _, "forName")) => {
+                Self::of_expr(model, AddressKind::Table, call_arg(c, 1, "tableOrViewName"))
+            }
+            Some((c, _, "forPath")) => {
+                Self::of_expr(model, AddressKind::Paths, call_arg(c, 1, "path"))
+            }
+            _ => Self::other(),
+        }
+    }
+
+    /// The one normalised key ([`AddressKind::key`] of [`Self::text`]; a topic as
+    /// `option=topic`). `None` when the text is unknown.
+    pub fn key(&self) -> Option<String> {
+        let k = self.kind.key(self.text.as_deref()?)?;
+        Some(match (self.kind, self.option) {
+            (AddressKind::Topic, Some(o)) => format!("{o}={k}"),
+            _ => k,
+        })
+    }
+
+    /// [`AddressKind::Paths`]: each path expression (the elements of a list or tuple
+    /// of paths, else the one expression). Empty for other kinds.
+    pub fn paths(&self) -> Vec<&'e Expr> {
+        match (self.kind, self.expr) {
+            (AddressKind::Paths, Some(Expr::List(l))) => l.elts.iter().collect(),
+            (AddressKind::Paths, Some(Expr::Tuple(t))) => t.elts.iter().collect(),
+            (AddressKind::Paths, Some(e)) => vec![e],
+            _ => Vec::new(),
+        }
+    }
+}
+
 fn is_reader(t: Ty) -> bool {
     matches!(t, Ty::DataFrameReader | Ty::DataStreamReader)
 }
@@ -222,15 +372,6 @@ fn splat_dict<'e>(ch: &Checker<'e>, e: &'e Expr) -> Option<&'e ast::ExprDict> {
     }
 }
 
-/// Constant option value text ([`Const::option_text`]: `True` → `"true"`, `8` → `"8"`,
-/// a name bound to one), else the static text of an f-string (`{}` for its holes).
-fn value_text(model: &SemanticModel, e: &Expr) -> Option<String> {
-    model
-        .constant(e)
-        .and_then(Const::option_text)
-        .or_else(|| static_text(e))
-}
-
 impl<'e> IoSettings<'e> {
     /// Settings of a reader/writer call (`sc` on a `DataFrameReader`,
     /// `DataStreamReader`, `DataFrameWriter(V2)` or `DataStreamWriter`).
@@ -297,7 +438,7 @@ impl<'e> IoSettings<'e> {
 
     /// Constant text of option `key` (`True` → `"true"`, a name bound to a constant).
     pub fn text(&self, key: &str) -> Option<String> {
-        value_text(self.model, self.option(key)?)
+        self.model.option_text(self.option(key)?)
     }
 
     /// Boolean value of option `key` (`True` / `"true"`, a name bound to one).
@@ -317,9 +458,46 @@ impl<'e> IoSettings<'e> {
         self.complete
     }
 
-    /// The table/path the call reads or writes: the terminal's target argument, the
-    /// `writeTo(..)` table, or the `path` option.
-    pub fn target(&self) -> Option<&'e Expr> {
+    /// Which data the call reads or writes ([`Address`]): a catalog table for
+    /// `table` / `saveAsTable` / `insertInto` / `toTable` / `writeTo(..)`, a JDBC table
+    /// for `jdbc(..)` or a `jdbc` format, else the paths given, else a topic option,
+    /// else nothing. The expression is the terminal's target argument, the
+    /// `writeTo(..)` table, the `path` option, or for a `jdbc` format the `dbtable`
+    /// option (`format("jdbc").option("dbtable", t)...save()` / `load()`).
+    pub fn address(&self) -> Address<'e> {
+        let target = self.target();
+        let kind = if self.v2
+            || matches!(
+                self.method,
+                "saveAsTable" | "insertInto" | "toTable" | "table"
+            ) {
+            AddressKind::Table
+        } else if self.method == "jdbc" || self.format() == Some("jdbc") {
+            AddressKind::JdbcTable
+        } else if target.is_some() {
+            AddressKind::Paths
+        } else if let Some((option, v)) = self.topic() {
+            return Address {
+                kind: AddressKind::Topic,
+                expr: Some(v),
+                option: Some(option),
+                text: self.model.exact_text(v),
+            };
+        } else {
+            AddressKind::Other
+        };
+        Address::of_expr(self.model, kind, target)
+    }
+
+    /// The first topic option set ([`TOPIC_OPTIONS`]) and its value.
+    fn topic(&self) -> Option<(&'static str, &'e Expr)> {
+        TOPIC_OPTIONS
+            .iter()
+            .find_map(|k| self.option(k).map(|v| (*k, v)))
+    }
+
+    /// The expression naming the target (see [`Self::address`]).
+    fn target(&self) -> Option<&'e Expr> {
         if self.v2 {
             return self.write_to;
         }
@@ -331,7 +509,11 @@ impl<'e> IoSettings<'e> {
             "text" if self.class == Ty::DataFrameReader => call_arg(c, 0, "paths"),
             _ => call_arg(c, 0, "path"),
         };
-        direct.or_else(|| self.option("path"))
+        direct.or_else(|| self.option("path")).or_else(|| {
+            (self.method != "jdbc" && self.format() == Some("jdbc"))
+                .then(|| self.option("dbtable"))
+                .flatten()
+        })
     }
 
     /// How the write lands ([`SaveMode`]): a `writeTo(..)` chain by its terminal
@@ -798,6 +980,15 @@ mod tests {
 
     /// `f` of the settings of the last statement's call.
     fn with_settings<T>(body: &str, f: impl FnOnce(&Checker, &IoSettings) -> T) -> Option<T> {
+        with_last(body, |ch, expr| {
+            let sc = ch.model.spark_call(expr)?;
+            let io = IoSettings::of(ch, &sc)?;
+            Some(f(ch, &io))
+        })
+    }
+
+    /// `f` of the last statement's expression.
+    fn with_last<T>(body: &str, f: impl FnOnce(&Checker, &Expr) -> Option<T>) -> Option<T> {
         let src = format!(
             "from pyspark.sql import SparkSession\nfrom pyspark.sql import functions as F\nspark = SparkSession.builder.getOrCreate()\ndf = spark.table('t')\n{body}\n"
         );
@@ -814,9 +1005,7 @@ mod tests {
             Stmt::Expr(e) => &e.value,
             _ => return None,
         };
-        let sc = ch.model.spark_call(expr)?;
-        let io = IoSettings::of(&ch, &sc)?;
-        Some(f(&ch, &io))
+        f(&ch, expr)
     }
 
     /// (settings in, answers out): format, option keys, schema, complete, target, mode.
@@ -1342,5 +1531,240 @@ df.write.insertInto('t', O)",
         // Not a reader/writer call.
         assert!(answer("x = df.count()").is_none());
         assert!(answer("x = [1].count(1)").is_none());
+    }
+
+    /// (read/write, address out): kind, expression as written, resolved text, key.
+    #[test]
+    fn address_table() {
+        use super::AddressKind::{self, *};
+        type Row<'a> = (
+            &'a str,
+            AddressKind,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+        );
+        let rows: &[Row] = &[
+            // tables: unquoted, lower-cased; names held in constants resolved
+            (
+                "x = spark.read.table('`Cat`.Db.T')",
+                Table,
+                Some("'`Cat`.Db.T'"),
+                Some("`Cat`.Db.T"),
+                Some("cat.db.t"),
+            ),
+            (
+                "T = 'db.Orders'\nx = spark.readStream.table(T)",
+                Table,
+                Some("T"),
+                Some("db.Orders"),
+                Some("db.orders"),
+            ),
+            (
+                "df.write.mode('append').saveAsTable('db.t')",
+                Table,
+                Some("'db.t'"),
+                Some("db.t"),
+                Some("db.t"),
+            ),
+            (
+                "df.write.insertInto(tableName='db.t')",
+                Table,
+                Some("'db.t'"),
+                Some("db.t"),
+                Some("db.t"),
+            ),
+            (
+                "df.writeTo('db.T').append()",
+                Table,
+                Some("'db.T'"),
+                Some("db.T"),
+                Some("db.t"),
+            ),
+            (
+                "df.writeStream.toTable('db.t')",
+                Table,
+                Some("'db.t'"),
+                Some("db.t"),
+                Some("db.t"),
+            ),
+            // a table named by an f-string hole is dynamic: no text, no key
+            (
+                "x = spark.read.table(f'db.{t}')",
+                Table,
+                Some("f'db.{t}'"),
+                None,
+                None,
+            ),
+            // constant holes and `+` are read; a literal `{}` is text, not a hole
+            (
+                "DB = 'Db'\nx = spark.read.table(f'{DB}.t')",
+                Table,
+                Some("f'{DB}.t'"),
+                Some("Db.t"),
+                Some("db.t"),
+            ),
+            (
+                "DB = 'db'\nx = spark.read.table(DB + '.t')",
+                Table,
+                Some("DB + '.t'"),
+                Some("db.t"),
+                Some("db.t"),
+            ),
+            (
+                "x = spark.read.load('/a/{}/b')",
+                Paths,
+                Some("'/a/{}/b'"),
+                Some("/a/{}/b"),
+                Some("/a/{}/b"),
+            ),
+            // paths: trailing `/` dropped, case kept; lists of paths
+            (
+                "x = spark.read.parquet('/Mnt/x/')",
+                Paths,
+                Some("'/Mnt/x/'"),
+                Some("/Mnt/x/"),
+                Some("/Mnt/x"),
+            ),
+            (
+                "x = spark.read.format('delta').option('path', '/p').load()",
+                Paths,
+                Some("'/p'"),
+                Some("/p"),
+                Some("/p"),
+            ),
+            (
+                "x = spark.read.csv(['/a.csv', '/b.csv'])",
+                Paths,
+                Some("['/a.csv', '/b.csv']"),
+                None,
+                None,
+            ),
+            (
+                "df.write.mode('overwrite').parquet('/o')",
+                Paths,
+                Some("'/o'"),
+                Some("/o"),
+                Some("/o"),
+            ),
+            (
+                "df.writeStream.format('delta').start('/o')",
+                Paths,
+                Some("'/o'"),
+                Some("/o"),
+                Some("/o"),
+            ),
+            // JDBC tables: the jdbc terminal's table, a jdbc format's dbtable option
+            (
+                "x = spark.read.jdbc('u', 'Sales.Orders')",
+                JdbcTable,
+                Some("'Sales.Orders'"),
+                Some("Sales.Orders"),
+                Some("sales.orders"),
+            ),
+            (
+                "df.write.format('jdbc').option('dbtable', 'S.T').mode('append').save()",
+                JdbcTable,
+                Some("'S.T'"),
+                Some("S.T"),
+                Some("s.t"),
+            ),
+            (
+                "x = spark.read.format('jdbc').option('url', 'u').load()",
+                JdbcTable,
+                None,
+                None,
+                None,
+            ),
+            // topics: keyed with the option naming them
+            (
+                "x = spark.readStream.format('kafka').option('subscribe', 'orders').load()",
+                Topic,
+                Some("'orders'"),
+                Some("orders"),
+                Some("subscribe=orders"),
+            ),
+            (
+                "x = spark.readStream.format('kafka').option('subscribePattern', 'o.*').load()",
+                Topic,
+                Some("'o.*'"),
+                Some("o.*"),
+                Some("subscribepattern=o.*"),
+            ),
+            // nothing in view
+            (
+                "x = spark.readStream.format('rate').load()",
+                Other,
+                None,
+                None,
+                None,
+            ),
+        ];
+        for (src, kind, expr, text, key) in rows {
+            let got = with_settings(src, |ch, io| {
+                let a = io.address();
+                (
+                    a.kind,
+                    a.expr.map(|e| ch.slice(e.range()).to_string()),
+                    a.text.clone(),
+                    a.key(),
+                )
+            })
+            .unwrap_or_else(|| panic!("no settings for {src}"));
+            let want = (
+                *kind,
+                expr.map(str::to_string),
+                text.map(str::to_string),
+                key.map(str::to_string),
+            );
+            assert_eq!(got, want, "{src}");
+        }
+        // Each path of a list, for path rules (IOD015).
+        let paths = with_settings("x = spark.read.csv(('/a.gz', P))", |ch, io| {
+            io.address()
+                .paths()
+                .iter()
+                .map(|e| ch.slice(e.range()).to_string())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(paths, Some(vec!["'/a.gz'".to_string(), "P".into()]));
+    }
+
+    /// Addresses that are no reader/writer chain: SQL text, Delta tables.
+    #[test]
+    fn address_of_sql_and_delta() {
+        use super::{Address, AddressKind};
+        let sql = |t: &str| {
+            let a = Address::sql(t);
+            (a.kind, a.key())
+        };
+        assert_eq!(sql("db.t"), (AddressKind::Table, Some("db.t".into())));
+        assert_eq!(sql("/mnt/x/"), (AddressKind::Paths, Some("/mnt/x".into())));
+        assert_eq!(sql("db.{}"), (AddressKind::Table, None));
+        let delta = |body: &str| {
+            with_last(body, |ch, e| {
+                let Expr::Call(c) = e else { return None };
+                let Expr::Attribute(a) = &*c.func else {
+                    return None;
+                };
+                let a = Address::delta(ch.model, &a.value);
+                Some((a.kind, a.key()))
+            })
+        };
+        let pre = "from delta.tables import DeltaTable\n";
+        assert_eq!(
+            delta(&format!(
+                "{pre}dt = DeltaTable.forName(spark, '`Db`.T')\ndt.toDF()"
+            )),
+            Some((AddressKind::Table, Some("db.t".into())))
+        );
+        assert_eq!(
+            delta(&format!("{pre}DeltaTable.forPath(spark, '/p/').toDF()")),
+            Some((AddressKind::Paths, Some("/p".into())))
+        );
+        assert_eq!(
+            delta(&format!("{pre}dt = make()\ndt.toDF()")),
+            Some((AddressKind::Other, None))
+        );
     }
 }

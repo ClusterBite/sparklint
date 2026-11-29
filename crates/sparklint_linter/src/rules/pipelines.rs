@@ -11,10 +11,10 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashMap;
-use sparklint_semantic::{Ty, static_text};
+use sparklint_semantic::{LoopKind, Ty};
 
 use super::Rule;
-use super::io_settings::IoSettings;
+use super::io_settings::{Address, AddressKind, IoSettings};
 use super::msg::Msg;
 use crate::checker::Checker;
 use crate::msg;
@@ -61,7 +61,6 @@ fn stream_fanout(ch: &mut Checker) {
         let module = ch.module;
         let mut defs = Defs {
             ch,
-            loops: Vec::new(),
             found: Vec::new(),
         };
         defs.visit_body(&module.body);
@@ -130,19 +129,12 @@ fn stream_fanout(ch: &mut Checker) {
 /// Collects pipeline functions and the streaming sources they read.
 struct Defs<'c, 'a> {
     ch: &'c Checker<'a>,
-    /// Literal lengths (or [`UNKNOWN`]) of the enclosing `for` loops.
-    loops: Vec<u32>,
     found: Vec<(String, Reader)>,
 }
 
 impl<'a> Visitor<'a> for Defs<'_, 'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {
-            Stmt::For(f) => {
-                self.loops.push(loop_len(self.ch, &f.iter));
-                visitor::walk_stmt(self, stmt);
-                self.loops.pop();
-            }
             Stmt::FunctionDef(f) => {
                 if let Some(name) = self.dataset_name(f) {
                     self.record(f, name);
@@ -189,13 +181,7 @@ impl<'a> Defs<'_, 'a> {
     }
 
     fn record(&mut self, f: &'a ast::StmtFunctionDef, dataset: String) {
-        let copies = self.loops.iter().fold(1u32, |acc, &n| {
-            if acc == UNKNOWN || n == UNKNOWN {
-                UNKNOWN
-            } else {
-                acc.saturating_mul(n)
-            }
-        });
+        let copies = copies(self.ch, f);
         let mut reads = Reads {
             ch: self.ch,
             out: Vec::new(),
@@ -221,44 +207,31 @@ impl<'a> Defs<'_, 'a> {
     }
 }
 
-/// Literal length of a `for` loop's iterable, or [`UNKNOWN`]. A name bound once at
-/// module level to a literal (`REGIONS = ["us", "eu"]`) is followed.
-fn loop_len(ch: &Checker, iter: &Expr) -> u32 {
-    if let Expr::Name(n) = iter {
-        let mut found = None;
-        for st in &ch.module.body {
-            let (targets, value) = match st {
-                Stmt::Assign(a) => (a.targets.iter().collect::<Vec<_>>(), &*a.value),
-                Stmt::AnnAssign(a) => match &a.value {
-                    Some(v) => (vec![&*a.target], &**v),
-                    None => continue,
-                },
-                Stmt::AugAssign(a) => (vec![&*a.target], &*a.value),
-                _ => continue,
-            };
-            if targets
-                .iter()
-                .any(|t| matches!(t, Expr::Name(t) if t.id == n.id))
-            {
-                if found.is_some() || matches!(st, Stmt::AugAssign(_)) {
-                    return UNKNOWN;
-                }
-                found = Some(value);
-            }
+/// Datasets the decorated def `f` defines: the product of the item counts of the
+/// `for` loops around it (any function level: a generator helper's loop counts too),
+/// or [`UNKNOWN`] when one of them has no literal / constant count (the shared loop
+/// verdict, [`sparklint_semantic::loop_character::Repetition::count`]).
+fn copies(ch: &Checker, f: &ast::StmtFunctionDef) -> u32 {
+    let model = ch.model;
+    let mut seen: Vec<TextRange> = Vec::new();
+    let mut acc = 1u32;
+    for l in model.loops() {
+        if l.kind != LoopKind::For || !l.contains_in_body(f.start()) || seen.contains(&l.range) {
+            continue;
         }
-        return found.map_or(UNKNOWN, literal_len);
+        seen.push(l.range);
+        let n = model
+            .loop_character(l)
+            .repetition()
+            .count()
+            .map_or(UNKNOWN, |n| u32::try_from(n).unwrap_or(UNKNOWN));
+        acc = if acc == UNKNOWN || n == UNKNOWN {
+            UNKNOWN
+        } else {
+            acc.saturating_mul(n)
+        };
     }
-    literal_len(iter)
-}
-
-fn literal_len(iter: &Expr) -> u32 {
-    match iter {
-        Expr::List(l) => l.elts.len() as u32,
-        Expr::Tuple(t) => t.elts.len() as u32,
-        Expr::Set(s) => s.elts.len() as u32,
-        Expr::Dict(d) => d.items.len() as u32,
-        _ => UNKNOWN,
-    }
+    acc
 }
 
 /// Streaming reads inside one pipeline function.
@@ -294,59 +267,32 @@ impl Reads<'_, '_> {
             && let Some((module, "read_stream")) = q.rsplit_once('.')
             && PIPELINE_MODULES.contains(&module)
         {
-            let arg = c.arguments.args.first()?;
-            return table_key(arg);
+            return source_key(&Address::table(self.ch.model, c.arguments.args.first()));
         }
+        // readStream.table(t), load(path) / a `path` option, or a Kafka / Event
+        // Hubs-style load() keyed by its topic option.
         let sc = self.ch.model.spark_call_named(e, &["table", "load"])?;
         if sc.class() != Ty::DataStreamReader {
             return None;
         }
-        let Expr::Attribute(a) = &*c.func else {
-            return None;
-        };
-        if a.attr.as_str() == "table" {
-            return table_key(sc.arg(0, "tableName")?);
-        }
-        // load(path) or a Kafka/Event Hubs-style load() keyed by its topic option.
-        if let Some(path) = sc.arg(0, "path") {
-            let p = static_text(path)?;
-            if p.contains("{}") {
-                return None;
-            }
-            return Some((format!("path:{p}"), format!("`{p}`")));
-        }
-        let io = IoSettings::of(self.ch, &sc)?;
-        topic_key(&io)
+        source_key(&IoSettings::of(self.ch, &sc)?.address())
     }
 }
 
-/// Grouping key for a table name (`live.` prefix and case ignored).
-fn table_key(arg: &Expr) -> Option<(String, String)> {
-    let t = static_text(arg)?;
-    if t.contains("{}") {
-        // Differs per loop iteration (f-string): not a shared source.
-        return None;
+/// Grouping key and shown text of a streamed address: the settings module's one key
+/// (tables unquoted and lower-cased, paths without a trailing `/`, a name held in a
+/// constant resolved; `None` when it differs per loop iteration, e.g. an f-string),
+/// and a pipeline dataset read as `live.x` is dataset `x`.
+fn source_key(a: &Address) -> Option<(String, String)> {
+    let key = a.key()?;
+    let text = a.text.as_deref()?;
+    match a.kind {
+        AddressKind::Table => {
+            let key = key.strip_prefix("live.").unwrap_or(&key);
+            Some((format!("table:{key}"), format!("`{text}`")))
+        }
+        AddressKind::Paths => Some((format!("path:{key}"), format!("`{text}`"))),
+        AddressKind::Topic => Some((format!("topic:{key}"), format!("Topic `{text}`"))),
+        AddressKind::JdbcTable | AddressKind::Other => None,
     }
-    let lower = t.to_ascii_lowercase();
-    let key = lower.strip_prefix("live.").unwrap_or(&lower).to_string();
-    Some((format!("table:{key}"), format!("`{t}`")))
-}
-
-/// `…option("subscribe", "orders")…load()`: key on the topic option.
-fn topic_key(io: &IoSettings) -> Option<(String, String)> {
-    const TOPIC_OPTS: &[&str] = &[
-        "subscribe",
-        "subscribepattern",
-        "assign",
-        "topic",
-        "eventhubs.name",
-    ];
-    let (k, v) = TOPIC_OPTS
-        .iter()
-        .find_map(|k| io.option(k).map(|v| (k, v)))?;
-    let v = static_text(v)?;
-    if v.contains("{}") {
-        return None;
-    }
-    Some((format!("topic:{k}={v}"), format!("Topic `{v}`")))
 }

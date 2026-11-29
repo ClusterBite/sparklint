@@ -2,7 +2,8 @@
 
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::Ranged;
-use sparklint_semantic::{Hops, LoopInfo, Partitioning, SqlText, Ty, call_arg};
+use sparklint_semantic::loop_character::Repetition;
+use sparklint_semantic::{Hops, Partitioning, SqlText, Ty, call_arg};
 
 use super::Rule;
 use super::helpers::*;
@@ -127,13 +128,13 @@ fn prf002_stmt(ch: &mut Checker, stmt: &Stmt) {
 /// `x = x.<…>.m(…)<…>` inside a loop, where `m` is one of `methods`, the receiver is
 /// a DataFrame and the new binding of `x` reaches the receiver on the next
 /// iteration (a loop-carried DataFrame). Returns the matching call closest to the
-/// root, its method and the innermost loop.
+/// root, its method and the repetition verdict of the loop repeating it.
 pub(crate) fn loop_carried_call<'a>(
     ch: &Checker,
     a: &'a ast::StmtAssign,
     stmt: &Stmt,
     methods: &[&str],
-) -> Option<(&'a Expr, &'a str, LoopInfo)> {
+) -> Option<(&'a Expr, &'a str, Repetition)> {
     let [Expr::Name(target)] = a.targets.as_slice() else {
         return None;
     };
@@ -175,22 +176,23 @@ pub(crate) fn loop_carried_call<'a>(
     if !inner.carried(root, stmt.start()) {
         return None;
     }
-    Some((call, m, inner.info().clone()))
+    Some((call, m, inner.repetition()))
 }
 
 pub fn withcolumn_in_loop(ch: &mut Checker, a: &ast::StmtAssign, stmt: &Stmt) {
-    let Some((wc, _, inner)) = loop_carried_call(ch, a, stmt, &["withColumn"]) else {
+    let Some((wc, _, rep)) = loop_carried_call(ch, a, stmt, &["withColumn"]) else {
         return;
     };
     // One finding per loop (cylint parity): the fix is a single rewrite anyway.
-    if !ch.state.prf001_loops.insert(inner.range) {
+    if !ch.state.prf001_loops.insert(rep.range) {
         return;
     }
     let [Expr::Name(target)] = a.targets.as_slice() else {
         return;
     };
-    let small = inner.literal_len.is_some_and(|n| n <= 3);
-    let mut d = msg!(PRF001_LOOP, method_range(wc)).with_site(inner.range);
+    // A few iterations of a literal / constant iterable (the shared loop verdict).
+    let small = rep.small(ch.settings.driver_loop_small_max as usize);
+    let mut d = msg!(PRF001_LOOP, method_range(wc)).with_site(rep.range);
     if small {
         d = d.with_severity(Severity::Info);
     }
@@ -254,7 +256,7 @@ const LOOP_COLUMN_OPS: &[&str] = &[
 ];
 
 pub fn column_op_in_loop(ch: &mut Checker, a: &ast::StmtAssign, stmt: &Stmt) {
-    let Some((call, m, inner)) = loop_carried_call(ch, a, stmt, LOOP_COLUMN_OPS) else {
+    let Some((call, m, rep)) = loop_carried_call(ch, a, stmt, LOOP_COLUMN_OPS) else {
         return;
     };
     // `fill`/`replace` only through `df.na`.
@@ -263,14 +265,14 @@ pub fn column_op_in_loop(ch: &mut Checker, a: &ast::StmtAssign, stmt: &Stmt) {
     {
         return;
     }
-    if !ch.state.prf002_loops.insert(inner.range) {
+    if !ch.state.prf002_loops.insert(rep.range) {
         return;
     }
     let [Expr::Name(target)] = a.targets.as_slice() else {
         return;
     };
-    let mut d = msg!(PRF002, method_range(call), method = m).with_site(inner.range);
-    if inner.literal_len.is_some_and(|n| n <= 3) {
+    let mut d = msg!(PRF002, method_range(call), method = m).with_site(rep.range);
+    if rep.small(ch.settings.driver_loop_small_max as usize) {
         d = d.with_severity(Severity::Info);
     }
     if let Some(fix) = column_op_fix(ch, a, stmt, target, m) {

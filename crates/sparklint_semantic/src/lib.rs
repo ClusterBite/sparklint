@@ -12,6 +12,7 @@
 //! The model is file-pure; cross-file knowledge enters only through a
 //! [`SummaryProvider`] (see [`index::ProjectIndex`]).
 
+pub mod annotation;
 pub mod api;
 mod builder;
 pub mod call_run;
@@ -28,6 +29,7 @@ pub mod loop_character;
 pub mod loop_exit;
 mod model;
 pub mod pulled;
+pub mod returns;
 pub mod size;
 mod spark_call;
 pub mod sql;
@@ -37,19 +39,20 @@ pub mod udf_refs;
 pub mod values;
 
 pub use builder::build_model;
-pub use constant::{Const, int_literal, str_literal};
+pub use constant::{Const, Overflow, int_literal, str_literal};
 pub use facts::{Columns, Facts, Partitioning, Step};
 pub use index::{ProjectIndex, module_name_for_path};
-pub use infer::{call_arg, is_dataframe_name, is_logger_name, is_session_name, static_text};
+pub use infer::{call_arg, is_dataframe_name, is_logger_name, is_session_name};
 pub use library::Lib;
 pub use model::*;
 pub use size::Size;
 pub use spark_call::SparkCall;
 pub use sql::{
-    NullComparison, RunningCollect, SetPair, SqlCond, SqlConjunct, SqlSite, SqlSiteKind, SqlText,
+    CatalogListing, NullComparison, RunningCollect, SetPair, SqlCond, SqlConjunct, SqlSite,
+    SqlSiteKind, SqlText,
 };
 pub use types::{Confidence, Elem, Ty, TypeInfo};
-pub use values::{CONTAINER_MUTATORS, Hops, Item, Items, NAME_HOPS, Reached};
+pub use values::{CONTAINER_MUTATORS, Hops, Item, Items, NAME_HOPS, Put, Reached, Store};
 
 #[cfg(test)]
 mod tests {

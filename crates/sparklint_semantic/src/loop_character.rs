@@ -7,9 +7,12 @@
 //!
 //! - [`LoopCharacter::polling`]: a `while` loop waiting for something outside the
 //!   program (it sleeps, or re-asks the same question in its condition);
-//! - [`LoopCharacter::iterable`]: what the loop iterates over ([`IterKind`], the
-//!   item count of a literal / constant iterable, date intervals), with
-//!   [`Iterable::small`] the "few literal items" test;
+//! - [`LoopCharacter::repetition`]: how often the loop repeats ([`Repetition`]:
+//!   the [`Iterable`] ([`IterKind`], the item count of a literal / constant
+//!   iterable, date intervals), the [`Iterations`] verdict, the header range) with
+//!   [`Repetition::small`] the "few literal items" test under the
+//!   `driver-loop-small-max` setting; [`SemanticModel::repetition_at`] answers it
+//!   for an action site together with `polling` and `source_varies`;
 //! - [`LoopCharacter::varies`] / [`LoopCharacter::source_varies`]: whether an
 //!   expression (the frame an action runs on) changes from one iteration to the
 //!   next: orchestration over many sources rather than the N+1 pattern;
@@ -35,6 +38,8 @@ pub struct LoopNode<'a> {
     pub(crate) iter: Option<&'a Expr>,
     /// Loop targets: the `for` target, every comprehension generator's target.
     pub(crate) targets: Vec<&'a Expr>,
+    /// The iterable each target walks (same order as `targets`).
+    pub(crate) iters: Vec<&'a Expr>,
     /// The `while` condition.
     pub(crate) test: Option<&'a Expr>,
     /// The loop body (empty for comprehensions).
@@ -106,6 +111,77 @@ impl Iterable {
     }
 }
 
+/// How many times a loop runs, as far as the code says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Iterations {
+    /// A literal list / tuple / set / dict written in the loop header (no starred
+    /// or `**` parts): `for t in ["a", "b"]`.
+    Literal(usize),
+    /// A constant iterable followed to its items: module constants, starred
+    /// literal parts, `zip` / `enumerate` / `sorted` / `.items()` of literals (the
+    /// largest count when names are bound on several paths).
+    Constant(usize),
+    /// `range(n)`, generated from bounds or collected from Spark: the count is data.
+    Unbounded,
+    /// Anything else (a parameter, a call result, a `while` loop).
+    Unknown,
+}
+
+/// The repetition verdict of one loop ([`LoopCharacter::repetition`]): every rule
+/// that asks "how often does this loop repeat, and is it small?" reads this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Repetition {
+    /// The whole loop statement / comprehension.
+    pub range: TextRange,
+    /// The loop header as reported: `for d in dates` (up to the iterable's end),
+    /// `while cond` (up to the condition's end), a whole comprehension.
+    pub header: TextRange,
+    /// What the loop iterates over.
+    pub iterable: Iterable,
+    /// How many iterations the code shows.
+    pub iterations: Iterations,
+}
+
+impl Repetition {
+    /// The item count of a literal or constant iterable.
+    pub fn count(&self) -> Option<usize> {
+        match self.iterations {
+            Iterations::Literal(n) | Iterations::Constant(n) => Some(n),
+            Iterations::Unbounded | Iterations::Unknown => None,
+        }
+    }
+
+    /// At most `max` iterations of a literal / constant iterable (pass the
+    /// `driver-loop-small-max` setting): a few iterations, not N.
+    pub fn small(&self, max: usize) -> bool {
+        self.iterable.small(max)
+    }
+
+    /// The count is data, not code ([`Iterable::unbounded`]).
+    pub fn unbounded(&self) -> bool {
+        self.iterable.unbounded()
+    }
+
+    /// The loop walks date/time intervals ([`Iterable::interval`]).
+    pub fn interval(&self) -> bool {
+        self.iterable.interval
+    }
+}
+
+/// The loop repeating an action site, with the site questions answered
+/// ([`SemanticModel::repetition_at`]).
+#[derive(Clone, Copy)]
+pub struct SiteRepetition<'m, 'a> {
+    /// The innermost repeating loop (for further questions: `varies`, `carried`).
+    pub character: LoopCharacter<'m, 'a>,
+    pub repetition: Repetition,
+    /// A polling `while` loop for this action ([`LoopCharacter::polling`]).
+    pub polling: bool,
+    /// Each iteration reads a different source through the frame
+    /// ([`LoopCharacter::source_varies`]).
+    pub source_varies: bool,
+}
+
 /// What an expression is computed from ([`SemanticModel::depends_on`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Depends {
@@ -163,6 +239,29 @@ impl<'a> SemanticModel<'a> {
         self.repeating_loops_at(offset)
             .last()
             .map(|l| self.loop_character(l))
+    }
+
+    /// The repetition verdict for the action `action` run on the frame `frame`:
+    /// the loop repeating it ([`Self::repeating_loop_at`]), how often it repeats,
+    /// whether it polls and whether each iteration reads another source. `None`
+    /// when no loop repeats the action.
+    pub fn repetition_at(&self, action: &Expr, frame: &Expr) -> Option<SiteRepetition<'_, 'a>> {
+        let character = self.repeating_loop_at(action.start())?;
+        Some(SiteRepetition {
+            character,
+            repetition: character.repetition(),
+            polling: character.polling(action, frame),
+            source_varies: character.source_varies(frame),
+        })
+    }
+
+    /// The repetition verdict of the loop whose statement / comprehension range is
+    /// `range` (a `for` statement's range, say), if the model recorded one.
+    pub fn repetition_of(&self, range: TextRange) -> Option<Repetition> {
+        self.loops
+            .iter()
+            .find(|l| l.range == range)
+            .map(|l| self.loop_character(l).repetition())
     }
 
     /// What `e` is computed from: which loops' iterations and which parameters can
@@ -476,9 +575,8 @@ impl<'m, 'a> LoopCharacter<'m, 'a> {
         (test.range().contains_range(action.range()) && !self.varies(recv)) || self.sleeps()
     }
 
-    /// What the loop iterates over. `text` is the file's source (the model keeps
-    /// no text).
-    pub fn iterable(&self, text: &str) -> Iterable {
+    /// What the loop iterates over.
+    pub fn iterable(&self) -> Iterable {
         let node = self.node;
         let (Some(it), Some(target)) = (
             node.and_then(|n| n.iter),
@@ -490,26 +588,99 @@ impl<'m, 'a> LoopCharacter<'m, 'a> {
                 interval: false,
             };
         };
-        let (kind, len) = Classify { model: self.model }.iter(it, 0);
-        // The iterable as shown in messages: its first line, 70 characters.
-        let shown: String = slice(text, it.range())
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(70)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        let named = ["interval", "period", "window"]
-            .iter()
-            .any(|w| shown.contains(w));
+        let kind = Classify { model: self.model }.iter(it, 0);
+        // How many items: the one count in `values` (only a literal iterable has one).
+        let len = match kind {
+            IterKind::Literal => self
+                .model
+                .item_count(it, Hops::DEFAULT)
+                .at_most()
+                .map(|n| n as usize),
+            _ => None,
+        };
         Iterable {
             kind,
             len,
-            interval: interval_target(target) || named,
+            interval: interval_target(target) || interval_named(it),
         }
     }
+
+    /// How often the loop repeats: its iterable, the [`Iterations`] verdict and the
+    /// header range.
+    pub fn repetition(&self) -> Repetition {
+        let iterable = self.iterable();
+        let iter = self.node.and_then(|n| n.iter);
+        let iterations = match (iterable.kind, iterable.len) {
+            (IterKind::Literal, Some(n)) if iter.and_then(written_len) == Some(n) => {
+                Iterations::Literal(n)
+            }
+            (IterKind::Literal, Some(n)) => Iterations::Constant(n),
+            _ if iterable.unbounded() => Iterations::Unbounded,
+            _ => Iterations::Unknown,
+        };
+        let range = self.info.range;
+        let header = match (self.info.kind, iter, self.node.and_then(|n| n.test)) {
+            (LoopKind::For, Some(it), _) => TextRange::new(range.start(), it.end()),
+            (LoopKind::While, _, Some(test)) => TextRange::new(range.start(), test.end()),
+            _ => range,
+        };
+        Repetition {
+            range,
+            header,
+            iterable,
+            iterations,
+        }
+    }
+}
+
+/// Items of a literal list / tuple / set / dict written out in full (no starred or
+/// `**` parts).
+fn written_len(e: &Expr) -> Option<usize> {
+    let plain =
+        |elts: &[Expr]| (!elts.iter().any(|x| matches!(x, Expr::Starred(_)))).then_some(elts.len());
+    match e {
+        Expr::List(l) => plain(&l.elts),
+        Expr::Tuple(t) => plain(&t.elts),
+        Expr::Set(s) => plain(&s.elts),
+        Expr::Dict(d) => d
+            .items
+            .iter()
+            .all(|i| i.key.is_some())
+            .then_some(d.items.len()),
+        _ => None,
+    }
+}
+
+/// The iterable is named like date intervals (`intervals`, `get_periods(..)`,
+/// `windows`): a name, attribute, keyword or string within its first 70
+/// characters mentions `interval` / `period` / `window`.
+fn interval_named(it: &Expr) -> bool {
+    const WORDS: [&str; 3] = ["interval", "period", "window"];
+    let limit = it.start() + TextSize::from(70);
+    let has = |s: &str, at: TextSize| {
+        at < limit && {
+            let s = s.to_ascii_lowercase();
+            WORDS.iter().any(|w| s.contains(w))
+        }
+    };
+    let mut hit = false;
+    walk(it, &mut |x| {
+        hit = hit
+            || match x {
+                Expr::Name(n) => has(n.id.as_str(), n.start()),
+                Expr::Attribute(a) => has(a.attr.as_str(), a.attr.start()),
+                Expr::Call(c) => c
+                    .arguments
+                    .keywords
+                    .iter()
+                    .any(|k| k.arg.as_ref().is_some_and(|a| has(a.as_str(), a.start()))),
+                Expr::StringLiteral(_) | Expr::FString(_) => {
+                    crate::literal::static_text(x).is_some_and(|t| has(&t, x.start()))
+                }
+                _ => false,
+            };
+    });
+    hit
 }
 
 /// `spark.sql(q)` whose query text is known and names every table it reads
@@ -525,9 +696,10 @@ fn fixed_sql_tables(model: &SemanticModel, rt: Ty, c: &ruff_python_ast::ExprCall
         return false;
     };
     let tables = q.source_tables();
-    !tables.is_empty() && tables.iter().all(|t| !t.contains("{}"))
+    !tables.is_empty() && tables.iter().all(|t| !crate::SqlText::names_hole(t))
 }
 
+#[cfg(test)]
 fn slice(text: &str, r: TextRange) -> &str {
     text.get(usize::from(r.start())..usize::from(r.end()))
         .unwrap_or("")
@@ -598,20 +770,13 @@ fn interval_target(t: &Expr) -> bool {
     names.iter().any(|n| has(n, &start)) && names.iter().any(|n| has(n, &end))
 }
 
-fn combine(
-    a: (IterKind, Option<usize>),
-    b: (IterKind, Option<usize>),
-) -> (IterKind, Option<usize>) {
+/// The kind of an iterable that is `a` on one path and `b` on another: a literal
+/// only when both are, else the higher-ranked kind (the first on a tie).
+fn worse(a: IterKind, b: IterKind) -> IterKind {
     match (a, b) {
-        ((IterKind::Literal, x), (IterKind::Literal, y)) => (
-            IterKind::Literal,
-            match (x, y) {
-                (Some(x), Some(y)) => Some(x.max(y)),
-                _ => None,
-            },
-        ),
-        _ if a.0.rank() >= b.0.rank() => (a.0, None),
-        _ => (b.0, None),
+        (IterKind::Literal, IterKind::Literal) => IterKind::Literal,
+        _ if a.rank() >= b.rank() => a,
+        _ => b,
     }
 }
 
@@ -642,90 +807,74 @@ impl Classify<'_, '_> {
         hit
     }
 
-    /// A literal or a name bound only to literals (with the item count),
-    /// `range(n)`, generated, collected from Spark, or something else.
-    fn iter(&self, e: &Expr, depth: u32) -> (IterKind, Option<usize>) {
+    /// What kind of iterable `e` is: a literal (or a name bound only to literals not
+    /// filled later), `range(n)`, generated, collected from Spark, or something else.
+    /// Its item count is [`SemanticModel::item_count`]'s.
+    fn iter(&self, e: &Expr, depth: u32) -> IterKind {
         let model = self.model;
         if depth > 4 {
-            return (IterKind::Other, None);
+            return IterKind::Other;
         }
-        let elts = |elts: &[Expr]| -> (IterKind, Option<usize>) {
-            let mut n = 0usize;
+        let elts = |elts: &[Expr]| -> IterKind {
             for x in elts {
                 if let Expr::Starred(st) = x {
                     match self.iter(&st.value, depth + 1) {
-                        (IterKind::Literal, Some(k)) => n += k,
-                        other => return combine(other, (IterKind::Other, None)),
+                        IterKind::Literal => {}
+                        other => return other,
                     }
-                } else {
-                    n += 1;
                 }
             }
-            (IterKind::Literal, Some(n))
+            IterKind::Literal
         };
         match e {
             Expr::List(l) => elts(&l.elts),
             Expr::Tuple(t) => elts(&t.elts),
             Expr::Set(st) => elts(&st.elts),
-            Expr::Dict(d) => (IterKind::Literal, Some(d.items.len())),
+            Expr::Dict(_) => IterKind::Literal,
             Expr::Name(_) => {
                 // `depth` bounds the walk; one name hop per call.
                 let Some((reached, _)) = model.hop(e, Hops::DEFAULT) else {
-                    return (IterKind::Other, None);
+                    return IterKind::Other;
                 };
-                let mut acc: Option<(IterKind, Option<usize>)> = None;
+                let mut acc: Option<IterKind> = None;
                 for r in reached {
                     let c = match r.value {
                         Some(v) => match self.iter(v, depth + 1) {
                             // `rows = []` filled by `rows.append(..)`: the literal is
                             // only the start, its length is data.
-                            (IterKind::Literal, _) if model.mutated(r.binding) => {
-                                (IterKind::Other, None)
-                            }
+                            IterKind::Literal if model.mutated(r.binding) => IterKind::Other,
                             c => c,
                         },
-                        None => (IterKind::Other, None),
+                        None => IterKind::Other,
                     };
-                    acc = Some(match acc {
-                        None => c,
-                        Some(a) => combine(a, c),
-                    });
+                    acc = Some(acc.map_or(c, |a| worse(a, c)));
                 }
-                acc.unwrap_or((IterKind::Other, None))
+                acc.unwrap_or(IterKind::Other)
             }
             Expr::Call(c) => {
                 if let Some(q) = model.qualified_name(&c.func) {
                     match q.as_str() {
-                        "builtins.range" => return (IterKind::Range, None),
+                        "builtins.range" => return IterKind::Range,
                         "builtins.enumerate" | "builtins.sorted" | "builtins.reversed"
                         | "builtins.list" | "builtins.tuple" | "builtins.set" | "builtins.iter" => {
                             return match c.arguments.args.first() {
                                 Some(a) => self.iter(a, depth + 1),
-                                None => (IterKind::Other, None),
+                                None => IterKind::Other,
                             };
                         }
                         "builtins.zip" => {
-                            let mut acc = (IterKind::Literal, Some(usize::MAX));
-                            for a in &c.arguments.args {
-                                let x = self.iter(a, depth + 1);
-                                acc = match (acc, x) {
-                                    (
-                                        (IterKind::Literal, Some(p)),
-                                        (IterKind::Literal, Some(q)),
-                                    ) => (IterKind::Literal, Some(p.min(q))),
-                                    _ => combine(acc, x),
-                                };
+                            if c.arguments.args.is_empty() {
+                                return IterKind::Other;
                             }
-                            if acc == (IterKind::Literal, Some(usize::MAX)) {
-                                return (IterKind::Other, None);
-                            }
-                            return acc;
+                            return c.arguments.args.iter().fold(IterKind::Literal, |acc, a| {
+                                worse(acc, self.iter(a, depth + 1))
+                            });
                         }
                         _ if ["date_range", "period_range", "timedelta_range", "rrule"]
                             .iter()
                             .any(|g| q.ends_with(g)) =>
                         {
-                            return (IterKind::Generated, None);
+                            return IterKind::Generated;
                         }
                         _ => {}
                     }
@@ -738,14 +887,14 @@ impl Classify<'_, '_> {
                     return self.iter(recv, depth + 1);
                 }
                 if self.collects(e) {
-                    (IterKind::Collected, None)
+                    IterKind::Collected
                 } else {
-                    (IterKind::Other, None)
+                    IterKind::Other
                 }
             }
             Expr::ListComp(_) | Expr::SetComp(_) | Expr::Generator(_) => {
                 if self.collects(e) {
-                    return (IterKind::Collected, None);
+                    return IterKind::Collected;
                 }
                 let g = match e {
                     Expr::ListComp(c) => c.generators.first(),
@@ -754,12 +903,12 @@ impl Classify<'_, '_> {
                     _ => None,
                 };
                 match g.map(|g| (self.iter(&g.iter, depth + 1), g.ifs.is_empty())) {
-                    Some(((IterKind::Literal, n), true)) => (IterKind::Literal, n),
-                    _ => (IterKind::Generated, None),
+                    Some((IterKind::Literal, true)) => IterKind::Literal,
+                    _ => IterKind::Generated,
                 }
             }
-            _ if self.collects(e) => (IterKind::Collected, None),
-            _ => (IterKind::Other, None),
+            _ if self.collects(e) => IterKind::Collected,
+            _ => IterKind::Other,
         }
     }
 }
@@ -839,7 +988,7 @@ mod tests {
                 varies: false,
             };
         };
-        let it = l.iterable(&src);
+        let it = l.iterable();
         Got {
             repeats: true,
             polling: l.polling(e, recv),
@@ -1421,6 +1570,271 @@ mod tests {
                 params.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             );
             assert_eq!(depends(body, needle), want, "{body}");
+        }
+    }
+
+    /// The repetition verdict of the loop repeating the call `needle`: its
+    /// iterations, small under 3 and 10, unbounded, interval and the header text.
+    fn repetition(body: &str, needle: &str) -> (Iterations, bool, bool, bool, bool, String) {
+        let src = format!("{PRELUDE}{body}\n");
+        let m = parse(&src);
+        let model = build_model(
+            &m,
+            TextSize::of(src.as_str()),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let mut f = Find {
+            src: &src,
+            needle,
+            found: None,
+        };
+        for s in &m.body {
+            f.visit_stmt(s);
+        }
+        let e = f.found.unwrap_or_else(|| panic!("{needle:?} not found"));
+        let recv = method_call(e).map_or(e, |(_, r)| r);
+        let site = model
+            .repetition_at(e, recv)
+            .unwrap_or_else(|| panic!("{body}: no repeating loop"));
+        let r = site.repetition;
+        assert_eq!(model.repetition_of(r.range), Some(r), "{body}");
+        assert_eq!(r.count(), r.iterable.len, "{body}");
+        (
+            r.iterations,
+            r.small(3),
+            r.small(10),
+            r.unbounded(),
+            r.interval(),
+            slice(&src, r.header).to_string(),
+        )
+    }
+
+    #[test]
+    fn repetition_per_loop_shape() {
+        use Iterations::*;
+        // (body, call, iterations, small(3), small(10), unbounded, interval, header)
+        type Case = (
+            &'static str,
+            &'static str,
+            Iterations,
+            bool,
+            bool,
+            bool,
+            bool,
+            &'static str,
+        );
+        let cases: &[Case] = &[
+            // written in the header
+            (
+                "for t in ['a', 'b']:\n    df.count()",
+                "df.count()",
+                Literal(2),
+                true,
+                true,
+                false,
+                false,
+                "for t in ['a', 'b']",
+            ),
+            (
+                "for k in {'a': 1, 'b': 2, 'c': 3, 'd': 4}:\n    df.count()",
+                "df.count()",
+                Literal(4),
+                false,
+                true,
+                false,
+                false,
+                "for k in {'a': 1, 'b': 2, 'c': 3, 'd': 4}",
+            ),
+            (
+                "for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]:\n    df.count()",
+                "df.count()",
+                Literal(11),
+                false,
+                false,
+                false,
+                false,
+                "for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]",
+            ),
+            // followed constants: a module constant, starred parts, zip, .items()
+            (
+                "TABLES = ['a', 'b', 'c', 'd', 'e']\nfor t in TABLES:\n    df.count()",
+                "df.count()",
+                Constant(5),
+                false,
+                true,
+                false,
+                false,
+                "for t in TABLES",
+            ),
+            (
+                "A = ['a', 'b']\nfor t in [*A, 'c', 'd']:\n    df.count()",
+                "df.count()",
+                Constant(4),
+                false,
+                true,
+                false,
+                false,
+                "for t in [*A, 'c', 'd']",
+            ),
+            (
+                "for a, b in zip(['x', 'y'], [1, 2, 3]):\n    df.count()",
+                "df.count()",
+                Constant(2),
+                true,
+                true,
+                false,
+                false,
+                "for a, b in zip(['x', 'y'], [1, 2, 3])",
+            ),
+            (
+                "M = {'a': 1}\nfor k, v in M.items():\n    df.count()",
+                "df.count()",
+                Constant(1),
+                true,
+                true,
+                false,
+                false,
+                "for k, v in M.items()",
+            ),
+            // a constant bound on two paths: the larger count
+            (
+                "if flag:\n    T = ['a']\nelse:\n    T = ['a', 'b', 'c', 'd']\nfor t in T:\n    df.count()",
+                "df.count()",
+                Constant(4),
+                false,
+                true,
+                false,
+                false,
+                "for t in T",
+            ),
+            // a literal filled in place is data
+            (
+                "T = []\nT.append(x)\nfor t in T:\n    df.count()",
+                "df.count()",
+                Unknown,
+                false,
+                false,
+                false,
+                false,
+                "for t in T",
+            ),
+            // unbounded: range, generated, collected
+            (
+                "for i in range(3):\n    df.count()",
+                "df.count()",
+                Unbounded,
+                false,
+                false,
+                true,
+                false,
+                "for i in range(3)",
+            ),
+            (
+                "import pandas as pd\nfor d in pd.date_range('2024-01-01', '2024-02-01'):\n    df.count()",
+                "df.count()",
+                Unbounded,
+                false,
+                false,
+                true,
+                false,
+                "for d in pd.date_range('2024-01-01', '2024-02-01')",
+            ),
+            (
+                "for r in spark.table('k').collect():\n    df.count()",
+                "df.count()",
+                Unbounded,
+                false,
+                false,
+                true,
+                false,
+                "for r in spark.table('k').collect()",
+            ),
+            // unknown: a parameter, a call result
+            (
+                "def f(tables):\n    for t in tables:\n        df.count()",
+                "df.count()",
+                Unknown,
+                false,
+                false,
+                false,
+                false,
+                "for t in tables",
+            ),
+            // date intervals: by the target pair or the iterable's name
+            (
+                "for start, end in get_ranges():\n    df.count()",
+                "df.count()",
+                Unknown,
+                false,
+                false,
+                false,
+                true,
+                "for start, end in get_ranges()",
+            ),
+            (
+                "for p in load_periods(days=3):\n    df.count()",
+                "df.count()",
+                Unknown,
+                false,
+                false,
+                false,
+                true,
+                "for p in load_periods(days=3)",
+            ),
+            (
+                "for p in cfg.windows:\n    df.count()",
+                "df.count()",
+                Unknown,
+                false,
+                false,
+                false,
+                true,
+                "for p in cfg.windows",
+            ),
+            (
+                "for p in get(kind='interval'):\n    df.count()",
+                "df.count()",
+                Unknown,
+                false,
+                false,
+                false,
+                true,
+                "for p in get(kind='interval')",
+            ),
+            // while: the header ends at the condition, a ':' inside it included
+            (
+                "while more(x[1:2]):\n    df.count()",
+                "df.count()",
+                Unknown,
+                false,
+                false,
+                false,
+                false,
+                "while more(x[1:2])",
+            ),
+            // a comprehension: the whole expression
+            (
+                "[df.count() for t in ['a', 'b', 'c']]",
+                "df.count()",
+                Literal(3),
+                true,
+                true,
+                false,
+                false,
+                "[df.count() for t in ['a', 'b', 'c']]",
+            ),
+        ];
+        for (body, call, iterations, small3, small10, unbounded, interval, header) in cases {
+            let want = (
+                *iterations,
+                *small3,
+                *small10,
+                *unbounded,
+                *interval,
+                header.to_string(),
+            );
+            assert_eq!(repetition(body, call), want, "{body}");
         }
     }
 }

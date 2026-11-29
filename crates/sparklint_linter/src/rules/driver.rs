@@ -134,16 +134,16 @@ pub fn action_in_loop(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
     let recv = run.on.unwrap_or(expr);
     let kind = run.kind();
     // Judged on the loop the action sits in (the shared loop verdict).
-    let Some(inner) = ch.model.repeating_loop_at(expr.start()) else {
+    let Some(site) = ch.model.repetition_at(expr, recv) else {
         return;
     };
-    if inner.polling(expr, recv) {
+    if site.polling {
         return;
     }
-    let small_literal = inner
-        .iterable(&ch.source.text)
+    let small_literal = site
+        .repetition
         .small(ch.settings.driver_loop_small_max as usize);
-    let varies = inner.source_varies(recv);
+    let varies = site.source_varies;
     let bounded = ch.model.ty_of(recv).size().cheap_action();
     let m = if kind == RunKind::Write {
         &ACT005_WRITE

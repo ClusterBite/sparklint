@@ -35,8 +35,8 @@
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::TextRange;
-use rustc_hash::FxHashSet;
-use sparklint_semantic::{Const, Hops, SqlText, Ty, call_arg};
+use rustc_hash::FxHashMap;
+use sparklint_semantic::{Hops, SqlText, Ty, call_arg};
 
 use super::Rule;
 use super::helpers::*;
@@ -538,38 +538,15 @@ fn is_sparkconf(ch: &Checker, mut e: &Expr, hops: Hops) -> bool {
     }
 }
 
-/// Normalised constant value text of a config value expression.
+/// A config value's text as Spark reads it ([`SemanticModel::option_text`]), trimmed
+/// (Spark's config converters trim).
 fn value_text(ch: &Checker, e: &Expr) -> Option<String> {
-    if let Some(b) = ch.model.constant(e).and_then(Const::as_bool) {
-        return Some(b.to_string());
-    }
-    if let Some(n) = ch.model.const_int(e) {
-        return Some(n.to_string());
-    }
-    // `str(10 * 1024 * 1024)`
-    if let Expr::Call(c) = e
-        && let Expr::Name(f) = &*c.func
-        && f.id.as_str() == "str"
-        && c.arguments.args.len() == 1
-        && c.arguments.keywords.is_empty()
-    {
-        return ch
-            .model
-            .const_int(&c.arguments.args[0])
-            .map(|n| n.to_string());
-    }
-    ch.model
-        .resolve_text(e)
-        .filter(|t| !t.contains("{}"))
-        .map(|t| t.trim().to_string())
+    ch.model.option_text(e).map(|t| t.trim().to_string())
 }
 
-/// Constant key text as written (trimmed).
+/// Constant key text as written (trimmed): `KEY`, `PREFIX + ".enabled"`, `f"{PREFIX}.x"`.
 fn key_text(ch: &Checker, e: &Expr) -> Option<String> {
-    ch.model
-        .resolve_text(e)
-        .filter(|t| !t.contains("{}"))
-        .map(|t| t.trim().to_string())
+    ch.model.exact_text(e).map(|t| t.trim().to_string())
 }
 
 /// The dict literals `e` holds on every path that holds one (`config(map=SETTINGS)`,
@@ -722,22 +699,66 @@ pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write>
     }
 }
 
-/// Whether some call in this file sets config `key` (lower-cased) to a value
-/// (anything [`writes`] sees: conf.set, builder config, SparkConf, SQL `SET`). A key
-/// mentioned only in a comment or an unrelated string does not count.
-pub(crate) fn file_sets(ch: &mut Checker, key: &str) -> bool {
-    if ch.state.conf_keys_set.is_none() {
+/// One config write of the file, as the per-file index keeps it.
+#[derive(Debug, Clone)]
+pub(crate) struct FileSetting {
+    /// Normalised constant value text (see [`Write::value`]).
+    #[allow(dead_code)] // not every build reads it
+    pub value: Option<String>,
+    /// `spark.conf.unset(k)`.
+    pub unset: bool,
+    /// The write call (see [`Write::at`]).
+    #[allow(dead_code)] // part of the index; no reader yet
+    pub at: TextRange,
+}
+
+/// Every config write of a file by lower-cased key, in source order: anything
+/// [`writes`] sees (conf.set / unset, builder config, SparkConf, SQL `SET`). A key
+/// mentioned only in a comment or an unrelated string is not in it. Built once per
+/// file ([`file_settings`]).
+#[derive(Debug, Default)]
+pub(crate) struct FileSettings {
+    by_key: FxHashMap<String, Vec<FileSetting>>,
+}
+
+impl FileSettings {
+    /// The writes of `key` (lower-cased), in source order.
+    pub(crate) fn writes(&self, key: &str) -> &[FileSetting] {
+        self.by_key.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    /// Some write sets `key` (an unset does not count).
+    pub(crate) fn sets(&self, key: &str) -> bool {
+        self.writes(key).iter().any(|w| !w.unset)
+    }
+
+    /// The constant values `key` is set to, in source order.
+    #[allow(dead_code)] // not every build reads it
+    pub(crate) fn values<'s>(&'s self, key: &str) -> impl Iterator<Item = &'s str> + 's {
+        self.writes(key).iter().filter_map(|w| w.value.as_deref())
+    }
+}
+
+/// The per-file settings index ([`FileSettings`]), built on first use.
+pub(crate) fn file_settings<'c>(ch: &'c Checker) -> &'c FileSettings {
+    ch.state.conf_index.get_or_init(|| {
         struct V<'c, 'a> {
             ch: &'c Checker<'a>,
-            keys: FxHashSet<String>,
+            index: FileSettings,
         }
         impl<'b> Visitor<'b> for V<'_, '_> {
             fn visit_expr(&mut self, e: &'b Expr) {
                 if let Expr::Call(c) = e {
                     for w in writes(self.ch, c, e) {
-                        if !w.unset {
-                            self.keys.insert(w.key);
-                        }
+                        self.index
+                            .by_key
+                            .entry(w.key)
+                            .or_default()
+                            .push(FileSetting {
+                                value: w.value,
+                                unset: w.unset,
+                                at: w.at,
+                            });
                     }
                 }
                 visitor::walk_expr(self, e);
@@ -745,18 +766,19 @@ pub(crate) fn file_sets(ch: &mut Checker, key: &str) -> bool {
         }
         let mut v = V {
             ch,
-            keys: FxHashSet::default(),
+            index: FileSettings::default(),
         };
         for s in &ch.module.body {
             v.visit_stmt(s);
         }
-        let keys = v.keys;
-        ch.state.conf_keys_set = Some(keys);
-    }
-    ch.state
-        .conf_keys_set
-        .as_ref()
-        .is_some_and(|k| k.contains(key))
+        v.index
+    })
+}
+
+/// Whether some call in this file sets config `key` (lower-cased) to a value
+/// ([`FileSettings::sets`]).
+pub(crate) fn file_sets(ch: &Checker, key: &str) -> bool {
+    file_settings(ch).sets(key)
 }
 
 /// Spark's `byteFromString` (bytes unit): `"10485760"`, `"10m"`, `"1gb"`, `"-1"`.
@@ -1980,5 +2002,36 @@ mod tests {
             msg("CFG017", "spark.driver.maxResultSize", "64g", Via::Builder),
             "spark.driver.maxResultSize raised to 64 GB (default 1g): results this large are serialised and held on the driver, which usually runs out of memory or stalls in garbage collection before the limit is reached."
         );
+    }
+
+    /// Per-file settings index: key → writes in source order, set / unset.
+    #[test]
+    fn file_settings_index() {
+        let src = "from pyspark.sql import SparkSession\n\
+            spark = SparkSession.builder.config('spark.sql.shuffle.partitions', '8').getOrCreate()\n\
+            spark.conf.set('spark.sql.sources.partitionOverwriteMode', 'dynamic')\n\
+            spark.conf.unset('spark.sql.sources.partitionOverwriteMode')\n\
+            spark.sql('SET spark.sql.ansi.enabled = true')\n\
+            # spark.conf.set('spark.sql.adaptive.enabled', 'false')\n\
+            x = 'spark.sql.adaptive.enabled'\n";
+        crate::checker::testing::with_checker(src, &["ALL"], |ch| {
+            let idx = super::file_settings(ch);
+            let mode = "spark.sql.sources.partitionoverwritemode";
+            let ws = idx.writes(mode);
+            assert_eq!(ws.len(), 2);
+            assert_eq!(ws[0].value.as_deref(), Some("dynamic"));
+            assert!(!ws[0].unset && ws[1].unset);
+            assert_eq!(idx.values(mode).collect::<Vec<_>>(), ["dynamic"]);
+            assert!(idx.sets(mode));
+            assert_eq!(
+                idx.values("spark.sql.shuffle.partitions")
+                    .collect::<Vec<_>>(),
+                ["8"]
+            );
+            assert!(idx.sets("spark.sql.ansi.enabled"));
+            // Comments and unrelated strings are no writes.
+            assert!(!idx.sets("spark.sql.adaptive.enabled"));
+            assert!(super::file_sets(ch, "spark.sql.ansi.enabled"));
+        });
     }
 }

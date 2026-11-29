@@ -3,8 +3,9 @@
 
 use ruff_python_ast::{self as ast, Expr, ExprContext, OperatorPrecedence, Stmt};
 use ruff_text_size::{Ranged, TextRange};
-use sparklint_semantic::call_run::{Returns, run_of_ty};
-use sparklint_semantic::{SqlText, Ty, str_literal};
+use sparklint_semantic::columns::ColumnRefs;
+use sparklint_semantic::pulled::{Holds, PathStep};
+use sparklint_semantic::{CatalogListing, Ty, str_literal};
 
 use super::Rule;
 use super::describe;
@@ -349,29 +350,28 @@ pub fn input_file_name(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
 
 // ------------------------------------------------------------------ DBX016
 
-/// What a full catalog listing enumerates.
-#[derive(Clone, Copy, PartialEq)]
-enum Listed {
-    Tables,
-    Schemas,
-}
+/// What a full catalog listing enumerates (the SQL listings are
+/// [`sparklint_semantic::SqlText::catalog_listing`]).
+type Listed = CatalogListing;
 
-impl Listed {
-    fn exists_api(self) -> &'static str {
-        match self {
-            Listed::Tables => "spark.catalog.tableExists(\"catalog.schema.table\")",
-            Listed::Schemas => "spark.catalog.databaseExists(\"catalog.schema\")",
-        }
+fn exists_api(kind: Listed) -> &'static str {
+    match kind {
+        Listed::Tables => "spark.catalog.tableExists(\"catalog.schema.table\")",
+        Listed::Schemas => "spark.catalog.databaseExists(\"catalog.schema\")",
     }
 }
 
 /// Fields of a listing row that hold the listed object's name.
 const NAME_FIELDS: &[&str] = &["name", "tableName", "databaseName", "namespace"];
 
+/// Columns of a `SHOW TABLES` / `SHOW SCHEMAS` result that hold a name.
+const NAME_COLUMNS: &[&str] = &["tableName", "databaseName", "namespace"];
+
 /// `spark.catalog.listTables(db)` / `listDatabases()` without a pattern, or
-/// `spark.sql("SHOW TABLES [IN db]")` (no pattern), optionally `.select(..)`, and
-/// `.collect()` / `.toLocalIterator()` on it. Returns the listed kind and the range of
-/// the listing call.
+/// the rows of `spark.sql("SHOW TABLES [IN db]")` (no pattern), optionally
+/// `.select(..)`, pulled to the driver (`.collect()` / `.toLocalIterator()`, see
+/// [`sparklint_semantic::pulled`]). Returns the listed kind and the range of the
+/// listing call.
 fn listing(ch: &Checker, e: &Expr) -> Option<(Listed, TextRange)> {
     if let Some(sc) = ch
         .model
@@ -393,16 +393,19 @@ fn listing(ch: &Checker, e: &Expr) -> Option<(Listed, TextRange)> {
         }
         return Some((kind, method_range(e)));
     }
-    // A pull of every listed row (`collect()` / `toLocalIterator()`).
-    if let Some(sc) = ch.model.spark_call(e)
-        && sc.is_dataframe()
-        && run_of_ty(sc.class(), sc.method).is_some_and(|r| {
-            r.unbounded_pull() && matches!(r.returns, Returns::Rows | Returns::RowIter)
-        })
-    {
-        return show_listing(ch, sc.receiver);
-    }
-    None
+    // Every listed row pulled to the driver, directly or through `list(..)` /
+    // `sorted(..)` and names read only here (rows also used elsewhere are needed).
+    ch.model.pulled_rows(e).into_iter().find_map(|p| {
+        let pull = p.pull?;
+        let way = p.path.iter().all(|(step, _)| match step {
+            PathStep::Name(b) => ch.model.binding_uses(*b).count() == 1,
+            PathStep::Wrap => true,
+            _ => false,
+        });
+        (way && pull.recv == Ty::DataFrame && matches!(p.holds, Holds::RowList | Holds::RowIter))
+            .then(|| show_listing(ch, pull.frame))
+            .flatten()
+    })
 }
 
 /// `spark.sql("SHOW TABLES ...")` (no pattern), through `select(..)` calls.
@@ -420,28 +423,9 @@ fn show_listing(ch: &Checker, mut e: &Expr) -> Option<(Listed, TextRange)> {
             return None;
         }
         let q = ch.model.sql_query(sc.call)?;
-        return show_kind(&q).map(|k| (k, method_range(e)));
+        return q.catalog_listing().map(|k| (k, method_range(e)));
     }
     None
-}
-
-/// `SHOW TABLES [IN|FROM name]` / `SHOW SCHEMAS|DATABASES` with nothing after it
-/// (a `LIKE` / pattern makes the server filter, which is fine).
-fn show_kind(q: &SqlText) -> Option<Listed> {
-    let words = q.words();
-    if words.first() != Some(&"SHOW") {
-        return None;
-    }
-    let kind = match words.get(1).copied() {
-        Some("TABLES") => Listed::Tables,
-        Some("SCHEMAS" | "DATABASES") => Listed::Schemas,
-        _ => return None,
-    };
-    match &words[2..] {
-        [] => Some(kind),
-        [kw, _] if *kw == "IN" || *kw == "FROM" => Some(kind),
-        _ => None,
-    }
 }
 
 /// `t.name`, `t.tableName`, `t["tableName"]`, optionally `.lower()`/`.upper()`/
@@ -495,7 +479,7 @@ fn report_listing_lookup(ch: &mut Checker, kind: Listed, range: TextRange) {
         Listed::Tables => "table",
         Listed::Schemas => "schema",
     };
-    let api = kind.exists_api();
+    let api = exists_api(kind);
     // The listing call is a comprehension's iterable (evaluated once), so only
     // enclosing loops count.
     let d = if ch.model.in_repeating_loop(&range) {
@@ -618,17 +602,30 @@ pub fn show_tables_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
         return;
     };
     let hit = if let Some(text) = &site.text {
-        sql_name_equality(text.raw())
+        text.name_equality(NAME_COLUMNS)
     } else {
         let mut found = false;
         walk_exprs(cond, &mut |x| {
-            let Expr::Compare(cmp) = x else { return };
-            if let Some((l, ast::CmpOp::Eq, r)) = cmp.as_single() {
-                let l = ch.slice(l.range());
-                let r = ch.slice(r.range());
-                if mentions_name_field(l) != mentions_name_field(r) {
-                    found = true;
-                }
+            // `col("tableName") == x` / `col("tableName").eqNullSafe(x)`
+            let sides = match x {
+                Expr::Compare(cmp) => match cmp.as_single() {
+                    Some((l, ast::CmpOp::Eq, r)) => Some((l, r)),
+                    _ => None,
+                },
+                Expr::Call(c) => match (&*c.func, c.arguments.args.as_ref()) {
+                    (Expr::Attribute(a), [arg])
+                        if a.attr.as_str() == "eqNullSafe" && c.arguments.keywords.is_empty() =>
+                    {
+                        Some((&*a.value, arg))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((l, r)) = sides
+                && names_column(ch, l) != names_column(ch, r)
+            {
+                found = true;
             }
         });
         found
@@ -638,54 +635,10 @@ pub fn show_tables_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     }
 }
 
-fn mentions_name_field(src: &str) -> bool {
-    ["tablename", "databasename", "namespace"]
+/// A side of a Column comparison reads a name column of the listing.
+fn names_column(ch: &Checker, e: &Expr) -> bool {
+    ColumnRefs::of(ch.model, e)
+        .names
         .iter()
-        .any(|f| src.to_ascii_lowercase().contains(f))
-}
-
-/// `tableName = 'x'` / `tableName == 'x'` in a SQL filter string.
-fn sql_name_equality(sql: &str) -> bool {
-    let s = sql.to_ascii_lowercase();
-    ["tablename", "databasename", "namespace"].iter().any(|f| {
-        s.match_indices(f).any(|(i, _)| {
-            let before_ok = s[..i]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
-            let rest = s[i + f.len()..].trim_start_matches(['`', ' ']);
-            before_ok && rest.starts_with('=') && !rest.starts_with("=>")
-        })
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn show_listing_kinds() {
-        assert!(show_kind(&SqlText::new("SHOW TABLES")) == Some(Listed::Tables));
-        assert!(show_kind(&SqlText::new("  show tables in sales;")) == Some(Listed::Tables));
-        assert!(show_kind(&SqlText::new("SHOW TABLES FROM main.sales")) == Some(Listed::Tables));
-        assert!(show_kind(&SqlText::new("SHOW SCHEMAS")) == Some(Listed::Schemas));
-        assert!(show_kind(&SqlText::new("SHOW DATABASES")) == Some(Listed::Schemas));
-        assert!(show_kind(&SqlText::new("SHOW TABLES IN `sales` -- all")) == Some(Listed::Tables));
-        // Patterns filter in the metastore; other SHOW statements are not listings.
-        assert!(show_kind(&SqlText::new("SHOW TABLES IN sales LIKE 'ord*'")).is_none());
-        assert!(show_kind(&SqlText::new("SHOW TABLES 'ord*'")).is_none());
-        assert!(show_kind(&SqlText::new("SHOW COLUMNS IN sales.orders")).is_none());
-        assert!(show_kind(&SqlText::new("SELECT * FROM t")).is_none());
-    }
-
-    #[test]
-    fn sql_name_filters() {
-        assert!(sql_name_equality("tableName = 'orders'"));
-        assert!(sql_name_equality("`tableName`='orders'"));
-        assert!(sql_name_equality("namespace == 'sales'"));
-        assert!(!sql_name_equality("tableName != 'orders'"));
-        assert!(!sql_name_equality("tableName LIKE 'ord%'"));
-        assert!(!sql_name_equality("isTemporary = false"));
-        assert!(!sql_name_equality("mytableName = 'x'"));
-    }
+        .any(|n| NAME_COLUMNS.iter().any(|f| f.eq_ignore_ascii_case(n)))
 }

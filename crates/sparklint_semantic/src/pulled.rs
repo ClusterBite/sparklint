@@ -177,6 +177,48 @@ pub fn pull_method(ty: Ty, method: &str) -> bool {
     crate::call_run::run_of_ty(ty, method).is_some_and(pulls_rows)
 }
 
+/// The iterable of a comprehension that only re-packs its rows' fields, with no
+/// filter (`[(r[0], r.b) for r in rows]`, `[r.asDict() for r in rows]`, `(r for r in
+/// rows)`): the rows pass through it unprocessed.
+pub fn repacked_rows(e: &Expr) -> Option<&Expr> {
+    let (elt, gens) = match e {
+        Expr::ListComp(c) => (&*c.elt, &c.generators),
+        Expr::Generator(c) => (&*c.elt, &c.generators),
+        _ => return None,
+    };
+    let [g] = gens.as_slice() else { return None };
+    let Expr::Name(t) = &g.target else {
+        return None;
+    };
+    if !g.ifs.is_empty() {
+        return None;
+    }
+    let var = t.id.as_str();
+    let field = |x: &Expr| -> bool {
+        let base = match x {
+            Expr::Subscript(s)
+                if matches!(&*s.slice, Expr::StringLiteral(_) | Expr::NumberLiteral(_)) =>
+            {
+                &*s.value
+            }
+            Expr::Attribute(a) => &*a.value,
+            Expr::Call(c) if c.arguments.is_empty() => match &*c.func {
+                Expr::Attribute(a) if a.attr.as_str() == "asDict" => &*a.value,
+                _ => return false,
+            },
+            Expr::Name(_) => x,
+            _ => return false,
+        };
+        matches!(base, Expr::Name(n) if n.id.as_str() == var)
+    };
+    let ok = match elt {
+        Expr::Tuple(tp) => tp.elts.iter().all(field),
+        Expr::List(l) => l.elts.iter().all(field),
+        other => field(other),
+    };
+    ok.then_some(&g.iter)
+}
+
 /// How many names deep a value is followed (`rows = df.collect()`; `ids = rows`).
 pub const NAME_HOPS: u32 = crate::values::NAME_HOPS;
 /// How many steps deep the walk goes.
