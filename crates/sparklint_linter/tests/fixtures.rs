@@ -101,11 +101,18 @@ fn variant_mismatch(d: &Diagnostic) -> Option<String> {
             "variant `{id}` is not declared on the rule's table entry"
         ));
     };
-    // config-value rows add one shared note when the key is set back later
-    let set_back = d
-        .message
-        .strip_suffix(sparklint_linter::rules::conf::SET_BACK_NOTE)
-        .is_some_and(|base| m.matches(base));
+    // config-value rows add one shared note when the key is set back later (or, for a
+    // launch-time key, set again on the same builder / SparkConf)
+    let set_back = [
+        sparklint_linter::rules::conf::SET_BACK_NOTE,
+        sparklint_linter::rules::conf::REPLACED_NOTE,
+    ]
+    .iter()
+    .any(|note| {
+        d.message
+            .strip_suffix(note)
+            .is_some_and(|base| m.matches(base))
+    });
     if !m.matches(&d.message) && !set_back {
         return Some(format!(
             "message is not variant `{id}` ({:?}): {}",

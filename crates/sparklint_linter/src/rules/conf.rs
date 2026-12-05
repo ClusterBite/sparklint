@@ -39,7 +39,7 @@
 
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr};
-use ruff_text_size::TextRange;
+use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashMap;
 use sparklint_semantic::chain::{self, Budget, Unknown, Walk};
 use sparklint_semantic::{Hops, SqlText, Ty, call_arg};
@@ -332,6 +332,8 @@ pub struct ConfWrite {
     pub at: TextRange,
     /// The value written (see [`Write::value`]).
     pub value: Option<String>,
+    /// The configuration object written to (see [`Write::target`]).
+    pub target: Option<TextRange>,
     /// `Some` when the rule flags this write.
     pub diag: Option<Diagnostic>,
 }
@@ -380,6 +382,7 @@ pub(crate) fn on_call(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
                 key: w.key.clone(),
                 at: w.at,
                 value: w.value.clone(),
+                target: w.target,
                 diag,
             });
         }
@@ -436,6 +439,7 @@ fn finish(ch: &mut Checker, code: &'static str) {
                 key: std::mem::take(&mut w.key),
                 at: w.at,
                 value: w.value.take(),
+                target: w.target,
                 diag: w.diag.take(),
             });
             false
@@ -455,30 +459,53 @@ fn finish(ch: &mut Checker, code: &'static str) {
         let Some(mut d) = w.diag else {
             continue;
         };
-        if set_back_later(ch, &w.key, w.at, &flagged) {
-            d.message.push_str(SET_BACK_NOTE);
+        if let Some(note) = set_back_later(ch, &w.key, w.at, w.target, &flagged) {
+            d.message.push_str(note);
             d = d.with_severity(Severity::Info);
         }
         ch.report(d);
     }
 }
 
-/// Some write of `key` after `at` takes effect and is not a flagged one.
+/// Some write of `key` after `at` takes effect and is not a flagged one: the note
+/// to append. A launch-time setting (`spark.driver.*`, `spark.shuffle.*`, ..) only
+/// applies when the session starts, so only a later write to the SAME builder or
+/// `SparkConf` replaces it (then before launch: [`REPLACED_NOTE`]); a second builder
+/// or another `SparkConf` configures a different (or an already running) session.
+/// When either object is not known, the later write counts (the old reading).
 fn set_back_later(
     ch: &mut Checker,
     key: &str,
     at: TextRange,
+    target: Option<TextRange>,
     flagged: &[(String, TextRange, Option<String>)],
-) -> bool {
+) -> Option<&'static str> {
+    let launch = catalogue::launch_time(key);
     let later: Vec<Write> = file_settings(ch).later(key, at).cloned().collect();
-    later.iter().any(|l| {
-        takes_effect(ch, l)
-            && !quoted_sql_value(l)
-            && !(l.value.is_some()
-                && flagged
-                    .iter()
-                    .any(|(k, a, v)| k == &l.key && *a == l.at && v == &l.value))
-    })
+    let undo: Vec<&Write> = later
+        .iter()
+        .filter(|l| {
+            takes_effect(ch, l)
+                && !quoted_sql_value(l)
+                && !(launch && other_object(target, l.target))
+                && !(l.value.is_some()
+                    && flagged
+                        .iter()
+                        .any(|(k, a, v)| k == &l.key && *a == l.at && v == &l.value))
+        })
+        .collect();
+    if undo.is_empty() {
+        None
+    } else if launch && target.is_some() && undo.iter().any(|l| l.target == target) {
+        Some(REPLACED_NOTE)
+    } else {
+        Some(SET_BACK_NOTE)
+    }
+}
+
+/// Two writes known to configure different builders / `SparkConf` objects.
+fn other_object(a: Option<TextRange>, b: Option<TextRange>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a != b)
 }
 
 /// A SQL `SET k = 'v'` / `SET k = "v"`: Spark keeps the quotes in the value, so a
@@ -495,6 +522,10 @@ fn quoted_sql_value(w: &Write) -> bool {
 /// (the finding is then info): the one message text not declared per rule.
 pub const SET_BACK_NOTE: &str =
     " (Set back later in this file, so it is scoped to part of the job.)";
+
+/// The launch-time variant of [`SET_BACK_NOTE`]: the same builder or `SparkConf` sets
+/// the key again before the session starts, so this value is replaced.
+pub const REPLACED_NOTE: &str = " (Set again later on the same configuration before the session starts, so this value is replaced.)";
 
 /// The query of a `spark.sql(..)` call on a session.
 fn session_sql(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Option<SqlText> {
@@ -616,6 +647,10 @@ pub(crate) struct Write {
     pub via: Via,
     /// The range to report (the method call).
     pub at: TextRange,
+    /// Builder / `SparkConf` writes: the object configured (the range of the chain's
+    /// root, `SparkSession.builder` or the `SparkConf()` call, followed through names
+    /// bound once); `None` for runtime writes or when no single root is known.
+    pub target: Option<TextRange>,
 }
 
 const SPARKCONF_SETTERS: &[&str] = &[
@@ -710,6 +745,36 @@ fn loop_pairs<'e>(ch: &Checker<'e>, k: &Expr, v: &Expr) -> Option<Vec<(&'e Expr,
 /// `config(map={...})` / `SparkConf().setAll([...])`). This is the one matcher for
 /// Spark config writes: rules learn about config only through it and [`in_force`].
 pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write> {
+    let mut ws = matched_writes(ch, c, expr);
+    if ws.iter().any(|w| !w.via.is_runtime()) {
+        let target = configured_object(ch, expr);
+        for w in ws.iter_mut().filter(|w| !w.via.is_runtime()) {
+            w.target = target;
+        }
+    }
+    ws
+}
+
+/// The builder / `SparkConf` a launch write configures: the root of the method chain
+/// ending at `expr` (`SparkSession.builder`, a `SparkConf()` call), through names
+/// bound once; `None` when there is no single root (a builder rebound in a loop).
+fn configured_object(ch: &Checker, expr: &Expr) -> Option<TextRange> {
+    let walk = Walk {
+        budget: Budget::Hops(SPARKCONF_HOPS),
+        if_arms: false,
+        unknown: Unknown::EndAll,
+    };
+    let paths = ch
+        .model
+        .chain(expr, walk, &mut |s| method_call(s).map(|(_, recv, _)| recv))
+        .paths();
+    match &paths[..] {
+        [p] => p.root.map(|r| r.range()),
+        _ => None,
+    }
+}
+
+fn matched_writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write> {
     let at = method_range(expr);
     let pair = |via: Via, k: Option<&Expr>, v: Option<&Expr>| -> Vec<Write> {
         // `for k, v in SETTINGS.items(): spark.conf.set(k, v)`: one write per item.
@@ -727,6 +792,7 @@ pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write>
                         unset: false,
                         via,
                         at,
+                        target: None,
                     })
                 })
                 .collect();
@@ -739,6 +805,7 @@ pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write>
                 unset: false,
                 via,
                 at,
+                target: None,
             }],
             _ => Vec::new(),
         }
@@ -762,6 +829,7 @@ pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write>
                         unset: true,
                         via: Via::RuntimeConf,
                         at,
+                        target: None,
                     }]
                 })
                 .unwrap_or_default(),
@@ -797,6 +865,7 @@ pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write>
                         unset: false,
                         via: Via::Sql,
                         at,
+                        target: None,
                     }])
                 })
                 .unwrap_or_default(),
@@ -1951,7 +2020,9 @@ mod tests {
                     .map(|d| {
                         let line = src[..usize::from(d.range.start())].matches('\n').count() + 1;
                         let sev = format!("{:?}", d.severity).to_ascii_lowercase();
-                        let note = if d.message.ends_with(super::SET_BACK_NOTE) {
+                        let note = if d.message.ends_with(super::SET_BACK_NOTE)
+                            || d.message.ends_with(super::REPLACED_NOTE)
+                        {
                             "+"
                         } else {
                             ""

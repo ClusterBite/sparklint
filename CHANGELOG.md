@@ -7,6 +7,9 @@ output).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
+- Config-value rules (CFG017, CFG018 and other launch-time settings) no longer treat a write to a second `SparkSession.builder` or another `SparkConf` as setting an earlier one back: those configure a different (or an already running) session, so the earlier finding keeps its severity. A later write to the same builder chain or `SparkConf` object still downgrades it to info, now with a note that the value is replaced before the session starts.
 - Config-value rules read `spark.sql("SET k = v")` values the way Spark stores them: a `'..'` / `".."` string keeps its quotes, so `SET spark.sql.adaptive.enabled = 'false'` (which Spark rejects as not a boolean) is no longer reported and no longer counts as setting an earlier write back; a backquoted value (`` SET k = `false` ``) still is read. CFG016's documentation lists the values Spark rejects.
 - CFG015 also reports `spark.sql.exchange.reuse` set to `false`: Spark's dynamic partition pruning reuses the join's broadcast by default, so it stops working too, and a subplan used twice in one query runs its shuffle again.
 - IOD001 and STM001 read the session setting in force at the call: the last write before it in the file. IOD001 now reports the error variant ("fails at runtime") when `spark.sql.streaming.schemaInference` is set to `false`, set only after the read, or unset again; STM001 no longer accepts a session `spark.sql.streaming.checkpointLocation` set after the query's `start()` / `toTable()` (or unset before it).
