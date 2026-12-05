@@ -5,19 +5,21 @@
 
 use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::Ranged;
-use sparklint_semantic::call_run::{RunKind, run_of_ty};
+use sparklint_semantic::call_run::{Recv, RunKind, run_of_ty};
 use sparklint_semantic::columns::column_args;
-use sparklint_semantic::{Hops, Ty, call_arg, str_literal};
-use sparklint_semantic::{literal, transform};
+use sparklint_semantic::literal;
+use sparklint_semantic::{Hops, Ty, str_literal};
 
 use super::Rule;
 use super::conf::{Conf, Finding, Setting};
 use super::helpers::*;
 use super::io_settings::IoSettings;
 use super::msg::Msg;
+use super::write_partitioning::{Count, Pass, at_write};
 use crate::checker::Checker;
 use crate::diagnostic::Severity;
 use crate::{finding, msg};
+use sparklint_semantic::reader;
 
 /// IOD001/015/016/017/018/019/020 (see [`super::Rule`]).
 pub const RULES: &[Rule] = &[
@@ -43,7 +45,7 @@ pub const RULES: &[Rule] = &[
         .msgs(&[IOD018, IOD018_LOOP]),
     Rule::new("IOD019")
         .conf(&Conf::new(
-            &["spark.sql.files.maxRecordsPerFile"],
+            &[sparklint_source::spark_settings::Meaning::MaxRecordsPerFile],
             small_max_records_conf,
         ))
         .call(small_max_records_per_file)
@@ -108,27 +110,43 @@ const IOD017_HELP: &str = "Set .option(\"numPartitions\", N) (or properties={{\"
 const IOD017: Msg = Msg::new(
     "IOD017",
     "no-num-partitions",
-    "JDBC write without numPartitions opens one database connection per partition at once (200 after a shuffle), which can exhaust the database's connection limit and stall or fail the write.",
+    "JDBC write without numPartitions opens one database connection per partition at once ({default} after a shuffle), which can exhaust the database's connection limit and stall or fail the write.",
 )
-.help(IOD017_HELP);
+.help(IOD017_HELP)
+.setting(
+    sparklint_source::spark_settings::Meaning::ShufflePartitions,
+    super::msg::Show::Text,
+);
 const IOD017_BATCHSIZE: Msg = Msg::new(
     "IOD017",
     "no-num-partitions-no-batchsize",
-    "JDBC write without numPartitions opens one database connection per partition at once (200 after a shuffle), which can exhaust the database's connection limit and stall or fail the write. batchsize is also unset (1000 rows per round trip); raising it usually speeds up bulk writes.",
+    "JDBC write without numPartitions opens one database connection per partition at once ({default} after a shuffle), which can exhaust the database's connection limit and stall or fail the write. batchsize is also unset (1000 rows per round trip); raising it usually speeds up bulk writes.",
 )
-.help(IOD017_HELP);
+.help(IOD017_HELP)
+.setting(
+    sparklint_source::spark_settings::Meaning::ShufflePartitions,
+    super::msg::Show::Text,
+);
 const IOD017_LOOP: Msg = Msg::new(
     "IOD017",
     "no-num-partitions-in-loop",
-    "JDBC write without numPartitions opens one database connection per partition at once (200 after a shuffle), which can exhaust the database's connection limit and stall or fail the write. Inside a loop, every iteration opens the connections again.",
+    "JDBC write without numPartitions opens one database connection per partition at once ({default} after a shuffle), which can exhaust the database's connection limit and stall or fail the write. Inside a loop, every iteration opens the connections again.",
 )
-.help(IOD017_HELP);
+.help(IOD017_HELP)
+.setting(
+    sparklint_source::spark_settings::Meaning::ShufflePartitions,
+    super::msg::Show::Text,
+);
 const IOD017_BATCHSIZE_LOOP: Msg = Msg::new(
     "IOD017",
     "no-num-partitions-no-batchsize-in-loop",
-    "JDBC write without numPartitions opens one database connection per partition at once (200 after a shuffle), which can exhaust the database's connection limit and stall or fail the write. batchsize is also unset (1000 rows per round trip); raising it usually speeds up bulk writes. Inside a loop, every iteration opens the connections again.",
+    "JDBC write without numPartitions opens one database connection per partition at once ({default} after a shuffle), which can exhaust the database's connection limit and stall or fail the write. batchsize is also unset (1000 rows per round trip); raising it usually speeds up bulk writes. Inside a loop, every iteration opens the connections again.",
 )
-.help(IOD017_HELP);
+.help(IOD017_HELP)
+.setting(
+    sparklint_source::spark_settings::Meaning::ShufflePartitions,
+    super::msg::Show::Text,
+);
 const IOD018_HELP: &str = "Register only the partitions just written (ALTER TABLE t ADD IF NOT EXISTS PARTITION (...)), or use a Delta table, which needs no partition repair.";
 const IOD018: Msg = Msg::new(
     "IOD018",
@@ -161,8 +179,6 @@ const IOD020: Msg = Msg::new(
 )
 .help("Z-order by the 1-3 high-cardinality columns most used in filters (partition columns never help), or switch the table to liquid clustering (CLUSTER BY) on Databricks.");
 
-const FILE_FORMATS: &[&str] = &["csv", "json", "parquet", "orc", "xml", "text", "avro"];
-
 pub fn read_schema_inference(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let Some(sc) = ch.model.spark_call_named(
         expr,
@@ -186,7 +202,7 @@ pub fn read_schema_inference(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
         return;
     };
     let range = method_range(expr);
-    if format == "cloudfiles" {
+    if format == reader::AUTO_LOADER {
         return; // Auto Loader: STM008 territory
     }
     if !streaming && schema_probe(ch) {
@@ -198,10 +214,24 @@ pub fn read_schema_inference(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
     if io.address().expr.is_some_and(|t| small_rdd(ch, t)) {
         return;
     }
-    if streaming && FILE_FORMATS.contains(&format.as_str()) && format != "text" {
+    // A streaming file source needs a schema unless the format fixes it (`text`).
+    if streaming
+        && reader::format(&format)
+            .is_some_and(|f| f.file_based && f.schema != reader::SchemaFrom::Source)
+    {
         // With the session flag set the query starts, but the schema is inferred from the
         // files present at start and fixed from then on.
-        let d = if super::conf::file_sets(ch, "spark.sql.streaming.schemainference") {
+        let inference = super::conf::in_force(
+            ch,
+            sparklint_source::spark_settings::Meaning::StreamingSchemaInference,
+            expr.range(),
+        );
+        // On only when set to something other than an explicit "false" before the read.
+        let on = inference.is_set()
+            && !inference
+                .value()
+                .is_some_and(sparklint_source::spark_conf::is_false);
+        let d = if on {
             msg!(IOD001_STREAM_INFERENCE, range, format)
         } else {
             msg!(IOD001_STREAM, range, format).with_severity(Severity::Error)
@@ -229,15 +259,16 @@ pub fn read_schema_inference(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
     }
 }
 
-/// The read is only asked for its schema (`spark.read.json(p).schema`, `.columns`,
-/// `.dtypes`, `.printSchema()`): inference is the point (typically to hand the schema
+/// The read is only asked for its schema or plan (`spark.read.json(p).schema`,
+/// `.columns`, `.dtypes`, `.printSchema()`, `.explain()`, `.isStreaming`: the transform
+/// module's metadata-only uses): inference is the point (typically to hand the schema
 /// to a streaming reader), so there is no extra scan to save.
 fn schema_probe(ch: &Checker) -> bool {
     use crate::checker::Node;
     matches!(
         ch.parent(),
         Some(Node::Expr(Expr::Attribute(a)))
-            if matches!(a.attr.as_str(), "schema" | "columns" | "dtypes" | "printSchema")
+            if sparklint_semantic::transform::frame_use(&a.attr).metadata_only()
     )
 }
 
@@ -278,10 +309,8 @@ pub fn unsplittable_compressed_read(ch: &mut Checker, _c: &ast::ExprCall, expr: 
     let Some(io) = IoSettings::of(ch, &sc) else {
         return;
     };
-    let format = match io.format() {
-        Some("cloudfiles") => io.text("cloudfiles.format").map(|f| f.to_ascii_lowercase()),
-        f => f.map(str::to_string),
-    };
+    // Auto Loader scans files of its `cloudFiles.format`.
+    let format = io.scan_format();
     let Some(format) = format.filter(|f| matches!(f.as_str(), "csv" | "json" | "text")) else {
         return;
     };
@@ -383,7 +412,7 @@ pub fn repair_table_in_job(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     } else {
         msg!(IOD018, range, how).with_severity(Severity::Info)
     };
-    ch.report(d);
+    ch.report(d.with_site(expr.range()));
 }
 
 // ------------------------------------------------------------------ IOD017
@@ -391,41 +420,22 @@ pub fn repair_table_in_job(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
 /// Coalesce/repartition values small enough to cap the connection count.
 const SMALL_PARTITIONS: i64 = 64;
 
-/// Whether `df` (followed through narrow transformations and names bound once) was
-/// given an explicit partition count that is small or unknown: `coalesce(8)`,
-/// `repartition(n)`. `repartition("col")` and `repartition(200)` keep the
+/// Whether `df` was given an explicit partition count that is small or unknown on some
+/// path, read through the steps that keep the partition count: `coalesce(8)`,
+/// `repartition(n)`, `hint("coalesce", 4)`, `repartitionByRange(8, "k")`.
+/// `repartition("col")`, `hint("rebalance")` and `repartition(200)` keep the
 /// connection count high.
-fn partitions_capped<'e>(ch: &Checker<'e>, mut e: &'e Expr, mut hops: Hops) -> bool {
-    loop {
-        if let Expr::Name(_) = e {
-            let Some((v, h)) = ch.model.hop_one(e, hops) else {
-                return false;
-            };
-            hops = h;
-            e = v;
-            continue;
-        }
-        let Some((c, recv, m)) = method_call(e) else {
-            return false;
-        };
-        if !ch.model.is_dataframe(recv) {
-            return false;
-        }
-        if matches!(m, "coalesce" | "repartition") {
-            let Some(n) = call_arg(c, 0, "numPartitions") else {
-                return false; // repartition(cols) only: shuffle-partition count
-            };
-            return match ch.model.const_int(n) {
-                Some(v) => v <= SMALL_PARTITIONS as i128,
+fn partitions_capped<'e>(ch: &Checker<'e>, df: &'e Expr) -> bool {
+    at_write(ch, df, Pass::KeepsCount).iter().any(|r| {
+        r.set().is_some_and(|s| {
+            match s.count {
+                Count::Const(v) => v <= SMALL_PARTITIONS as i128,
                 // a column name / Column: partitioned by key, count unchanged
-                None => !(ch.model.const_str(n).is_some() || ch.model.is_column(n)),
-            };
-        }
-        if !transform::frame_row(m).is_some_and(|r| r.keeps_partitions()) {
-            return false;
-        }
-        e = recv;
-    }
+                Count::Keys | Count::Absent => false,
+                Count::Unknown => true,
+            }
+        })
+    })
 }
 
 /// `df.write.jdbc(...)` / `df.write.format("jdbc")...save()` without `numPartitions`:
@@ -443,10 +453,7 @@ pub fn jdbc_write_unbounded_connections(ch: &mut Checker, _c: &ast::ExprCall, ex
     if io.format() != Some("jdbc") || !io.complete() || io.has("numpartitions") {
         return;
     }
-    if io
-        .df
-        .is_some_and(|df| partitions_capped(ch, df, Hops::DEFAULT))
-    {
+    if io.df.is_some_and(|df| partitions_capped(ch, df)) {
         return;
     }
     let range = method_range(expr);
@@ -531,7 +538,7 @@ pub fn zorder_many_columns(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
             None => return,
         }
     } else {
-        match delta_zorder_columns(ch, c) {
+        match delta_zorder_columns(ch, c, expr) {
             Some(n) => (n, "executeZOrderBy"),
             None => return,
         }
@@ -543,28 +550,13 @@ pub fn zorder_many_columns(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
 }
 
 /// Column count of `<DeltaTable>.optimize()[.where(..)].executeZOrderBy(cols...)`
-/// (arguments unpacked by [`column_args`], lists counted by `values`, also through
-/// names and `*cols`); `None` when it is another call or the count is not exact.
-fn delta_zorder_columns(ch: &Checker, c: &ast::ExprCall) -> Option<usize> {
-    let Expr::Attribute(a) = &*c.func else {
+/// (the OPTIMIZE builder as call_run reads it, also held in names; arguments unpacked
+/// by [`column_args`], lists counted by `values`, also through names and `*cols`);
+/// `None` when it is another call or the count is not exact.
+fn delta_zorder_columns(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Option<usize> {
+    let run = ch.model.call_run(expr)?;
+    if run.recv != Recv::DeltaOptimizeBuilder || run.method != "executeZOrderBy" {
         return None;
-    };
-    if a.attr.as_str() != "executeZOrderBy" {
-        return None;
-    }
-    let mut recv = &*a.value;
-    loop {
-        let Expr::Call(rc) = recv else {
-            return None;
-        };
-        let Expr::Attribute(ra) = &*rc.func else {
-            return None;
-        };
-        match ra.attr.as_str() {
-            "where" => recv = &ra.value,
-            "optimize" if ch.model.ty_of(&ra.value).ty == Ty::DeltaTable => break,
-            _ => return None,
-        }
     }
     if !c.arguments.keywords.is_empty() {
         return None;

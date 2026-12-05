@@ -31,3 +31,7 @@ Db().sql("ALTER TABLE t SET TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = 
 props = {"delta.dataSkippingNumIndexedCols": "0"}
 
 spark.sql("ALTER TABLE blobs SET TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = '0')")  # noqa: CFG020
+
+# A table property written as a session setting configures nothing (no table, no default).
+spark.conf.set("delta.dataSkippingNumIndexedCols", "0")
+spark.conf.set("delta.dataSkippingStatsColumns", "")

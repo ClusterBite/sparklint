@@ -36,6 +36,6 @@ local = spark.createDataFrame([(1,)], ["a"]).rdd.map(lambda r: r.a).collect()
 n = df.rdd.count()
 nums = spark.sparkContext.parallelize([1, 2, 3]).map(lambda x: x * 2).collect()
 lines = spark.sparkContext.textFile("/data/x.txt").take(3)
-# An RDD held in a name is not followed.
+# An RDD held in a name is followed (held.py); its fix is not offered.
 r = df.rdd
-held = r.collect()
+held = r.collect()  # expect: ACT011

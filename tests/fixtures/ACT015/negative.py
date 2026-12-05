@@ -28,11 +28,6 @@ class Stats:
 g = Stats().approxQuantile("x", [0.5], 0.0)
 
 
-# Untyped parameter: the oracle cannot prove a Spark DataFrame.
-def untyped(frame):
-    return frame.approxQuantile("x", [0.5], 0.0)
-
-
 # Py4J handle.
 class Wrapper:
     def __init__(self, jdf):

@@ -52,3 +52,12 @@ def untyped(frame):
     # A parameter named like a DataFrame (heuristic type): applyInPandas exists only on
     # Spark's GroupedData, so the likely receiver is enough.
     return frame.groupBy().applyInPandas(score, schema="x")  # expect: PRF035
+
+
+def held_on_every_path(cond):
+    g = df.groupBy() if cond else df.groupby([])
+    return g.applyInPandas(score, schema="id long, v double")  # expect: PRF035
+
+
+cubed = df.cube().applyInPandas(score, schema="id long, v double")  # expect: PRF035 ~"cube() with no columns"
+rolled = df.rollup().applyInPandas(score, schema="id long, v double")  # expect: PRF035 ~"rollup() with no columns"

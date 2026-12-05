@@ -11,7 +11,8 @@
 //! `pub mod` line and an entry in [`TABLE`]). The registry, `sparklint rules`, the
 //! fixture-dir test and the dispatch pick it up from there. A rule that judges a Spark
 //! config value is a row instead of a hook: `Rule::new("CODE").conf(&conf::Conf::new(
-//! KEYS, verdict))` (see [`conf`]).
+//! MEANINGS, verdict))` (see [`conf`]; keys are rows of the Spark settings catalogue,
+//! `sparklint_source::spark_settings`).
 
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::TextRange;
@@ -47,6 +48,7 @@ pub mod udf;
 pub mod udf_init;
 pub mod udf_target;
 pub mod udf_types;
+pub mod write_partitioning;
 pub mod writes;
 
 /// Per-file hook run once before the walk (`init`) or after it (`finish`).

@@ -7,7 +7,11 @@
 //! expression: typed Spark method calls, Delta Lake builder chains
 //! (`dt.merge(..)…execute()`, `dt.optimize()…executeCompaction()`,
 //! `DeltaTable.create(spark)…execute()`, followed through names bound once) and the
-//! few function rows (`display(df)`, `DeltaTable.convertToDelta(..)`).
+//! few function rows (`display(df)`, `DeltaTable.convertToDelta(..)`) and
+//! `spark.sql(..)` statements: the statement's verb ([`crate::Statement::verb`], read
+//! once in `sql/statement.rs`) is the method of a [`Recv::Sql`] row, so an `INSERT`
+//! is a write, an `OPTIMIZE` a Delta table operation and a `SELECT` (no row) stays a
+//! lazy query.
 //!
 //! The answer is a [`Run`]: its [`RunKind`], what the call [`Returns`] and whether it
 //! bounds its own row count (`take` / `head` / `tail` / `first`, RDD `top` /
@@ -17,6 +21,8 @@
 
 use ruff_python_ast::{self as ast, Expr};
 
+use crate::chain::Walk;
+use crate::handle::{self, Kind};
 use crate::model::SemanticModel;
 use crate::spark_call::{SparkCall, attribute_call};
 use crate::types::Ty;
@@ -40,9 +46,12 @@ pub enum RunKind {
     /// `df.checkpoint()`: materialises the plan.
     Checkpoint,
     /// A Delta Lake table operation (`delete`, `update`, `vacuum`, `merge…execute()`,
-    /// `optimize…executeCompaction()`, `DeltaTable.create…execute()`, …). A job over
-    /// the table, but not a DataFrame writer write.
+    /// `optimize…executeCompaction()`, `DeltaTable.create…execute()`, `OPTIMIZE t`, …).
+    /// A job over the table, but not a DataFrame writer write.
     DeltaOp,
+    /// A SQL command that changes only the catalog (`CREATE TABLE t (..)`, `DROP`,
+    /// `ALTER`, `REFRESH`): runs at `spark.sql(..)`, but no job over table data.
+    Command,
 }
 
 impl RunKind {
@@ -55,6 +64,7 @@ impl RunKind {
             RunKind::Display => "display",
             RunKind::Checkpoint => "checkpoint",
             RunKind::DeltaOp => "delta",
+            RunKind::Command => "command",
         }
     }
 
@@ -65,6 +75,13 @@ impl RunKind {
             self,
             RunKind::Job | RunKind::DriverPull | RunKind::Write | RunKind::DeltaOp
         )
+    }
+
+    /// An action on a frame: a job, a driver pull or a display (`count`, `collect`,
+    /// `show`, `display(df)`). Writes, stream
+    /// starts, checkpoints and Delta operations are not.
+    pub fn is_frame_action(self) -> bool {
+        matches!(self, RunKind::Job | RunKind::DriverPull | RunKind::Display)
     }
 }
 
@@ -85,6 +102,13 @@ pub enum Returns {
     Map,
     /// A driver-side frame or array (`toPandas`, `toArrow`, `to_numpy`).
     LocalFrame,
+    /// Values derived from every row: a pandas-on-Spark `to_list()` / `to_dict()` (one
+    /// record per row with `orient="records"`).
+    Values,
+    /// A SQL statement's own result as a small DataFrame (`OPTIMIZE` metrics, the
+    /// affected row counts, nothing for DDL), computed when the statement ran: reading
+    /// it runs no further job.
+    StatementResult,
 }
 
 /// The classifier's answer for one call.
@@ -116,7 +140,12 @@ impl Run {
     pub fn returns_rows(self) -> bool {
         matches!(
             self.returns,
-            Returns::Row | Returns::Rows | Returns::RowIter | Returns::Map | Returns::LocalFrame
+            Returns::Row
+                | Returns::Rows
+                | Returns::RowIter
+                | Returns::Map
+                | Returns::LocalFrame
+                | Returns::Values
         )
     }
 
@@ -139,6 +168,8 @@ pub enum Recv {
     DeltaTableBuilder,
     /// A function called by qualified name (`method` is the qualified name).
     Function,
+    /// A `spark.sql(..)` statement (`method` is the statement's verb).
+    Sql,
 }
 
 /// One classifier row.
@@ -152,8 +183,8 @@ pub struct RunRow {
     pub run: Run,
 }
 
-use Returns::{LocalFrame, Map, Nothing, Row, RowIter, Rows, Value};
-use RunKind::{Checkpoint, DeltaOp, Display, DriverPull, Job, StreamStart, Write};
+use Returns::{LocalFrame, Map, Nothing, Row, RowIter, Rows, StatementResult, Value};
+use RunKind::{Checkpoint, Command, DeltaOp, Display, DriverPull, Job, StreamStart, Write};
 
 const fn row(recv: Recv, method: &'static str, kind: RunKind, returns: Returns) -> RunRow {
     RunRow {
@@ -217,6 +248,7 @@ const W2: Recv = Recv::Ty(Ty::DataFrameWriterV2);
 const PS: Recv = Recv::Ty(Ty::PandasOnSparkFrame);
 const DT: Recv = Recv::Ty(Ty::DeltaTable);
 const FN: Recv = Recv::Function;
+const SQL: Recv = Recv::Sql;
 
 /// Every call that runs something: (receiver, method) → kind, result, self-bounded.
 pub const ROWS: &[RunRow] = &[
@@ -291,9 +323,7 @@ pub const ROWS: &[RunRow] = &[
         StreamStart,
         Value,
     ),
-    // ---- pandas-on-Spark
-    row(PS, "to_pandas", DriverPull, LocalFrame),
-    row(PS, "to_numpy", DriverPull, LocalFrame),
+    // ---- pandas-on-Spark pulls: the pandas method table (`pandas_api::ps_run_row`)
     // ---- Delta Lake (delta-spark): eager table operations
     named(DT, "delete", "delete"),
     named(DT, "update", "update"),
@@ -324,11 +354,48 @@ pub const ROWS: &[RunRow] = &[
         name: "display",
         run: Run::of_kind(Display),
     },
+    // ---- spark.sql statements, by verb (`Statement::verb`); queries, EXPLAIN,
+    // SHOW / DESCRIBE and SET / USE have no row (lazy or a catalog / session read)
+    row(SQL, "INSERT", Write, StatementResult),
+    row(SQL, "MERGE", Write, StatementResult),
+    row(SQL, "DELETE", Write, StatementResult),
+    row(SQL, "UPDATE", Write, StatementResult),
+    row(SQL, "CREATE TABLE AS", Write, StatementResult),
+    row(SQL, "COPY", Write, StatementResult),
+    row(SQL, "OPTIMIZE", DeltaOp, StatementResult),
+    row(SQL, "VACUUM", DeltaOp, StatementResult),
+    row(SQL, "RESTORE", DeltaOp, StatementResult),
+    row(SQL, "REORG", DeltaOp, StatementResult),
+    row(SQL, "FSCK", DeltaOp, StatementResult),
+    row(SQL, "TRUNCATE", DeltaOp, StatementResult),
+    row(SQL, "CONVERT", DeltaOp, StatementResult),
+    row(SQL, "ANALYZE", Job, StatementResult),
+    row(SQL, "CACHE", Job, StatementResult),
+    row(SQL, "REPAIR TABLE", Job, StatementResult),
+    row(SQL, "RECOVER PARTITIONS", Job, StatementResult),
+    row(SQL, "REFRESH", Command, StatementResult),
+    row(SQL, "UNCACHE", Command, StatementResult),
+    row(SQL, "CLEAR", Command, StatementResult),
+    row(SQL, "CREATE", Command, StatementResult),
+    row(SQL, "REPLACE", Command, StatementResult),
+    row(SQL, "DROP", Command, StatementResult),
+    row(SQL, "ALTER", Command, StatementResult),
+    row(SQL, "COMMENT", Command, StatementResult),
+    row(SQL, "GRANT", Command, StatementResult),
+    row(SQL, "REVOKE", Command, StatementResult),
+    row(SQL, "MSCK", Command, StatementResult),
+    row(SQL, "REPAIR", Command, StatementResult),
 ];
 
-/// The row for `recv.method(...)`, if the call runs something.
-pub fn row_of(recv: Recv, method: &str) -> Option<&'static RunRow> {
-    ROWS.iter().find(|r| r.recv == recv && r.method == method)
+/// The row for `recv.method(...)`, if the call runs something (pandas-on-Spark pulls
+/// come from the pandas method table).
+pub fn row_of(recv: Recv, method: &str) -> Option<RunRow> {
+    if recv == PS {
+        return crate::pandas_api::ps_run_row(method);
+    }
+    ROWS.iter()
+        .find(|r| r.recv == recv && r.method == method)
+        .copied()
 }
 
 /// What `recv.method(...)` runs, if anything.
@@ -367,7 +434,8 @@ pub struct CallRun<'e> {
     /// `convertToDelta`, `display`).
     pub name: &'static str,
     pub call: &'e ast::ExprCall,
-    /// The value the call runs on: the method's receiver, `display(x)`'s argument;
+    /// The value the call runs on: the method's receiver, `display(x)`'s argument,
+    /// the `spark.sql(..)` call itself for a statement (its text names the tables);
     /// `None` for `DeltaTable.convertToDelta(..)`.
     pub on: Option<&'e Expr>,
     /// The Spark method call, when the receiver is a typed Spark value.
@@ -442,7 +510,9 @@ impl<'a> SemanticModel<'a> {
             && let Some(r) = fn_row(&q)
         {
             let on = c.arguments.args.first();
-            if r.run.kind == RunKind::Display && !on.is_some_and(|a| self.is_dataframe(a)) {
+            if r.run.kind == RunKind::Display
+                && !on.is_some_and(|a| self.is_dataframe(a) && !self.statement_result(a))
+            {
                 return None;
             }
             return Some(CallRun {
@@ -488,7 +558,25 @@ impl<'a> SemanticModel<'a> {
             });
         }
         let sc = self.spark_call(e)?;
+        if sc.class().is_session() && m == "sql" {
+            let q = self.sql_query(c)?;
+            let r = row_of(Recv::Sql, q.statement().verb)?;
+            return Some(CallRun {
+                run: r.run,
+                recv: r.recv,
+                method: r.method,
+                name: r.name,
+                call: c,
+                on: Some(e),
+                spark: Some(sc),
+                delta_root: None,
+            });
+        }
         let r = row_of(Recv::Ty(sc.class()), m)?;
+        // `spark.sql("OPTIMIZE t").show()`: the statement's result is already computed.
+        if r.run.kind == RunKind::Display && self.statement_result(recv) {
+            return None;
+        }
         Some(CallRun {
             run: r.run,
             recv: r.recv,
@@ -501,12 +589,29 @@ impl<'a> SemanticModel<'a> {
         })
     }
 
+    /// `e` holds a `spark.sql(..)` statement's own result on every path through names
+    /// ([`Returns::StatementResult`]): showing it runs no job.
+    fn statement_result<'e>(&self, e: &'e Expr) -> bool
+    where
+        'a: 'e,
+    {
+        self.values_of(e, Hops::DEFAULT).is_some_and(|vs| {
+            !vs.is_empty()
+                && vs.iter().all(|v| {
+                    self.call_run(v)
+                        .is_some_and(|r| r.run.returns == Returns::StatementResult)
+                })
+        })
+    }
+
     fn is_delta_table(&self, e: &Expr) -> bool {
-        let mut cur = e;
-        while let Some((_, r, "alias")) = attribute_call(cur) {
-            cur = r;
-        }
-        self.ty_of(cur).ty == Ty::DeltaTable
+        let table = self.chain(e, Walk::SYNTAX, &mut |x| match attribute_call(x) {
+            Some((_, r, "alias")) => Some(r),
+            _ => None,
+        });
+        table
+            .stop()
+            .is_some_and(|t| self.ty_of(t).ty == Ty::DeltaTable)
     }
 
     /// Follow `steps` back from `e` to a `root` method called on a `DeltaTable`; the
@@ -520,23 +625,35 @@ impl<'a> SemanticModel<'a> {
     where
         'a: 'e,
     {
-        let mut cur = e;
-        let mut hops = Hops::DEFAULT;
-        loop {
-            if let Some((v, h)) = self.hop_one(cur, hops) {
-                hops = h;
-                cur = v;
-                continue;
-            }
-            let (c, r, m) = attribute_call(cur)?;
-            if roots.contains(&m) {
-                return self.is_delta_table(r).then_some(c);
-            }
-            if !steps.contains(&m) {
-                return None;
-            }
-            cur = r;
-        }
+        self.builder_root(
+            e,
+            |x| match attribute_call(x) {
+                Some((_, r, m)) if steps.contains(&m) => Some(r),
+                _ => None,
+            },
+            |x| match attribute_call(x) {
+                Some((c, r, m)) if roots.contains(&m) => self.is_delta_table(r).then_some(c),
+                _ => None,
+            },
+        )
+    }
+
+    /// The root of the builder chain under `e` (`through` = the builder's own steps;
+    /// names and if-expression arms followed by [`SemanticModel::chain`]): `root`'s
+    /// answer for the first path, when every path ends at a root it accepts.
+    fn builder_root<'e, T>(
+        &self,
+        e: &'e Expr,
+        mut through: impl FnMut(&'e Expr) -> Option<&'e Expr>,
+        root: impl Fn(&'e Expr) -> Option<T>,
+    ) -> Option<T>
+    where
+        'a: 'e,
+    {
+        let paths = self.chain(e, Walk::DEFAULT, &mut through).paths();
+        let mut roots = paths.iter().map(|p| p.root.and_then(&root));
+        let first = roots.next()??;
+        roots.all(|r| r.is_some()).then_some(first)
     }
 
     /// `e` (an expression statement's value) sets up a write, a stream, a merge, an
@@ -584,25 +701,22 @@ impl<'a> SemanticModel<'a> {
     /// The chain under `e` starts at `<frame>.write` / `.writeStream` /
     /// `.writeTo(..)` / `.mergeInto(..)` with no name in between.
     fn fresh_writer(&self, e: &Expr) -> bool {
-        let mut cur = e;
-        loop {
-            match cur {
-                Expr::Attribute(a) if matches!(a.attr.as_str(), "write" | "writeStream") => {
-                    return self.is_dataframe(&a.value);
-                }
-                Expr::Attribute(a) => cur = &a.value,
-                Expr::Call(c) => {
-                    let Expr::Attribute(a) = &*c.func else {
-                        return false;
-                    };
-                    if matches!(a.attr.as_str(), "writeTo" | "mergeInto") {
-                        return self.is_dataframe(&a.value);
-                    }
-                    cur = &a.value;
-                }
-                _ => return false,
+        // Through any attribute or method call, stopping at the first writer handle
+        // (a writer handle of something that is no DataFrame is not fresh).
+        let under = self.handle_through(e, Kind::WRITERS, &mut |x| {
+            if handle::step(x).is_some_and(|(k, _)| Kind::WRITERS.contains(&k)) {
+                return None;
             }
-        }
+            match x {
+                Expr::Attribute(a) => Some(&*a.value),
+                Expr::Call(c) => match &*c.func {
+                    Expr::Attribute(a) => Some(&*a.value),
+                    _ => None,
+                },
+                _ => None,
+            }
+        });
+        under.is_some_and(|u| !u.held())
     }
 
     /// `DeltaTable.create(spark)…` (no `execute()`), with no name in between.
@@ -628,36 +742,39 @@ impl<'a> SemanticModel<'a> {
         false
     }
 
+    /// `e` is a Delta Lake `DeltaTableBuilder` (`DeltaTable.create(spark)…`,
+    /// `createIfNotExists` / `replace` / `createOrReplace`, through names bound once):
+    /// `builder.property(k, v)` sets a table property.
+    pub fn is_delta_table_builder(&self, e: &Expr) -> bool {
+        self.delta_create_root(e).is_some()
+    }
+
     /// `DeltaTable.create(spark).tableName(..).addColumn(..)….execute()`: the factory
     /// call and its name.
     fn delta_create_root<'e>(&self, e: &'e Expr) -> Option<(&'e ast::ExprCall, &'static str)>
     where
         'a: 'e,
     {
-        let mut cur = e;
-        let mut hops = Hops::DEFAULT;
-        loop {
-            if let Some((v, h)) = self.hop_one(cur, hops) {
-                hops = h;
-                cur = v;
-                continue;
-            }
-            let Expr::Call(c) = cur else { return None };
-            if let Some(q) = self.qualified_name(&c.func) {
-                let short = q
-                    .strip_prefix("delta.tables.DeltaTable.")
-                    .or_else(|| q.strip_prefix("delta.DeltaTable."));
-                if let Some(s) = short
-                    && let Some(&f) = DELTA_CREATE.iter().find(|f| **f == s)
-                {
-                    return Some((c, f));
-                }
-            }
-            let Expr::Attribute(a) = &*c.func else {
-                return None;
-            };
-            cur = &a.value;
-        }
+        let factory = |x: &'e Expr| -> Option<(&'e ast::ExprCall, &'static str)> {
+            let Expr::Call(c) = x else { return None };
+            let q = self.qualified_name(&c.func)?;
+            let short = q
+                .strip_prefix("delta.tables.DeltaTable.")
+                .or_else(|| q.strip_prefix("delta.DeltaTable."))?;
+            let f = DELTA_CREATE.iter().find(|f| **f == short)?;
+            Some((c, *f))
+        };
+        self.builder_root(
+            e,
+            |x| match x {
+                Expr::Call(c) if factory(x).is_none() => match &*c.func {
+                    Expr::Attribute(a) => Some(&*a.value),
+                    _ => None,
+                },
+                _ => None,
+            },
+            factory,
+        )
     }
 }
 
@@ -695,6 +812,7 @@ mod tests {
                 Some((DriverPull, LocalFrame, false)),
             ),
             (T(Ty::DataFrame), "show", Some((Display, Nothing, false))),
+            (T(Ty::DataFrame), "display", Some((Display, Nothing, false))),
             (
                 T(Ty::DataFrame),
                 "checkpoint",
@@ -729,6 +847,11 @@ mod tests {
             (
                 T(Ty::DataStreamWriter),
                 "start",
+                Some((StreamStart, Value, false)),
+            ),
+            (
+                T(Ty::DataStreamWriter),
+                "toTable",
                 Some((StreamStart, Value, false)),
             ),
             (
@@ -827,6 +950,13 @@ mod tests {
                 .unbounded_pull()
         );
         assert!(!run_of_ty(Ty::DataFrame, "count").unwrap().returns_rows());
+        // the frame actions (design action events): jobs, pulls and displays only
+        for k in [Job, DriverPull, Display] {
+            assert!(k.is_frame_action(), "{k:?}");
+        }
+        for k in [Write, StreamStart, Checkpoint, DeltaOp, Command] {
+            assert!(!k.is_frame_action(), "{k:?}");
+        }
     }
 
     /// (call text → kind, name, delta root text) of every call in `src` that runs.
@@ -886,6 +1016,12 @@ dt.optimize().where('d').executeZOrderBy('id')
 DeltaTable.createIfNotExists(spark).tableName('e').execute()
 DeltaTable.convertToDelta(spark, 'parquet.`/p`')
 never = dt.merge(df, 'c').whenMatchedDelete()
+opt = dt.optimize().where('d = 1')
+opt.executeZOrderBy('a', 'b')
+ob = dt.optimize() if df else dt.optimize().where('x')
+ob.executeCompaction()
+mixed = dt.optimize() if df else df.alias('m')
+mixed.executeCompaction()
 display(df)
 display([1])
 df.first()
@@ -923,6 +1059,18 @@ Job().execute()
                 "convertToDelta",
                 None,
             ),
+            (
+                "opt.executeZOrderBy('a', 'b')",
+                DeltaOp,
+                "optimize",
+                Some("dt.optimize()"),
+            ),
+            (
+                "ob.executeCompaction()",
+                DeltaOp,
+                "optimize",
+                Some("dt.optimize()"),
+            ),
             ("display(df)", Display, "display", None),
             ("df.first()", DriverPull, "first", None),
         ];
@@ -931,6 +1079,64 @@ Job().execute()
             .map(|(t, k, n, r)| (t.as_str(), *k, *n, r.as_deref()))
             .collect();
         assert_eq!(got, want);
+    }
+
+    /// `spark.sql(..)` statements: what each one runs, by the statement's verb.
+    #[test]
+    fn sql_statements() {
+        let src = "\
+from pyspark.sql import SparkSession
+spark = SparkSession.builder.getOrCreate()
+spark.sql('SELECT * FROM t')
+spark.sql('EXPLAIN SELECT * FROM t')
+spark.sql('SHOW TABLES')
+spark.sql('SET spark.sql.shuffle.partitions = 8')
+spark.sql('INSERT INTO t SELECT * FROM s')
+spark.sql(f'OPTIMIZE {t}')
+spark.sql('ANALYZE TABLE t COMPUTE STATISTICS')
+spark.sql('DROP TABLE t')
+spark.sql('WITH s AS (SELECT 1) INSERT INTO t SELECT * FROM s')
+display(spark.sql('OPTIMIZE t'))
+spark.sql('VACUUM t').show()
+r = spark.sql('VACUUM t')
+r.show()
+display(spark.sql('SELECT 1'))
+";
+        let got = runs(src);
+        let got: Vec<_> = got
+            .iter()
+            .map(|(t, k, n, _)| (t.as_str(), *k, *n))
+            .collect();
+        let want: &[(&str, RunKind, &str)] = &[
+            (
+                "spark.sql('INSERT INTO t SELECT * FROM s')",
+                Write,
+                "INSERT",
+            ),
+            ("spark.sql(f'OPTIMIZE {t}')", DeltaOp, "OPTIMIZE"),
+            (
+                "spark.sql('ANALYZE TABLE t COMPUTE STATISTICS')",
+                Job,
+                "ANALYZE",
+            ),
+            ("spark.sql('DROP TABLE t')", Command, "DROP"),
+            (
+                "spark.sql('WITH s AS (SELECT 1) INSERT INTO t SELECT * FROM s')",
+                Write,
+                "INSERT",
+            ),
+            // The statement's result is shown, no job runs for it.
+            ("spark.sql('OPTIMIZE t')", DeltaOp, "OPTIMIZE"),
+            ("spark.sql('VACUUM t')", DeltaOp, "VACUUM"),
+            ("spark.sql('VACUUM t')", DeltaOp, "VACUUM"),
+            ("display(spark.sql('SELECT 1'))", Display, "display"),
+        ];
+        assert_eq!(got, want);
+        assert!(!Command.runs_job());
+        assert_eq!(
+            run_of(Recv::Sql, "INSERT").map(|r| r.returns),
+            Some(StatementResult)
+        );
     }
 
     /// Expression statements of `src` → what never runs (`None` = not an unrun builder).

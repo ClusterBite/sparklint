@@ -646,9 +646,13 @@ impl<'a> Walker<'a> {
         let annotated_return = f.returns.as_ref().and_then(|r| {
             let ann = self.annotation(r);
             let ti = ann.type_info();
-            self.m.return_annotations.insert(r.range(), ann);
+            self.m.annotations.insert(r.range(), ann);
             ti
         });
+        for a in f.parameters.iter().filter_map(|p| p.annotation()) {
+            let ann = self.annotation(a);
+            self.m.annotations.insert(a.range(), ann);
+        }
         let idx = if let Some(i) = self.m.func_by_scope.get(&fscope) {
             *i
         } else {
@@ -1095,6 +1099,7 @@ impl<'a> Walker<'a> {
                         iters: vec![&f.iter],
                         test: None,
                         body: &f.body,
+                        for_stmt: Some(f),
                     },
                 );
                 let target: &'a Expr = &f.target;
@@ -1119,6 +1124,7 @@ impl<'a> Walker<'a> {
                         iters: Vec::new(),
                         test: Some(&wh.test),
                         body: &wh.body,
+                        for_stmt: None,
                     },
                 );
                 self.visit_loop_body(Some(&wh.test), &wh.body, |_| {});
@@ -1285,6 +1291,7 @@ impl<'a> Walker<'a> {
                 iters: generators.iter().map(|g| &g.iter).collect(),
                 test: None,
                 body: &[],
+                for_stmt: None,
             },
         );
         let saved = self.scope;

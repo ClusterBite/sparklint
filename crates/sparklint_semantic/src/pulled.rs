@@ -25,9 +25,21 @@
 //! iterator is the rule's call, but `rows.tolist()` or `[0]` on an iterator is not a
 //! path) drops that way.
 //!
+//! The questions the sinks ask about a way live here too, so every sink gets the same
+//! answer for the same value:
+//!
+//! - how many rows reach the expression: [`Pulled::fits_driver`] (the pulled frame
+//!   fits the driver, or a bounded slice / an index on the way keeps a few of them);
+//! - whether the rows serve only this site: [`SemanticModel::serves_only_here`]
+//!   (every name on the way read once), [`Pulled::through_names`] /
+//!   [`Pulled::through_names_and_wraps`] (the pulled value itself, unprocessed);
+//! - element values or text joined from them: [`Holds::values`],
+//!   [`Holds::spelled_values`], [`Holds::walked_per_row`], [`Holds::counted_by_len`];
+//! - pulled values anywhere inside an expression: [`SemanticModel::pulled_inside`].
+//!
 //! ACT004 (row iteration), ACT008 (collect fed back into a filter), ACT009 (driver
-//! compute over a collect) keep only their sink patterns and wording; other callers ask
-//! [`SemanticModel::pull_call`] for the pull list.
+//! compute over a collect) and DBX016 (catalog listings) keep only their sink patterns
+//! and wording; other callers ask [`SemanticModel::pull_call`] for the pull list.
 
 use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::Ranged;
@@ -35,6 +47,7 @@ use ruff_text_size::Ranged;
 use crate::call_run::{Recv, Returns, Run};
 use crate::constant::int_literal;
 use crate::model::{BindingId, SemanticModel};
+use crate::pandas_api::{self, Shape};
 use crate::size::Size;
 use crate::spark_call::attribute_call;
 use crate::types::{Elem, Ty};
@@ -58,6 +71,9 @@ pub enum Holds {
     OtherFrame,
     /// One column (or a derived frame view) of a pandas frame (`pdf["id"]`, `pdf.id`).
     Series,
+    /// One string joined from pulled values (`",".join(map(str, ids))`), e.g. the
+    /// text of a SQL `IN (..)` list.
+    Text,
 }
 
 impl Holds {
@@ -76,6 +92,32 @@ impl Holds {
     pub fn frame(self) -> bool {
         matches!(self, Holds::PandasFrame | Holds::OtherFrame)
     }
+
+    /// What text interpolation (an f-string hole in SQL text) spells out as a list of
+    /// pulled values: the [`Self::values`] themselves (`{tuple(ids)}`), or one string
+    /// already joined from them (`{\",\".join(ids)}`).
+    pub fn spelled_values(self) -> bool {
+        self.values() || self == Holds::Text
+    }
+
+    /// A builtin that walks its argument item by item (`sum`, `max`, `set`, `sorted`)
+    /// gets one item per pulled row: rows, values derived per row, a pandas column. A
+    /// local frame walks its column labels; one row or one string is not the rows.
+    pub fn walked_per_row(self) -> bool {
+        matches!(
+            self,
+            Holds::RowList | Holds::RowIter | Holds::Values | Holds::Series
+        )
+    }
+
+    /// `len(..)` counts the pulled rows: a row / value list, a pandas column, a local
+    /// frame (its rows); an iterator has no `len()`.
+    pub fn counted_by_len(self) -> bool {
+        matches!(
+            self,
+            Holds::RowList | Holds::Values | Holds::Series | Holds::PandasFrame | Holds::OtherFrame
+        )
+    }
 }
 
 /// One step of the rows' path.
@@ -90,15 +132,17 @@ pub enum PathStep {
     /// A name, through the binding followed.
     Name(BindingId),
     /// `list(..)`, `sorted(..)`, `set(..)`, `tuple(..)`, `reversed(..)`, `enumerate(..)`,
-    /// `zip(..)`.
+    /// `zip(..)`, `iter(..)`.
     Wrap,
     /// A pandas column or frame operation (`pdf["id"]`, `pdf.id`, `pdf.dropna()`).
     Pandas,
     /// A column's values (`.tolist()`, `.to_list()`, `.unique()`).
     ColumnValues,
-    /// One item per row of a local frame (`pdf.iterrows()`, `itertuples()`, `items()`,
+    /// One item per row of a local frame (`pdf.iterrows()`, `itertuples()`,
     /// `to_dict("records")`, `table.to_pylist()`).
     FrameRows,
+    /// `sep.join(values)` with a constant separator (also over `map(f, values)`).
+    Join,
 }
 
 /// A pull of rows to the driver.
@@ -135,9 +179,26 @@ pub struct Pulled<'e> {
 }
 
 impl<'e> Pulled<'e> {
-    /// The pulled frame fits in driver memory (see [`Size::fits_driver`]).
+    /// What reaches the expression fits in driver memory: the pulled frame does (see
+    /// [`Size::fits_driver`]), or a bounded slice / an index on the way keeps only a few
+    /// of its rows (`rows[:5]`, `rows[-3:]`, `rows[0]`), whatever the pull cost.
     pub fn fits_driver(&self) -> bool {
-        self.size.fits_driver()
+        self.size.fits_driver() || self.path.iter().any(|(s, e)| takes_few(*s, e))
+    }
+
+    /// The pull's own value, held through names only (`rows = df.collect()`; `rows`).
+    pub fn through_names(&self) -> bool {
+        self.path
+            .iter()
+            .all(|(s, _)| matches!(s, PathStep::Name(_)))
+    }
+
+    /// The pulled rows unprocessed: through names and wraps only (`list(..)`,
+    /// `sorted(..)`, `enumerate(..)`).
+    pub fn through_names_and_wraps(&self) -> bool {
+        self.path
+            .iter()
+            .all(|(s, _)| matches!(s, PathStep::Name(_) | PathStep::Wrap))
     }
 
     /// The expression is the pull call itself.
@@ -164,6 +225,22 @@ impl<'e> Pulled<'e> {
             (PathStep::Name(_), PathStep::Name(_)) => true,
             (a, b) => *a == b,
         })
+    }
+}
+
+/// A step that keeps only a few of the rows it is applied to: an index, or a slice
+/// bounded from either end (`rows[:n]`, `rows[-3:]`, `rows[-5:-1]`; not `rows[1:]`,
+/// `rows[:-1]` or `rows[::2]`).
+fn takes_few(step: PathStep, e: &Expr) -> bool {
+    let negative =
+        |b: &Option<Box<Expr>>| b.as_deref().and_then(int_literal).is_some_and(|n| n < 0);
+    match (step, e) {
+        (PathStep::Index, _) => true,
+        (PathStep::Slice, Expr::Subscript(sub)) => match &*sub.slice {
+            Expr::Slice(sl) => (sl.upper.is_some() && !negative(&sl.upper)) || negative(&sl.lower),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -234,15 +311,14 @@ const WRAPS: &[&str] = &[
     "builtins.reversed",
     "builtins.enumerate",
     "builtins.zip",
+    "builtins.iter",
 ];
-/// `pdf.iterrows()`-like methods: one item per row of a pandas frame.
-const FRAME_ROWS: &[&str] = &["iterrows", "itertuples", "items"];
-/// Pandas frame attributes that describe the frame, not its rows.
-const FRAME_METADATA: &[&str] = &[
-    "columns", "dtypes", "shape", "ndim", "size", "empty", "axes",
-];
-/// A pandas column's values.
-const COLUMN_VALUES: &[&str] = &["tolist", "to_list", "unique"];
+/// What a pandas method gives back on a driver-side frame: the pandas method table
+/// (`iterrows()` one item per row, `tolist()` a column's values, `columns` metadata;
+/// not `items()`: one `(label, column)` pair per column).
+fn pandas_shape(m: &str) -> Option<Shape> {
+    pandas_api::on_pandas(m)
+}
 
 /// `orient="records"` (positional or keyword) on a `to_dict` call.
 fn records_orient(c: &ast::ExprCall) -> bool {
@@ -281,21 +357,52 @@ fn after(step: PathStep, inner: Holds, e: &Expr, pairs: bool) -> Option<Holds> {
             (PandasFrame, Expr::Subscript(s)) if matches!(&*s.slice, Expr::List(_)) => {
                 Some(PandasFrame)
             }
-            (PandasFrame, Expr::Attribute(a)) if FRAME_METADATA.contains(&a.attr.as_str()) => None,
-            // A method result (`pdf.dropna()`, `pdf.to_dict()`) has an unknown shape: only
-            // its values / columns are followed.
+            (PandasFrame, Expr::Attribute(a))
+                if pandas_shape(a.attr.as_str()) == Some(Shape::Metadata) =>
+            {
+                None
+            }
+            // A boolean mask keeps the frame's rows that match (`pdf[pdf.a > 1]`).
+            (PandasFrame, Expr::Subscript(s)) if is_mask(&s.slice) => Some(PandasFrame),
+            // A frame / Series of the same kind (`pdf.dropna()`, `pdf.sort_values(..)`).
+            (PandasFrame | Series, _)
+                if method_name(e).and_then(pandas_shape) == Some(Shape::Same) =>
+            {
+                Some(if method_name(e) == Some("to_frame") {
+                    PandasFrame
+                } else {
+                    inner
+                })
+            }
+            // Any other method result (`pdf.head(5)`, `pdf.to_dict()`) has an unknown shape:
+            // only its values / columns are followed.
             (PandasFrame | Series, _) => Some(Series),
             _ => None,
         },
+        // `uq = pdf["id"].unique()` then `uq.tolist()`: an array's values stay values.
         PathStep::ColumnValues => {
-            matches!(inner, PandasFrame | Series | OtherFrame).then_some(Values)
+            matches!(inner, PandasFrame | Series | OtherFrame | Values).then_some(Values)
         }
+        PathStep::Join => matches!(inner, RowList | RowIter | Values | Series).then_some(Text),
         PathStep::FrameRows => match (inner, method_name(e)) {
             (OtherFrame, Some("to_pylist")) => Some(RowList),
-            (PandasFrame, Some("to_dict")) => Some(RowList),
-            (PandasFrame, Some(m)) if FRAME_ROWS.contains(&m) => Some(RowIter),
+            (PandasFrame, Some(m)) => match pandas_shape(m) {
+                Some(Shape::Dict) => Some(RowList),
+                Some(Shape::RowIter) => Some(RowIter),
+                _ => None,
+            },
             _ => None,
         },
+    }
+}
+
+/// `pdf[pdf.a > 1]`, `pdf[(a) & (b)]`, `pdf[~m]`: a row mask, not a column key.
+fn is_mask(key: &Expr) -> bool {
+    match key {
+        Expr::Compare(_) => true,
+        Expr::UnaryOp(u) => u.op == ast::UnaryOp::Invert,
+        Expr::BinOp(b) => matches!(b.op, ast::Operator::BitAnd | ast::Operator::BitOr),
+        _ => false,
     }
 }
 
@@ -343,6 +450,68 @@ impl<'a> SemanticModel<'a> {
         self.pulled_walk(e, 0, 0)
     }
 
+    /// Whether the rows of way `p` serve only the expression asked about: every name
+    /// on the way is read once (rows also used elsewhere are on the driver anyway).
+    pub fn serves_only_here(&self, p: &Pulled) -> bool {
+        p.bindings().all(|b| self.binding_uses(b).count() == 1)
+    }
+
+    /// Every way pulled rows reach `e` or a part of it: the outermost parts that hold
+    /// pulled values ([`Self::pulled_rows`] of `e` first, then of each part, not
+    /// looking inside a part that holds some and never into a `lambda` body). The
+    /// values an f-string hole is built from: `{ids}`, `{tuple(r.id for r in
+    /// df.collect())}`, `{",".join(..)}`, `{str(ids)[1:-1]}`; `{rows[0].id}` holds one
+    /// row.
+    pub fn pulled_inside<'e>(&self, e: &'e Expr) -> Vec<Pulled<'e>>
+    where
+        'a: 'e,
+    {
+        use ruff_python_ast::visitor::{self, Visitor};
+        struct W<'m, 'a, 'e> {
+            model: &'m SemanticModel<'a>,
+            out: Vec<Pulled<'e>>,
+        }
+        impl<'a: 'e, 'e> Visitor<'e> for W<'_, 'a, 'e> {
+            fn visit_expr(&mut self, e: &'e Expr) {
+                let ways = self.model.pulled_rows(e);
+                if !ways.is_empty() {
+                    self.out.extend(ways);
+                } else if !matches!(e, Expr::Lambda(_)) {
+                    visitor::walk_expr(self, e);
+                }
+            }
+        }
+        let mut w = W {
+            model: self,
+            out: Vec::new(),
+        };
+        w.visit_expr(e);
+        w.out
+    }
+
+    /// The values `sep.join(values)` joins: one argument, a constant string
+    /// separator; `map(f, values)` is looked through.
+    fn joined<'e>(&self, c: &'e ast::ExprCall) -> Option<&'e Expr> {
+        let Expr::Attribute(a) = &*c.func else {
+            return None;
+        };
+        if a.attr.as_str() != "join" || !c.arguments.keywords.is_empty() {
+            return None;
+        }
+        let [arg] = c.arguments.args.as_ref() else {
+            return None;
+        };
+        self.exact_text(&a.value)?;
+        if let Expr::Call(m) = arg
+            && self.qualified_name(&m.func).as_deref() == Some("builtins.map")
+            && m.arguments.keywords.is_empty()
+            && let [_, values] = m.arguments.args.as_ref()
+        {
+            return Some(values);
+        }
+        Some(arg)
+    }
+
     fn pull_holds(&self, p: &Pull) -> Holds {
         match p.run.returns {
             Returns::Rows => Holds::RowList,
@@ -350,7 +519,14 @@ impl<'a> SemanticModel<'a> {
             Returns::Row => Holds::Row,
             Returns::LocalFrame if self.ty_of(p.call).ty == Ty::PandasFrame => Holds::PandasFrame,
             Returns::LocalFrame => Holds::OtherFrame,
-            Returns::Map | Returns::Value | Returns::Nothing => Holds::Values,
+            // `psdf.to_dict("records")`: one record per row.
+            Returns::Values if matches!(p.call, Expr::Call(c) if records_orient(c)) => {
+                Holds::RowList
+            }
+            Returns::Values => Holds::Values,
+            Returns::Map | Returns::Value | Returns::Nothing | Returns::StatementResult => {
+                Holds::Values
+            }
         }
     }
 
@@ -441,21 +617,25 @@ impl<'a> SemanticModel<'a> {
                 if let Some(q) = self.qualified_name(&c.func)
                     && WRAPS.contains(&q.as_str())
                 {
-                    let pairs = matches!(q.as_str(), "builtins.enumerate" | "builtins.zip");
+                    // `enumerate` / `zip` / `iter` give an iterator, not a list.
+                    let pairs = matches!(
+                        q.as_str(),
+                        "builtins.enumerate" | "builtins.zip" | "builtins.iter"
+                    );
                     for a in &c.arguments.args {
                         let inner = self.pulled_walk(a, d, hops);
                         push(&mut out, PathStep::Wrap, inner, pairs);
                     }
+                } else if let Some(values) = self.joined(c) {
+                    let inner = self.pulled_walk(values, d, hops);
+                    push(&mut out, PathStep::Join, inner, false);
                 } else if let Some((_, recv, m)) = attribute_call(e) {
-                    let step = if COLUMN_VALUES.contains(&m) {
-                        PathStep::ColumnValues
-                    } else if FRAME_ROWS.contains(&m)
-                        || (m == "to_dict" && records_orient(c))
-                        || m == "to_pylist"
-                    {
-                        PathStep::FrameRows
-                    } else {
-                        PathStep::Pandas
+                    let step = match pandas_shape(m) {
+                        Some(Shape::Values) => PathStep::ColumnValues,
+                        Some(Shape::RowIter) => PathStep::FrameRows,
+                        Some(Shape::Dict) if records_orient(c) => PathStep::FrameRows,
+                        _ if m == "to_pylist" => PathStep::FrameRows,
+                        _ => PathStep::Pandas,
                     };
                     let inner = self.pulled_walk(recv, d, hops);
                     push(&mut out, step, inner, false);
@@ -510,6 +690,7 @@ mod tests {
             PathStep::Pandas => "pandas",
             PathStep::ColumnValues => "values",
             PathStep::FrameRows => "frame-rows",
+            PathStep::Join => "join",
         }
     }
 
@@ -569,6 +750,20 @@ mod tests {
                 "psdf.to_pandas()",
                 &[w("to_pandas", &[], PandasFrame, false)],
             ),
+            // pandas-on-Spark rows and values: the pandas method table's pulls
+            ("psdf.iterrows()", &[w("iterrows", &[], RowIter, false)]),
+            (
+                "psdf.to_dict(\"records\")",
+                &[w("to_dict", &[], RowList, false)],
+            ),
+            ("psdf.to_dict()", &[w("to_dict", &[], Values, false)]),
+            ("psdf[\"a\"].to_list()", &[w("to_list", &[], Values, false)]),
+            (
+                "ps.DataFrame({\"a\": [1, 2]})[\"a\"].to_list()",
+                &[w("to_list", &[], Values, true)],
+            ),
+            ("psdf[\"a\"].unique()", &[]),
+            ("psdf.items()", &[]),
             // a self-bounded pull is no pull of the rows; the oracle still knows its
             // list came from Spark (and fits the driver)
             ("df.take(5)", &[w("oracle", &[], RowList, true)]),
@@ -580,12 +775,34 @@ mod tests {
                 &[w("collect", &[], RowList, true)],
             ),
             // index / slice
-            ("df.collect()[0]", &[w("collect", &["index"], Row, false)]),
+            ("df.collect()[0]", &[w("collect", &["index"], Row, true)]),
             (
                 "df.collect()[1:]",
                 &[w("collect", &["slice"], RowList, false)],
             ),
             ("df.toLocalIterator()[0]", &[]),
+            // a slice bounded from either end keeps a few rows (the size verdict of the
+            // way); one that drops a few keeps the rest
+            (
+                "df.collect()[:5]",
+                &[w("collect", &["slice"], RowList, true)],
+            ),
+            (
+                "df.collect()[-3:]",
+                &[w("collect", &["slice"], RowList, true)],
+            ),
+            (
+                "df.collect()[:-1]",
+                &[w("collect", &["slice"], RowList, false)],
+            ),
+            (
+                "df.collect()[::2]",
+                &[w("collect", &["slice"], RowList, false)],
+            ),
+            (
+                "rows = df.collect()\n[r.id for r in rows[:5]]",
+                &[w("collect", &["comp", "slice", "name"], Values, true)],
+            ),
             // comprehension (first generator)
             (
                 "[r.id for r in df.collect()]",
@@ -663,7 +880,66 @@ mod tests {
                 "df.toArrow().to_pylist()",
                 &[w("toArrow", &["frame-rows"], RowList, false)],
             ),
-            ("df.toPandas().to_dict().items()", &[]),
+            // derived frames keep the rows: same-kind methods and row masks
+            (
+                "df.toPandas().sort_values(\"a\").iterrows()",
+                &[w("toPandas", &["frame-rows", "pandas"], RowIter, false)],
+            ),
+            (
+                "pdf = df.toPandas()\npdf[pdf.a > 1].itertuples()",
+                &[w(
+                    "toPandas",
+                    &["frame-rows", "pandas", "name"],
+                    RowIter,
+                    false,
+                )],
+            ),
+            (
+                "df.toPandas()[\"a\"].to_frame()",
+                &[w("toPandas", &["pandas", "pandas"], PandasFrame, false)],
+            ),
+            (
+                "iter(df.collect())",
+                &[w("collect", &["wrap"], RowIter, false)],
+            ),
+            // a bounded result is not a frame of all rows
+            ("df.toPandas().head(5).iterrows()", &[]),
+            // method results of unknown shape: only their values / columns are followed
+            (
+                "df.toPandas().to_dict().items()",
+                &[w("toPandas", &["pandas", "pandas"], Series, false)],
+            ),
+            // one (label, Series) pair per column, not per row
+            (
+                "df.toPandas().items()",
+                &[w("toPandas", &["pandas"], Series, false)],
+            ),
+            // an array's values (`unique()` held in a name, then `tolist()`)
+            (
+                "uq = df.toPandas()[\"id\"].unique()\nuq.tolist()",
+                &[w(
+                    "toPandas",
+                    &["values", "name", "values", "pandas"],
+                    Values,
+                    false,
+                )],
+            ),
+            // one string joined from pulled values (constant separator; `map` looked through)
+            (
+                "\",\".join(str(r.id) for r in df.collect())",
+                &[w("collect", &["join", "comp"], Text, false)],
+            ),
+            (
+                "ids = [r.id for r in df.collect()]\ns = \",\".join(map(str, ids))\ns",
+                &[w("collect", &["name", "join", "name", "comp"], Text, false)],
+            ),
+            (
+                "\",\".join(r.id for r in df.limit(5).collect())",
+                &[w("collect", &["join", "comp"], Text, true)],
+            ),
+            ("\",\".join(df.columns)", &[]),
+            ("sep = f()\nsep.join(r.id for r in df.collect())", &[]),
+            ("\",\".join(df.toPandas())", &[]),
             // not pulled rows
             ("[1, 2, 3]", &[]),
             ("df.select(\"a\")", &[]),
@@ -682,6 +958,108 @@ mod tests {
         assert!(RowList.rows() && RowIter.rows() && !Values.rows() && !Row.rows());
         assert!(Values.values() && RowList.values() && !Series.values());
         assert!(PandasFrame.frame() && OtherFrame.frame() && !Series.frame());
+        assert!(Text.spelled_values() && Values.spelled_values() && !Row.spelled_values());
+        assert!(RowIter.walked_per_row() && Series.walked_per_row());
+        assert!(!PandasFrame.walked_per_row() && !Text.walked_per_row());
+        assert!(PandasFrame.counted_by_len() && !RowIter.counted_by_len());
+        assert!(!Row.counted_by_len() && !Text.counted_by_len());
+    }
+
+    /// The model, the module and the last statement's value of `src` (after PRELUDE).
+    fn with_last<R>(src: &str, f: impl FnOnce(&SemanticModel, &Expr) -> R) -> R {
+        let full = format!("{PRELUDE}{src}");
+        let m = ruff_python_parser::parse_module(&full)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &m,
+            TextSize::of(full.as_str()),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let Some(Stmt::Expr(last)) = m.body.last() else {
+            panic!("last statement must be an expression: {src}");
+        };
+        f(&model, &last.value)
+    }
+
+    /// The questions the sinks ask about each way: (few rows, through names only,
+    /// through names and wraps, serves only here).
+    #[test]
+    fn way_questions() {
+        // (few rows, through names only, through names and wraps, serves only here)
+        type Answers = (bool, bool, bool, bool);
+        let cases: &[(&str, &[Answers])] = &[
+            ("df.collect()", &[(false, true, true, true)]),
+            ("df.limit(5).collect()", &[(true, true, true, true)]),
+            ("rows = df.collect()\nrows", &[(false, true, true, true)]),
+            (
+                "rows = df.collect()\nprint(rows)\nrows",
+                &[(false, true, true, false)],
+            ),
+            ("list(df.collect())", &[(false, false, true, true)]),
+            ("df.collect()[:5]", &[(true, false, false, true)]),
+            ("df.collect()[1:]", &[(false, false, false, true)]),
+            ("df.collect()[-2:]", &[(true, false, false, true)]),
+            ("df.collect()[0]", &[(true, false, false, true)]),
+            (
+                "[r.id for r in df.collect()]",
+                &[(false, false, false, true)],
+            ),
+            (
+                "rows = df.collect()\n[r.id for r in rows[:5]]",
+                &[(true, false, false, true)],
+            ),
+        ];
+        for (src, want) in cases {
+            let got: Vec<_> = with_last(src, |m, e| {
+                m.pulled_rows(e)
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.fits_driver(),
+                            p.through_names(),
+                            p.through_names_and_wraps(),
+                            m.serves_only_here(p),
+                        )
+                    })
+                    .collect()
+            });
+            assert_eq!(got, *want, "{src}");
+        }
+    }
+
+    /// Ways reaching parts of an expression (holds per way, in walk order).
+    #[test]
+    fn pulled_inside_parts() {
+        use Holds::*;
+        let cases: &[(&str, &[Holds])] = &[
+            ("ids = [r.id for r in df.collect()]\nf\"{ids}\"", &[Values]),
+            (
+                "s = \",\".join(str(r.id) for r in df.collect())\nf\"({s})\"",
+                &[Text],
+            ),
+            ("rows = df.collect()\n(lambda: rows)", &[]),
+            ("f\"{1}\"", &[]),
+            // inline in the hole: no name in between
+            ("f\"{tuple(r.id for r in df.collect())}\"", &[Values]),
+            (
+                "f\"({','.join(str(r.id) for r in df.collect())})\"",
+                &[Text],
+            ),
+            (
+                "ids = [r.id for r in df.collect()]\nf\"({str(ids)[1:-1]})\"",
+                &[Values],
+            ),
+            // the outermost part holding pulled values: one row, not the rows
+            ("rows = df.collect()\nf\"{rows[0].id}\"", &[Row]),
+        ];
+        for (src, want) in cases {
+            let got: Vec<Holds> = with_last(src, |m, e| {
+                m.pulled_inside(e).iter().map(|p| p.holds).collect()
+            });
+            assert_eq!(got, *want, "{src}");
+        }
     }
 
     #[test]
@@ -695,6 +1073,10 @@ mod tests {
             (Ty::DataFrame, "count", false),
             (Ty::Rdd, "collect", true),
             (Ty::PandasOnSparkFrame, "to_pandas", true),
+            (Ty::PandasOnSparkFrame, "iterrows", true),
+            (Ty::PandasOnSparkFrame, "to_list", true),
+            (Ty::PandasOnSparkFrame, "unique", false),
+            (Ty::PandasOnSparkFrame, "dropna", false),
         ] {
             assert_eq!(pull_method(ty, m), want, "{ty:?}.{m}");
         }

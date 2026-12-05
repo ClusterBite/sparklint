@@ -359,7 +359,7 @@ impl SemanticModel<'_> {
     /// The kinds a def's return annotation allows (`Optional[X]` / `Union[X, None]` /
     /// `X | None` include None): the return-kind projection of [`crate::annotation`].
     pub fn annotation_kinds(&self, ann: &Expr) -> Kinds {
-        self.return_annotations
+        self.annotations
             .get(&ann.range())
             .map_or(Kinds::of(Kind::Unknown), Annotation::kinds)
     }

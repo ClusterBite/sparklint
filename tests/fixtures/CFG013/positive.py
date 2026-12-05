@@ -5,8 +5,8 @@ spark = SparkSession.builder.getOrCreate()
 
 spark.conf.set("spark.sql.adaptive.coalescePartitions.minPartitionNum", "400")  # expect: CFG013
 spark.conf.set("spark.sql.adaptive.coalescePartitions.minPartitionNum", 2000)  # expect: CFG013
-spark.conf.set("SPARK.SQL.ADAPTIVE.COALESCEPARTITIONS.MINPARTITIONNUM", "1")  # expect: CFG013
-spark.conf.set("spark.sql.adaptive.minNumPostShufflePartitions", "200")  # expect: CFG013
+spark.conf.set("SPARK.SQL.ADAPTIVE.COALESCEPARTITIONS.MINPARTITIONNUM", "100")  # expect: CFG013
+spark.conf.set("spark.sql.adaptive.minNumPostShufflePartitions", "200")  # expect: CFG013 ~"Spark 2.x setting"
 spark.sql("SET spark.sql.adaptive.coalescePartitions.minPartitionNum = 800")  # expect: CFG013
 
 KEY = "spark.sql.adaptive.coalescePartitions.minPartitionNum"

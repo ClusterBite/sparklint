@@ -119,6 +119,9 @@ impl Hops {
     /// in a row are followed instead of four. Same hop policy, larger budget.
     pub const DRIVER_DATA: Hops = Hops { left: 6 };
 
+    /// No names at all: a walk on this budget stops at the first name (syntax only).
+    pub const NONE: Hops = Hops { left: 0 };
+
     /// Names that may still be followed.
     pub const fn left(&self) -> u32 {
         self.left

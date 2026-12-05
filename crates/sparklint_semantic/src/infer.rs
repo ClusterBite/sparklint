@@ -4,74 +4,20 @@ use crate::constant::{Const, Overflow};
 use ruff_python_ast::{self as ast, Expr, Number, Operator, UnaryOp};
 use ruff_text_size::Ranged;
 
+use crate::aggregates::{self, ColumnTree, FnKind, PerGroup, list_per_group};
 use crate::api::{self, canonical_qualified};
 use crate::evidence::{self, Use};
 use crate::facts::Columns;
-use crate::facts::{Facts, FileText, Local, Step};
+use crate::facts::{Conversion, Facts, FileText, Step};
 use crate::library;
 use crate::model::{BindingId, BindingKind, SemanticModel};
+use crate::origin::{self, Maker};
+use crate::pandas_api::{self, Shape};
 use crate::returns;
 use crate::sql::SqlText;
-use crate::transform::{self, Cols, Combine, Rows};
+use crate::transform::{self, Cols, Combine, Rows, Transform};
 use crate::types::{Confidence, Elem, Ty, TypeInfo};
 use crate::values::Hops;
-
-/// Bound under which `spark.range(n)` counts as a small, bounded DataFrame.
-const SMALL_RANGE: i64 = 10_000;
-
-/// pandas-on-Spark DataFrame/Series methods that return a frame/series of the same
-/// kind. Deliberately excludes `groupby`/`rolling`/`expanding` (different objects),
-/// `head`/`tail` (bounded results) and reductions.
-const PS_FRAME_PRESERVING: &[&str] = &[
-    "abs",
-    "add",
-    "sub",
-    "mul",
-    "div",
-    "truediv",
-    "floordiv",
-    "mod",
-    "pow",
-    "radd",
-    "rsub",
-    "rmul",
-    "rdiv",
-    "rtruediv",
-    "astype",
-    "copy",
-    "drop",
-    "dropna",
-    "drop_duplicates",
-    "fillna",
-    "rename",
-    "replace",
-    "reset_index",
-    "set_index",
-    "sort_values",
-    "sort_index",
-    "assign",
-    "where",
-    "mask",
-    "round",
-    "clip",
-    "merge",
-    "join",
-    "query",
-    "isin",
-    "isna",
-    "isnull",
-    "notna",
-    "notnull",
-    "to_frame",
-    "rank",
-    "shift",
-    "diff",
-    "pct_change",
-    "cumsum",
-    "cumprod",
-    "cummax",
-    "cummin",
-];
 
 /// Python builtins we resolve as `builtins.<name>`.
 pub(crate) const BUILTINS: &[&str] = &[
@@ -533,7 +479,13 @@ impl<'a> SemanticModel<'a> {
                 let frame_key = matches!(key, Expr::StringLiteral(_) | Expr::List(_))
                     || self.ty_of(key).ty == Ty::PandasOnSparkFrame;
                 if frame_key {
-                    TypeInfo::certain(Ty::PandasOnSparkFrame).with_confidence(v.confidence)
+                    // The frame's rows (bound, driver data, limit), other columns.
+                    TypeInfo::certain(Ty::PandasOnSparkFrame)
+                        .with_confidence(v.confidence)
+                        .with_facts(Facts {
+                            columns: Columns::Unknown,
+                            ..v.facts
+                        })
                 } else {
                     non_spark(v)
                 }
@@ -681,9 +633,7 @@ impl<'a> SemanticModel<'a> {
                     _ => Elem::Unknown,
                 }));
                 if let Some(i) = inner {
-                    t.facts.from_spark = i.facts.from_spark;
-                    t.facts.bounded = i.facts.bounded;
-                    t.facts.row_limited = i.facts.row_limited;
+                    t.facts = i.facts.convert(Conversion::Keep);
                 }
                 return Some(t);
             }
@@ -694,11 +644,7 @@ impl<'a> SemanticModel<'a> {
                     return Some(TypeInfo::certain(t));
                 }
                 if let Some(rest) = q.strip_prefix("pandas.") {
-                    if rest == "DataFrame"
-                        || rest.starts_with("read_")
-                        || rest == "concat"
-                        || rest == "merge"
-                    {
+                    if pandas_api::frame_function(rest) {
                         return Some(TypeInfo::certain(Ty::PandasFrame));
                     }
                     // `pd.Series(..)`, `pd.json_normalize(..)`, `pd.to_datetime(..)`, …:
@@ -709,39 +655,11 @@ impl<'a> SemanticModel<'a> {
                 if q.starts_with("numpy.") || q.starts_with("polars.") {
                     return Some(TypeInfo::certain(Ty::NonSpark));
                 }
-                if let Some(rest) = q.strip_prefix("pyspark.pandas.") {
-                    if rest == "DataFrame"
-                        || rest == "Series"
-                        || rest.starts_with("read_")
-                        || matches!(rest, "concat" | "from_pandas" | "range" | "sql")
-                    {
-                        let mut t = TypeInfo::certain(Ty::PandasOnSparkFrame);
-                        match rest {
-                            // `ps.range(10)` / `ps.range(0, 10, 2)`: as many rows as Spark's.
-                            "range" => {
-                                if let Some(n) = self.range_rows(c, "end") {
-                                    t.facts.bounded = Some(n);
-                                    t.facts.row_limited = true;
-                                }
-                            }
-                            // `ps.DataFrame({..})`, `ps.Series([..])`, `ps.from_pandas(pdf)`:
-                            // built from data already in driver memory.
-                            "DataFrame" | "Series" | "from_pandas" => {
-                                let kw = if rest == "from_pandas" {
-                                    "pobj"
-                                } else {
-                                    "data"
-                                };
-                                if let Some(data) = call_arg(c, 0, kw) {
-                                    let d = self.ty_of(data).ty;
-                                    t.facts.local = Local::of_data(d) || d == Ty::Dict;
-                                }
-                            }
-                            _ => {}
-                        }
-                        return Some(t);
-                    }
-                    return None;
+                // `ps.range(10)`, `ps.DataFrame({..})`, `ps.read_table(t)`: the origin table.
+                if q.starts_with("pyspark.pandas.") {
+                    let o = origin::pandas_on_spark(q)?;
+                    let facts = self.origin_facts(o, c, Facts::NONE);
+                    return Some(TypeInfo::certain(Ty::PandasOnSparkFrame).with_facts(facts));
                 }
                 if q.starts_with("pyspark.sql.types.") {
                     return Some(TypeInfo::certain(Ty::DataType));
@@ -836,11 +754,11 @@ impl<'a> SemanticModel<'a> {
                 Some(t) => {
                     let mut out = TypeInfo::certain(t).with_confidence(conf);
                     // `spec.build(withStreaming=True)` is a streaming DataFrame.
-                    out.facts.streaming = t == Ty::DataFrame
-                        && m == "build"
-                        && c.arguments.find_keyword("withStreaming").is_some_and(
-                            |k| matches!(&k.value, Expr::BooleanLiteral(b) if b.value),
-                        );
+                    if t == Ty::DataFrame
+                        && let Some(o) = origin::origin(Maker::Library, m)
+                    {
+                        out.facts = self.origin_facts(o, c, out.facts);
+                    }
                     out
                 }
                 None => TypeInfo::UNKNOWN,
@@ -866,15 +784,14 @@ impl<'a> SemanticModel<'a> {
                     let mut t = TypeInfo::certain(mi.returns).with_confidence(conf);
                     // `df.groupBy().agg(..)`: no grouping keys, one global group.
                     let one_row = mi.returns == Ty::DataFrame
-                        && GROUPED_AGGREGATES.contains(&m)
+                        && (m == "agg" || aggregates::kind(m) == FnKind::Aggregate)
                         && keyless_grouping(&c.func);
+                    // An aggregate keeps the read side's limit (and adds none).
+                    let kept = recv.facts.convert(Conversion::Keep);
                     t.facts = Facts {
-                        bounded: if one_row { Some(1) } else { recv.facts.bounded },
-                        // An aggregate keeps the read side's limit (and adds none).
-                        row_limited: recv.facts.row_limited,
+                        bounded: if one_row { Some(1) } else { kept.bounded },
                         reduced: mi.returns == Ty::DataFrame,
-                        streaming: recv.facts.streaming,
-                        ..Facts::default()
+                        ..kept
                     };
                     t
                 }
@@ -893,16 +810,25 @@ impl<'a> SemanticModel<'a> {
             // pandas / numpy method returns, it is not a Spark object. (An unknown
             // result bound to `pd_df` would be taken for a Spark DataFrame by its name.)
             Ty::PandasFrame | Ty::NonSpark => non_spark(recv),
-            Ty::PandasOnSparkFrame => match api::api().method_of(Ty::PandasOnSparkFrame, m) {
-                Some(mi) => TypeInfo::certain(mi.returns).with_confidence(conf),
+            // The pandas method table.
+            Ty::PandasOnSparkFrame => match pandas_api::on_spark(m) {
+                // `to_spark()`: the same rows; `to_pandas()`: the rows on the driver.
+                Some(Shape::Spark) => TypeInfo::certain(Ty::DataFrame)
+                    .with_confidence(conf)
+                    .with_facts(recv.facts.convert(Conversion::Keep)),
+                Some(Shape::PandasFrame) => TypeInfo::certain(Ty::PandasFrame)
+                    .with_confidence(conf)
+                    .with_facts(recv.facts.convert(Conversion::Pull)),
+                Some(Shape::Array) => TypeInfo::certain(Ty::Object).with_confidence(conf),
                 // Methods that return another frame/series of the same kind.
-                None if PS_FRAME_PRESERVING.contains(&m) => recv,
+                Some(Shape::Same) => recv,
                 // Private methods are pyspark's own plumbing (they hand out Spark frames).
-                None if m.starts_with('_') => TypeInfo::UNKNOWN,
-                // Anything else (`groupby`, `rolling`, `head`, reductions, ...) is some
-                // pandas-on-Spark object the rules do not model: not a `pyspark.sql`
-                // DataFrame, whatever the variable is called.
-                None => non_spark(recv),
+                _ if m.starts_with('_') => TypeInfo::UNKNOWN,
+                // Anything else (`groupby`, `rolling`, `head`, reductions, rows and
+                // values pulled to the driver, ...) is some pandas-on-Spark or local
+                // object the rules do not model: not a `pyspark.sql` DataFrame, whatever
+                // the variable is called.
+                _ => non_spark(recv),
             },
             Ty::List(_) | Ty::Str | Ty::Dict | Ty::Set | Ty::Tuple | Ty::Int | Ty::Float => {
                 match (recv.ty, m) {
@@ -926,17 +852,14 @@ impl<'a> SemanticModel<'a> {
             Some(mi) => {
                 let mut out = TypeInfo::certain(mi.returns).with_confidence(recv.confidence);
                 if mi.returns == Ty::Rdd || mi.returns == Ty::DataFrame {
-                    out.facts.bounded = recv.facts.bounded;
-                    out.facts.row_limited = recv.facts.row_limited;
+                    out.facts = recv.facts.convert(Conversion::Keep);
                 }
                 if t == Ty::Rdd && matches!(mi.returns, Ty::List(_)) {
-                    out.facts.from_spark = true;
-                    out.facts.bounded = match m {
-                        "take" | "takeOrdered" | "top" | "takeSample" => {
-                            c.arguments.args.first().and_then(|a| self.row_count(a))
-                        }
-                        _ => recv.facts.bounded,
-                    };
+                    out.facts = recv.facts.convert(Conversion::Pull);
+                    if matches!(m, "take" | "takeOrdered" | "top" | "takeSample") {
+                        out.facts.bounded =
+                            c.arguments.args.first().and_then(|a| self.row_count(a));
+                    }
                 }
                 out
             }
@@ -948,17 +871,11 @@ impl<'a> SemanticModel<'a> {
     /// is driver-built data, `textFile` / `wholeTextFiles` read files as text.
     fn context_method(&self, recv: TypeInfo, m: &str, c: &ast::ExprCall) -> TypeInfo {
         let mut out = self.api_method(recv, m, c);
+        // Driver-built rows (`parallelize`): the origin table.
+        if let Some(o) = origin::origin(Maker::Context, m) {
+            out.facts = self.origin_facts(o, c, out.facts);
+        }
         match m {
-            // Driver-built rows, as many as the literal holds.
-            "parallelize" => {
-                if let Some(n) =
-                    call_arg(c, 0, "c").and_then(|a| self.item_count(a, Hops::DEFAULT).at_most())
-                {
-                    out.facts.bounded = Some(n);
-                    out.facts.row_limited = true;
-                    out.facts.local = true;
-                }
-            }
             "textFile" => out.facts.file_text = FileText::Text,
             "wholeTextFiles" => out.facts.file_text = FileText::PathAndText,
             _ => {}
@@ -971,47 +888,48 @@ impl<'a> SemanticModel<'a> {
     /// `toDF()` frame keep the receiver's driver-built fact.
     fn rdd_method(&self, recv: TypeInfo, m: &str, c: &ast::ExprCall) -> TypeInfo {
         let mut out = self.api_method(recv, m, c);
-        match out.ty {
-            Ty::Rdd => out.facts = recv.facts.after(&self.rdd_step(m, c)),
-            Ty::List(_) | Ty::DataFrame => out.facts.local = recv.facts.local,
-            _ => {}
+        if out.ty == Ty::Rdd {
+            out.facts = recv.facts.after(&self.rdd_step(m, c));
         }
         out
     }
 
-    /// Which [`Step`] `rdd.m(..)` is.
+    /// Which [`Step`] `rdd.m(..)` is: its transformation row's ([`Self::row_step`]);
+    /// `map(lambda kv: kv[1])` is `values()`.
     fn rdd_step(&self, m: &str, c: &ast::ExprCall) -> Step {
-        let other = || c.arguments.args.first().map(|a| self.ty_of(a).facts);
-        match m {
-            "values" if c.arguments.is_empty() => Step::Values,
-            "map" if call_arg(c, 0, "f").is_some_and(|f| self.second_item(f)) => Step::Values,
-            "filter" | "distinct" | "sample" | "sampleByKey" | "subtract" | "subtractByKey"
-            | "intersection" => Step::Reduce,
-            "cache"
-            | "persist"
-            | "unpersist"
-            | "localCheckpoint"
-            | "coalesce"
-            | "repartition"
-            | "partitionBy"
-            | "repartitionAndSortWithinPartitions"
-            | "sortBy"
-            | "sortByKey"
-            | "setName"
-            | "withResources" => Step::Keep,
-            "union" => Step::Combine {
-                union: true,
-                other: other(),
-                keeps_columns: true,
+        if m == "map" && call_arg(c, 0, "f").is_some_and(|f| self.second_item(f)) {
+            return Step::Values;
+        }
+        transform::row(Ty::Rdd, m).map_or(Step::Other, |r| self.row_step(r, c))
+    }
+
+    /// The [`Step`] a transformation row `r`, called as `c`, is: a cache, a join /
+    /// union / zip with the first argument's facts, a limit (its bound read from the
+    /// arguments), an aggregate, a describe, a reduction, the pairs' values, a
+    /// rows-only step, or another step.
+    fn row_step(&self, r: &Transform, c: &ast::ExprCall) -> Step {
+        let args = &c.arguments.args;
+        if r.cache.is_some() {
+            return Step::Cache;
+        }
+        match (r.combine, r.rows) {
+            (Some(k @ (Combine::Join | Combine::Union | Combine::Zip)), _) => Step::Combine {
+                union: k == Combine::Union,
+                other: args.first().map(|a| self.ty_of(a).facts),
+                keeps_columns: r.keeps_columns(self, c),
             },
-            "join" | "leftOuterJoin" | "rightOuterJoin" | "fullOuterJoin" | "cartesian" | "zip" => {
-                Step::Combine {
-                    union: false,
-                    other: other(),
-                    keeps_columns: false,
-                }
-            }
-            _ => Step::Other,
+            (_, Rows::Limit) => Step::Limit(
+                args.first()
+                    .or_else(|| call_arg(c, 0, "num"))
+                    .map(|a| self.row_count(a).unwrap_or(u64::MAX))
+                    .unwrap_or(u64::MAX),
+            ),
+            (_, Rows::Aggregate) => Step::Aggregate,
+            (_, Rows::Describe) => Step::Describe,
+            (_, Rows::Reduce) => Step::Reduce,
+            (_, Rows::Values) => Step::Values,
+            (_, Rows::Other) if r.cols == Cols::Keep => Step::Keep,
+            (_, Rows::Other) => Step::Other,
         }
     }
 
@@ -1053,78 +971,17 @@ impl<'a> SemanticModel<'a> {
         }
     }
 
-    /// Row count of `spark.range(..)` / `ps.range(..)` (`range(n)`, `range(start, end
-    /// [, step])`, also as `start=` / `end=` / `step=` keywords) when it is a constant of
-    /// at most [`SMALL_RANGE`] rows. A step that is not a positive constant keeps
-    /// `end - start` (an upper bound for any step).
-    fn range_rows(&self, c: &ast::ExprCall, end_kw: &str) -> Option<u64> {
-        let start = call_arg(c, 0, "start").and_then(|a| self.const_int(a));
-        let end = call_arg(c, 1, end_kw);
-        let span = match (start, end) {
-            (Some(s), Some(e)) => self.const_int(e)?.checked_sub(s)?,
-            // `range(n)`: rows 0..n.
-            (Some(n), None) => n,
-            _ => return None,
-        };
-        let rows = match call_arg(c, 2, "step").and_then(|a| self.const_int(a)) {
-            Some(step) if step > 0 && span > 0 => (span - 1) / step + 1,
-            _ => span,
-        };
-        (0..=i128::from(SMALL_RANGE))
-            .contains(&rows)
-            .then_some(rows as u64)
-    }
-
     fn session_method(&self, recv: TypeInfo, m: &str, c: &ast::ExprCall) -> TypeInfo {
         let conf = recv.confidence;
-        match m {
-            "createDataFrame" => {
-                let mut t = TypeInfo::certain(Ty::DataFrame).with_confidence(conf);
-                if let Some(data) = call_arg(c, 0, "data") {
-                    // As many rows as the data holds, the same count as
-                    // `sc.parallelize(data)` (names, spreads, later stores).
-                    t.facts.bounded = self.item_count(data, Hops::DEFAULT).at_most();
-                    t.facts.row_limited = t.facts.bounded.is_some();
-                    let d = self.ty_of(data).ty;
-                    t.facts.local = Local::of_data(d);
-                }
-                t
-            }
-            "range" => {
-                let mut t = TypeInfo::certain(Ty::DataFrame).with_confidence(conf);
-                if let Some(n) = self.range_rows(c, "end") {
-                    t.facts.bounded = Some(n);
-                    t.facts.row_limited = true;
-                }
-                t
-            }
-            "sql" => {
-                let mut t = TypeInfo::certain(Ty::DataFrame).with_confidence(conf);
-                if let Some(q) = self.sql_statement(c) {
-                    // An EXPLAIN is one row of plan text whatever LIMIT its query has.
-                    if q.explain() {
-                        t.facts.bounded = Some(1);
-                        t.facts.row_limited = true;
-                    } else if let Some(n) = q.trailing_limit() {
-                        t.facts.bounded = Some(n);
-                        t.facts.row_limited = !q.aggregates_table();
-                    } else if q.single_row() {
-                        t.facts.bounded = Some(1);
-                        t.facts.row_limited = !q.aggregates_table();
-                    } else if q.catalog_metadata() {
-                        t.facts.local = true;
-                    } else if q.reduces_rows() {
-                        // `WHERE` / `GROUP BY` / `DISTINCT` / `TABLESAMPLE` at the top
-                        // level, like the DataFrame reducing steps.
-                        t.facts.reduced = true;
-                    }
-                }
-                t
-            }
-            _ => match api::api().method_of(Ty::SparkSession, m) {
-                Some(mi) => TypeInfo::certain(mi.returns).with_confidence(conf),
-                None => TypeInfo::UNKNOWN,
-            },
+        // `createDataFrame` / `range` / `sql`: the origin table.
+        if let Some(o) = origin::origin(Maker::Session, m) {
+            return TypeInfo::certain(Ty::DataFrame)
+                .with_confidence(conf)
+                .with_facts(self.origin_facts(o, c, Facts::NONE));
+        }
+        match api::api().method_of(Ty::SparkSession, m) {
+            Some(mi) => TypeInfo::certain(mi.returns).with_confidence(conf),
+            None => TypeInfo::UNKNOWN,
         }
     }
 
@@ -1139,10 +996,9 @@ impl<'a> SemanticModel<'a> {
         let args = &c.arguments.args;
         let rows = |ty: Ty, bounded: Option<u64>| {
             let mut t = TypeInfo::certain(ty).with_confidence(conf);
-            t.facts.from_spark = true;
-            t.facts.bounded = bounded;
             // Rows of a driver-sized frame (driver-built data, catalog metadata).
-            t.facts.local = recv.facts.local;
+            t.facts = recv.facts.convert(Conversion::Pull);
+            t.facts.bounded = bounded;
             t
         };
         match m {
@@ -1185,20 +1041,19 @@ impl<'a> SemanticModel<'a> {
         };
         if mi.returns != Ty::DataFrame {
             let mut t = TypeInfo::certain(mi.returns).with_confidence(conf);
+            // The same rows behind another API or a handle on them: `pandas_api()`,
+            // `toJSON()`, `groupBy(..)`, `write`, `randomSplit(..)`.
             if matches!(
                 mi.returns,
                 Ty::GroupedData
                     | Ty::DataFrameWriter
                     | Ty::DataFrameWriterV2
                     | Ty::DataStreamWriter
+                    | Ty::List(Elem::DataFrame)
+                    | Ty::PandasOnSparkFrame
+                    | Ty::Rdd
             ) {
-                t.facts.bounded = recv.facts.bounded;
-                t.facts.row_limited = recv.facts.row_limited;
-                t.facts.streaming = recv.facts.streaming;
-            }
-            if let Ty::List(Elem::DataFrame) = mi.returns {
-                t.facts.bounded = recv.facts.bounded;
-                t.facts.row_limited = recv.facts.row_limited;
+                t.facts = recv.facts.convert(Conversion::Keep);
             }
             // `df.writeTo(t)`: a fresh builder.
             if mi.returns.is_io_builder() {
@@ -1211,7 +1066,8 @@ impl<'a> SemanticModel<'a> {
         let step = match (m, transform::frame_row(m)) {
             ("select", _) => {
                 let items = select_items(args);
-                if !items.is_empty() && items.iter().all(|a| self.is_aggregate_expr(a)) {
+                let per = list_per_group(items.iter().map(|a| ColumnTree::new(self, a)));
+                if per == PerGroup::Aggregate {
                     Step::Aggregate
                 } else if let Some(cols) = self.select_columns(c) {
                     Step::Project(cols)
@@ -1221,36 +1077,19 @@ impl<'a> SemanticModel<'a> {
             }
             ("selectExpr", _) => {
                 let items = select_items(args);
-                let agg = |a: &Expr| {
-                    self.resolve_text(a)
-                        .is_some_and(|t| SqlText::new(&t).aggregate_expression())
-                };
-                if !items.is_empty() && items.iter().all(agg) {
+                let per = PerGroup::combine(items.iter().map(|a| {
+                    self.resolve_text(a).map_or(PerGroup::Varies, |t| {
+                        SqlText::new(&t).select_list_per_group()
+                    })
+                }));
+                if !items.is_empty() && per == PerGroup::Aggregate {
                     Step::Aggregate
                 } else {
                     Step::Other
                 }
             }
             (_, None) => Step::Other,
-            (_, Some(r)) if r.cache.is_some() => Step::Cache,
-            (_, Some(r)) => match (r.combine, r.rows) {
-                (Some(k @ (Combine::Join | Combine::Union)), _) => Step::Combine {
-                    union: k == Combine::Union,
-                    other: args.first().map(|a| self.ty_of(a).facts),
-                    keeps_columns: r.keeps_columns(self, c),
-                },
-                (_, Rows::Limit) => Step::Limit(
-                    args.first()
-                        .or_else(|| call_arg(c, 0, "num"))
-                        .map(|a| self.row_count(a).unwrap_or(u64::MAX))
-                        .unwrap_or(u64::MAX),
-                ),
-                (_, Rows::Aggregate) => Step::Aggregate,
-                (_, Rows::Describe) => Step::Describe,
-                (_, Rows::Reduce) => Step::Reduce,
-                (_, Rows::Other) if r.cols == Cols::Keep => Step::Keep,
-                (_, Rows::Other) => Step::Other,
-            },
+            (_, Some(r)) => self.row_step(r, c),
         };
         // The receiver's columns by their origin, so a step that keeps them keeps it.
         let mut recv = recv;
@@ -1316,122 +1155,6 @@ impl<'a> SemanticModel<'a> {
                 _ => return Some(false),
             }
         }
-    }
-
-    /// `F.max("x")`, `F.count("*").alias("n")`, `F.sum(c).cast("long")`: a global
-    /// aggregate (one row when every select item is one).
-    pub fn is_aggregate_expr(&self, e: &Expr) -> bool {
-        const AGGS: &[&str] = &[
-            "count",
-            "countDistinct",
-            "count_distinct",
-            "approx_count_distinct",
-            "sum",
-            "sum_distinct",
-            "avg",
-            "mean",
-            "min",
-            "max",
-            "first",
-            "last",
-            "any_value",
-            "max_by",
-            "min_by",
-            "collect_list",
-            "collect_set",
-            "stddev",
-            "stddev_samp",
-            "stddev_pop",
-            "variance",
-            "var_samp",
-            "var_pop",
-            "percentile_approx",
-            "percentile",
-            "median",
-            "mode",
-            "bool_and",
-            "bool_or",
-            "every",
-            "some",
-            "count_if",
-            "corr",
-            "covar_pop",
-            "covar_samp",
-            "skewness",
-            "kurtosis",
-            "product",
-        ];
-        let mut e = e;
-        loop {
-            if let Expr::BinOp(b) = e {
-                let lit = |x: &Expr| x.is_number_literal_expr() || x.is_boolean_literal_expr();
-                let (l, r) = (
-                    self.is_aggregate_expr(&b.left),
-                    self.is_aggregate_expr(&b.right),
-                );
-                return (l || r) && (l || lit(&b.left)) && (r || lit(&b.right));
-            }
-            if let Expr::UnaryOp(u) = e {
-                e = &u.operand;
-                continue;
-            }
-            let Expr::Call(c) = e else { return false };
-            if let Expr::Attribute(a) = &*c.func
-                && matches!(a.attr.as_str(), "alias" | "cast" | "name" | "astype")
-                && self.ty_of(&a.value).is_column()
-            {
-                e = &a.value;
-                continue;
-            }
-            if AGGS.iter().any(|f| self.is_spark_function(&c.func, f)) {
-                return true;
-            }
-            return self.is_scalar_of_aggregates(c);
-        }
-    }
-
-    /// `F.to_date(F.max("d"))`, `F.round(F.avg("x"), 2)`, `F.coalesce(F.sum("x"), F.lit(0))`:
-    /// a row-wise `pyspark.sql.functions` call whose arguments are aggregates or
-    /// literals (at least one aggregate) is still one value per group. Generators
-    /// (`explode(collect_list(..))`) produce several rows and are excluded.
-    fn is_scalar_of_aggregates(&self, c: &ast::ExprCall) -> bool {
-        const GENERATORS: &[&str] = &[
-            "explode",
-            "explode_outer",
-            "posexplode",
-            "posexplode_outer",
-            "inline",
-            "inline_outer",
-            "stack",
-            "udf",
-            "pandas_udf",
-        ];
-        let Some(q) = self.qualified_name(&c.func) else {
-            return false;
-        };
-        let Some(name) = q.strip_prefix("pyspark.sql.functions.") else {
-            return false;
-        };
-        if GENERATORS.contains(&name) || name.contains('.') {
-            return false;
-        }
-        let args = c
-            .arguments
-            .args
-            .iter()
-            .chain(c.arguments.keywords.iter().map(|k| &k.value));
-        let mut any_agg = false;
-        for a in args {
-            if self.is_aggregate_expr(a) {
-                any_agg = true;
-            } else if !(a.is_literal_expr()
-                || matches!(a, Expr::Call(lc) if self.is_spark_function(&lc.func, "lit")
-                    && lc.arguments.args.iter().all(Expr::is_literal_expr)))
-            {
-                return false;
-            }
-        }
-        any_agg
     }
 
     /// Element type when iterating over `iter` (`for x in iter`).
@@ -1591,9 +1314,6 @@ fn frame_bound(model: &SemanticModel, e: &Expr) -> Option<Bound> {
     }
 }
 
-/// `GroupedData` methods that return one row per group.
-const GROUPED_AGGREGATES: &[&str] = &["agg", "count", "sum", "avg", "mean", "max", "min"];
-
 /// Whether `func` (the `.agg` attribute of a `GroupedData` call) hangs off a grouping
 /// call without keys: `df.groupBy()`, `df.groupby().pivot("c")`, `df.rollup()`.
 fn keyless_grouping(func: &Expr) -> bool {
@@ -1735,10 +1455,15 @@ mod rdd_origins {
             ("r = sc.textFile('/x')", "sc.textFile('/x')", None),
         ] {
             let (ty, f) = facts(body, needle);
+            // A list of unknown length is still driver data (the origin table; the
+            // type of a name bound to a list on one path is a list).
+            let list = ["[*rows]", "append", "load()"]
+                .iter()
+                .any(|t| body.contains(t));
             assert_eq!(ty, Ty::Rdd, "{body}");
             assert_eq!(f.bounded, rows, "{body}");
-            assert_eq!(f.local, rows.is_some(), "{body}");
-            assert_eq!(Size::of(&f).fits_driver(), rows.is_some(), "{body}");
+            assert_eq!(f.local, rows.is_some() || list, "{body}");
+            assert_eq!(Size::of(&f).fits_driver(), rows.is_some() || list, "{body}");
         }
     }
 

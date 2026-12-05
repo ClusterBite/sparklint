@@ -17,7 +17,7 @@ use super::Rule;
 use super::helpers::*;
 use super::msg::Msg;
 use super::udf_target::{
-    Factory, UdfFn, decorated_udf, is_pandas_udf, shown_name, udf_target, wrapped_fns,
+    Factory, PandasKind, UdfFn, decorated_udf, is_pandas_udf, shown_name, udf_target, wrapped_fns,
 };
 use crate::checker::Checker;
 use crate::msg;
@@ -490,62 +490,6 @@ fn decorator_callee(d: &ast::Decorator) -> &Expr {
 
 // ------------------------------------------------------------------ UDF011
 
-/// `Iterator[...]` / `Iterable[...]` annotation (also as a string).
-fn is_iterator_annotation(ch: &Checker, ann: &Expr) -> bool {
-    match ann {
-        Expr::Subscript(s) => {
-            matches!(
-                ch.model.qualified_name(&s.value).as_deref(),
-                Some(
-                    "typing.Iterator"
-                        | "typing.Iterable"
-                        | "typing.Generator"
-                        | "collections.abc.Iterator"
-                        | "collections.abc.Iterable"
-                        | "collections.abc.Generator"
-                )
-            ) || matches!(&*s.value, Expr::Name(n) if matches!(n.id.as_str(), "Iterator" | "Iterable"))
-        }
-        Expr::StringLiteral(s) => {
-            let t = s.value.to_str().trim();
-            ["Iterator[", "Iterable[", "typing.Iterator[", "Generator["]
-                .iter()
-                .any(|p| t.starts_with(p))
-        }
-        _ => false,
-    }
-}
-
-/// Whether a pandas UDF def uses the iterator form (state initialised per partition).
-fn pandas_udf_is_iterator(ch: &Checker, f: &ast::StmtFunctionDef, factory: Option<&Expr>) -> bool {
-    let ann = f
-        .parameters
-        .iter_non_variadic_params()
-        .next()
-        .and_then(|p| p.parameter.annotation.as_deref())
-        .is_some_and(|a| is_iterator_annotation(ch, a))
-        || f.returns
-            .as_deref()
-            .is_some_and(|r| is_iterator_annotation(ch, r));
-    if ann {
-        return true;
-    }
-    // Legacy `functionType=PandasUDFType.SCALAR_ITER`.
-    let Some(Expr::Call(c)) = factory else {
-        return false;
-    };
-    c.arguments
-        .args
-        .iter()
-        .chain(c.arguments.keywords.iter().map(|k| &k.value))
-        .any(|a| {
-            ch.model
-                .qualified_name(a)
-                .is_some_and(|q| q.ends_with("PandasUDFType.SCALAR_ITER"))
-                || matches!(a, Expr::Attribute(at) if at.attr.as_str() == "SCALAR_ITER")
-        })
-}
-
 #[derive(Clone, Copy)]
 enum Kind {
     SeriesUdf,
@@ -553,30 +497,6 @@ enum Kind {
     PerGroup(&'static str),
     /// A grouped-aggregate (Series -> scalar) or legacy GROUPED_MAP / GROUPED_AGG pandas UDF.
     GroupedUdf,
-}
-
-/// A pandas UDF def Spark calls once per group: a Series -> scalar type-hinted def
-/// (grouped aggregate) or a legacy `functionType=PandasUDFType.GROUPED_AGG/GROUPED_MAP`.
-fn pandas_udf_is_grouped(ch: &Checker, f: &ast::StmtFunctionDef, factory: Option<&Expr>) -> bool {
-    let scalar_return = f.returns.as_deref().is_some_and(|r| {
-        ch.model.qualified_name(r).is_some_and(|q| {
-            matches!(
-                q.as_str(),
-                "builtins.int" | "builtins.float" | "builtins.bool" | "builtins.str"
-            ) || (q.starts_with("numpy.") && q != "numpy.ndarray")
-        })
-    });
-    if scalar_return {
-        return true;
-    }
-    let Some(Expr::Call(c)) = factory else {
-        return false;
-    };
-    c.arguments
-        .args
-        .iter()
-        .chain(c.arguments.keywords.iter().map(|k| &k.value))
-        .any(|a| matches!(a, Expr::Attribute(at) if matches!(at.attr.as_str(), "GROUPED_AGG" | "GROUPED_MAP")))
 }
 
 fn report_udf011(ch: &mut Checker, hits: Vec<Hit>, kind: Kind, name: &str) {
@@ -597,26 +517,25 @@ fn report_udf011(ch: &mut Checker, hits: Vec<Hit>, kind: Kind, name: &str) {
 
 /// `@pandas_udf(...)` on a def.
 pub fn pandas_udf_decorator(ch: &mut Checker, f: &ast::StmtFunctionDef) {
-    let Some(dec) = decorated_udf(ch, f, Factory::PandasUdf).and_then(|t| t.decorator) else {
+    let Some(t) = decorated_udf(ch, f, Factory::PandasUdf) else {
         return;
     };
-    pandas_udf_def(ch, f, Some(&dec.expression));
+    let kind = t.pandas_kind(ch, Some(UdfFn::Def(f)));
+    pandas_udf_fn(ch, UdfFn::Def(f), kind, f.name.as_str());
 }
 
-fn pandas_udf_def(ch: &mut Checker, f: &ast::StmtFunctionDef, factory: Option<&Expr>) {
-    let (mode, kind) = if pandas_udf_is_iterator(ch, f, factory) {
-        (
+/// A function a pandas UDF of `kind` runs (scalar when unknown).
+fn pandas_udf_fn(ch: &mut Checker, func: UdfFn, kind: Option<PandasKind>, name: &str) {
+    let (mode, kind) = match kind {
+        Some(PandasKind::ScalarIter) => (
             Mode::InsideLoopOverFirstParam,
             Kind::IterLoop("iterator pandas_udf"),
-        )
-    } else if pandas_udf_is_grouped(ch, f, factory) {
-        (Mode::Anywhere, Kind::GroupedUdf)
-    } else {
-        (Mode::Anywhere, Kind::SeriesUdf)
+        ),
+        Some(k) if k.per_group() => (Mode::Anywhere, Kind::GroupedUdf),
+        _ => (Mode::Anywhere, Kind::SeriesUdf),
     };
-    let hits = scan(ch, UdfFn::Def(f), heavy_init, mode);
-    let name = f.name.as_str().to_string();
-    report_udf011(ch, hits, kind, &name);
+    let hits = scan(ch, func, heavy_init, mode);
+    report_udf011(ch, hits, kind, name);
 }
 
 /// `pandas_udf(fn, ...)`, `df.mapInPandas(fn, ...)`, `grouped.applyInPandas(fn, ...)`.
@@ -629,22 +548,16 @@ pub fn pandas_udf_call(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
         };
         // every function the argument may be (each binding of a name)
         for w in &ut.resolved.fns {
-            match w.func {
-                UdfFn::Def(f) => {
-                    if f.decorator_list
-                        .iter()
-                        .any(|d| is_pandas_udf(ch, decorator_callee(d)))
-                    {
-                        continue; // reported by the decorator path
-                    }
-                    pandas_udf_def(ch, f, Some(expr));
-                }
-                UdfFn::Lambda(_) => {
-                    let hits = scan(ch, w.func, heavy_init, Mode::Anywhere);
-                    let name = shown_name(Some(arg), w);
-                    report_udf011(ch, hits, Kind::SeriesUdf, &name);
-                }
+            if let UdfFn::Def(f) = w.func
+                && f.decorator_list
+                    .iter()
+                    .any(|d| is_pandas_udf(ch, decorator_callee(d)))
+            {
+                continue; // reported by the decorator path
             }
+            let kind = ut.pandas_kind(ch, Some(w.func));
+            let name = shown_name(Some(arg), w);
+            pandas_udf_fn(ch, w.func, kind, &name);
         }
         return;
     }

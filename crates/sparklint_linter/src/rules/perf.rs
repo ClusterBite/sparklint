@@ -2,7 +2,8 @@
 
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::Ranged;
-use sparklint_semantic::loop_character::Repetition;
+use sparklint_semantic::fold::{Fold, FoldStep};
+use sparklint_semantic::transform::{Cols, Narrow};
 use sparklint_semantic::{Hops, Partitioning, SqlText, Ty, call_arg};
 
 use super::Rule;
@@ -19,7 +20,10 @@ pub const RULES: &[Rule] = &[
         .stmt(prf001_stmt)
         .call(withcolumn_reduce)
         .msgs(&[PRF001_LOOP, PRF001_REDUCE]),
-    Rule::new("PRF002").stmt(prf002_stmt).msgs(&[PRF002]),
+    Rule::new("PRF002")
+        .stmt(prf002_stmt)
+        .call(column_op_reduce)
+        .msgs(&[PRF002, PRF002_REDUCE]),
     Rule::new("PRF003")
         .call(cartesian_join)
         .msgs(&[PRF003_CROSS_JOIN, PRF003_JOIN]),
@@ -46,12 +50,19 @@ const PRF001_REDUCE: Msg = Msg::new(
     "reduce",
     "functools.reduce(...withColumn...) adds one projection per element — use withColumns()/select().",
 );
+const PRF002_HELP: &str = "Build the full list first: df.withColumnsRenamed({{old: new, ...}}) (Spark >= 3.4), df.drop(*cols), or one df.select(...).";
 const PRF002: Msg = Msg::new(
     "PRF002",
     "loop",
     ".{method}() in a loop adds one plan node per iteration — batch it into one call.",
 )
-.help("Build the full list first: df.withColumnsRenamed({{old: new, ...}}) (Spark >= 3.4), df.drop(*cols), or one df.select(...).");
+.help(PRF002_HELP);
+const PRF002_REDUCE: Msg = Msg::new(
+    "PRF002",
+    "reduce",
+    "functools.reduce(...{method}...) adds one plan node per element — batch it into one call.",
+)
+.help(PRF002_HELP);
 const PRF003_HELP: &str = "Join on a key (df.join(other, \"key\", \"inner\")); for a scalar, aggregate it first so one side has one row.";
 const PRF003_CROSS_JOIN: Msg = Msg::new(
     "PRF003",
@@ -112,198 +123,115 @@ const PRF029_LOOP: Msg = Msg::new(
 .help(PRF029_HELP);
 
 fn prf001_stmt(ch: &mut Checker, stmt: &Stmt) {
-    if let Stmt::Assign(a) = stmt {
-        withcolumn_in_loop(ch, a, stmt);
+    let model = ch.model;
+    if let Some(fold) = model.loop_fold(stmt) {
+        withcolumn_in_loop(ch, &fold);
     }
 }
 
 fn prf002_stmt(ch: &mut Checker, stmt: &Stmt) {
-    if let Stmt::Assign(a) = stmt {
-        column_op_in_loop(ch, a, stmt);
+    let model = ch.model;
+    if let Some(fold) = model.loop_fold(stmt) {
+        column_op_in_loop(ch, &fold);
     }
 }
 
 // ------------------------------------------------------------------ PRF001
 
-/// `x = x.<…>.m(…)<…>` inside a loop, where `m` is one of `methods`, the receiver is
-/// a DataFrame and the new binding of `x` reaches the receiver on the next
-/// iteration (a loop-carried DataFrame). Returns the matching call closest to the
-/// root, its method and the repetition verdict of the loop repeating it.
-pub(crate) fn loop_carried_call<'a>(
-    ch: &Checker,
-    a: &'a ast::StmtAssign,
-    stmt: &Stmt,
-    methods: &[&str],
-) -> Option<(&'a Expr, &'a str, Repetition)> {
-    let [Expr::Name(target)] = a.targets.as_slice() else {
-        return None;
-    };
-    // innermost-to-root walk over the receiver chain; remember the call closest to the root
-    let mut e: &Expr = &a.value;
-    let mut hit: Option<(&Expr, &str)> = None;
-    loop {
-        if let Some((_, recv, m)) = method_call(e) {
-            if methods.contains(&m) {
-                hit = Some((e, m));
-            }
-            e = recv;
-            continue;
-        }
-        // `df.na.fill(...)`
-        if let Expr::Attribute(at) = e
-            && matches!(at.attr.as_str(), "na" | "stat")
-        {
-            e = &at.value;
-            continue;
-        }
-        break;
-    }
-    let (call, m) = hit?;
-    let Expr::Name(root) = e else { return None };
-    if root.id != target.id {
-        return None;
-    }
-    let (_, recv, _) = method_call(call)?;
-    let recv_df = ch.model.is_dataframe(recv)
-        || matches!(recv, Expr::Attribute(at) if ch.model.is_dataframe(&at.value));
-    if !recv_df {
-        return None;
-    }
-    // The loop that repeats the statement (ACT005 / IOD006 judge the same one): a
-    // retry loop that leaves right after it runs it once.
-    let inner = ch.model.repeating_loop_at(stmt.start())?;
-    // loop-carried: the previous iteration's value flows into the receiver.
-    if !inner.carried(root, stmt.start()) {
-        return None;
-    }
-    Some((call, m, inner.repetition()))
-}
-
-pub fn withcolumn_in_loop(ch: &mut Checker, a: &ast::StmtAssign, stmt: &Stmt) {
-    let Some((wc, _, rep)) = loop_carried_call(ch, a, stmt, &["withColumn"]) else {
+/// `x = x.<…>.withColumn(…)<…>` repeated per item of a loop (the fold reading,
+/// [`sparklint_semantic::fold`]): the step closest to the root decides.
+pub fn withcolumn_in_loop(ch: &mut Checker, fold: &Fold) {
+    let Some(wc) = fold.steps.iter().find(|s| s.method == "withColumn") else {
         return;
     };
+    if !wc.on_frame {
+        return;
+    }
+    let rep = fold.repetition;
     // One finding per loop (cylint parity): the fix is a single rewrite anyway.
     if !ch.state.prf001_loops.insert(rep.range) {
         return;
     }
-    let [Expr::Name(target)] = a.targets.as_slice() else {
-        return;
-    };
     // A few iterations of a literal / constant iterable (the shared loop verdict).
     let small = rep.small(ch.settings.driver_loop_small_max as usize);
-    let mut d = msg!(PRF001_LOOP, method_range(wc)).with_site(rep.range);
+    let mut d = msg!(PRF001_LOOP, method_range(wc.expr)).with_site(rep.range);
     if small {
         d = d.with_severity(Severity::Info);
     }
-    if let Some(fix) = withcolumns_fix(ch, a, stmt, target) {
+    if let Some(fix) = withcolumns_fix(ch, fold) {
         d = d.with_fix(fix);
     }
     ch.report(d);
 }
 
-fn withcolumns_fix(
-    ch: &Checker,
-    a: &ast::StmtAssign,
-    stmt: &Stmt,
-    target: &ast::ExprName,
-) -> Option<Fix> {
+fn withcolumns_fix(ch: &Checker, fold: &Fold) -> Option<Fix> {
     if ch.settings.spark_version < (3, 3) {
         return None;
     }
-    let Some(Stmt::For(f)) = ch.parent_stmt_of_current() else {
-        return None;
-    };
-    if f.body.len() != 1 || f.body[0].range() != stmt.range() || !f.orelse.is_empty() || f.is_async
-    {
-        return None;
-    }
-    let (c, recv, m) = method_call(&a.value)?;
-    if m != "withColumn" || c.arguments.args.len() != 2 || !c.arguments.keywords.is_empty() {
-        return None;
-    }
-    let Expr::Name(r) = recv else { return None };
-    if r.id != target.id {
+    let rw = fold.loop_rewrite()?;
+    let c = rw.call;
+    if rw.method != "withColumn" || c.arguments.args.len() != 2 {
         return None;
     }
     let key = ch.slice(c.arguments.args[0].range());
     let val = ch.slice(c.arguments.args[1].range());
-    let tgt = ch.slice(f.target.range());
-    let iter = ch.slice(f.iter.range());
+    let tgt = ch.slice(rw.for_stmt.target.range());
+    let iter = ch.slice(rw.for_stmt.iter.range());
     if !one_line(&[key, val, tgt, iter]) {
         return None;
     }
-    let name = target.id.as_str();
+    let name = rw.target.id.as_str();
     let text = format!("{name} = {name}.withColumns({{{key}: {val} for {tgt} in {iter}}})");
     Some(Fix::unsafe_(
         "Rewrite the loop as a single withColumns()",
-        vec![Edit::replace(f.range, text)],
+        vec![Edit::replace(rw.for_stmt.range, text)],
     ))
 }
 
 // ------------------------------------------------------------------ PRF002
 
-const LOOP_COLUMN_OPS: &[&str] = &[
-    "withColumnRenamed",
-    "withColumnsRenamed",
-    "withColumns",
-    "drop",
-    "select",
-    "selectExpr",
-    "toDF",
-    "fill",
-    "replace",
-];
+/// The step rebuilds the frame's columns or values for one item where one call
+/// could take them all (PRF002): a projection that changes the columns (the
+/// transformation row's `Narrow::Project` minus the receiver-keeping `alias`;
+/// `withColumn` is PRF001's), a fill (`fillna` / `na.fill`, `replace`) or a null
+/// drop (`dropna` / `na.drop`, batched with `subset=`).
+fn column_op(s: &FoldStep) -> bool {
+    let Some(r) = s.row else { return false };
+    s.on_frame
+        && match r.narrow {
+            Some(Narrow::Project) => r.cols != Cols::Keep && r.method != "withColumn",
+            Some(Narrow::Fill) => true,
+            Some(Narrow::Filter) => r.method == "dropna",
+            _ => false,
+        }
+}
 
-pub fn column_op_in_loop(ch: &mut Checker, a: &ast::StmtAssign, stmt: &Stmt) {
-    let Some((call, m, rep)) = loop_carried_call(ch, a, stmt, LOOP_COLUMN_OPS) else {
+pub fn column_op_in_loop(ch: &mut Checker, fold: &Fold) {
+    let Some(step) = fold.steps.iter().find(|s| column_op(s)) else {
         return;
     };
-    // `fill`/`replace` only through `df.na`.
-    if matches!(m, "fill" | "replace")
-        && !matches!(method_call(call), Some((_, Expr::Attribute(at), _)) if at.attr.as_str() == "na")
-    {
-        return;
-    }
+    let rep = fold.repetition;
     if !ch.state.prf002_loops.insert(rep.range) {
         return;
     }
-    let [Expr::Name(target)] = a.targets.as_slice() else {
-        return;
-    };
-    let mut d = msg!(PRF002, method_range(call), method = m).with_site(rep.range);
+    let m = step.method;
+    let mut d = msg!(PRF002, method_range(step.expr), method = m).with_site(rep.range);
     if rep.small(ch.settings.driver_loop_small_max as usize) {
         d = d.with_severity(Severity::Info);
     }
-    if let Some(fix) = column_op_fix(ch, a, stmt, target, m) {
+    if let Some(fix) = column_op_fix(ch, fold) {
         d = d.with_fix(fix);
     }
     ch.report(d);
 }
 
-fn column_op_fix(
-    ch: &Checker,
-    a: &ast::StmtAssign,
-    stmt: &Stmt,
-    target: &ast::ExprName,
-    m: &str,
-) -> Option<Fix> {
-    let Some(Stmt::For(f)) = ch.parent_stmt_of_current() else {
-        return None;
-    };
-    if f.body.len() != 1 || f.body[0].range() != stmt.range() || !f.orelse.is_empty() || f.is_async
-    {
-        return None;
-    }
-    let (c, recv, _) = method_call(&a.value)?;
-    let Expr::Name(r) = recv else { return None };
-    if r.id != target.id || !c.arguments.keywords.is_empty() {
-        return None;
-    }
-    let name = target.id.as_str();
+fn column_op_fix(ch: &Checker, fold: &Fold) -> Option<Fix> {
+    let rw = fold.loop_rewrite()?;
+    let (f, m) = (rw.for_stmt, rw.method);
+    let name = rw.target.id.as_str();
     let tgt = ch.slice(f.target.range());
     let iter = ch.slice(f.iter.range());
-    let text = match (m, c.arguments.args.as_slice()) {
+    let text = match (m, rw.call.arguments.args.as_slice()) {
         ("withColumnRenamed", [old, new]) if ch.settings.spark_version >= (3, 4) => {
             let (o, n) = (ch.slice(old.range()), ch.slice(new.range()));
             if !one_line(&[o, n]) {
@@ -327,35 +255,47 @@ fn column_op_fix(
 
 /// `functools.reduce(lambda d, c: d.withColumn(...), cols, df)`.
 pub fn withcolumn_reduce(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
-    if ch.model.qualified_name(&c.func).as_deref() != Some("functools.reduce") {
-        return;
-    }
-    let Some(Expr::Lambda(l)) = c.arguments.args.first() else {
+    let model = ch.model;
+    let Some(fold) = model.reduce_fold(c) else {
         return;
     };
-    let Some(params) = &l.parameters else { return };
-    let Some(acc) = params.iter_non_variadic_params().next() else {
-        return;
-    };
-    let mut e: &Expr = &l.body;
-    let mut has_wc = false;
-    while let Some((_, recv, m)) = method_call(e) {
-        has_wc |= m == "withColumn";
-        e = recv;
-    }
-    let Expr::Name(root) = e else { return };
-    if !has_wc || root.id.as_str() != acc.parameter.name.as_str() {
-        return;
-    }
-    if !c
-        .arguments
-        .args
-        .get(2)
-        .is_some_and(|init| ch.model.is_dataframe(init))
+    if !fold
+        .steps
+        .iter()
+        .any(|s| s.method == "withColumn" && s.on_frame)
     {
         return;
     }
-    ch.report(msg!(PRF001_REDUCE, expr.range()));
+    // Site = the reduce call (PRF002 on the same fold loses to it), severity by its
+    // items like the loop.
+    let mut d = msg!(PRF001_REDUCE, expr.range()).with_site(fold.range);
+    if fold
+        .repetition
+        .small(ch.settings.driver_loop_small_max as usize)
+    {
+        d = d.with_severity(Severity::Info);
+    }
+    ch.report(d);
+}
+
+/// `functools.reduce(lambda d, c: d.withColumnRenamed(c, ..), cols, df)`,
+/// `functools.reduce(DataFrame.drop, cols, df)`: the PRF002 loop in another shape.
+pub fn column_op_reduce(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
+    let model = ch.model;
+    let Some(fold) = model.reduce_fold(c) else {
+        return;
+    };
+    let Some(step) = fold.steps.iter().find(|s| column_op(s)) else {
+        return;
+    };
+    let mut d = msg!(PRF002_REDUCE, expr.range(), method = step.method).with_site(fold.range);
+    if fold
+        .repetition
+        .small(ch.settings.driver_loop_small_max as usize)
+    {
+        d = d.with_severity(Severity::Info);
+    }
+    ch.report(d);
 }
 
 // ------------------------------------------------------------------ PRF003

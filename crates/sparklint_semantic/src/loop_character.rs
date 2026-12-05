@@ -23,7 +23,7 @@
 //! which loops and parameters an expression is computed from (constant = neither).
 
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Expr, Stmt};
+use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::call_run::{Returns, RunKind, run_of_ty};
@@ -44,6 +44,8 @@ pub struct LoopNode<'a> {
     pub(crate) test: Option<&'a Expr>,
     /// The loop body (empty for comprehensions).
     pub(crate) body: &'a [Stmt],
+    /// The `for` statement itself (`None` for `while` loops and comprehensions).
+    pub(crate) for_stmt: Option<&'a ast::StmtFor>,
 }
 
 /// What a loop iterates over.
@@ -588,21 +590,7 @@ impl<'m, 'a> LoopCharacter<'m, 'a> {
                 interval: false,
             };
         };
-        let kind = Classify { model: self.model }.iter(it, 0);
-        // How many items: the one count in `values` (only a literal iterable has one).
-        let len = match kind {
-            IterKind::Literal => self
-                .model
-                .item_count(it, Hops::DEFAULT)
-                .at_most()
-                .map(|n| n as usize),
-            _ => None,
-        };
-        Iterable {
-            kind,
-            len,
-            interval: interval_target(target) || interval_named(it),
-        }
+        iterable_over(self.model, it, Some(target))
     }
 
     /// How often the loop repeats: its iterable, the [`Iterations`] verdict and the
@@ -610,14 +598,6 @@ impl<'m, 'a> LoopCharacter<'m, 'a> {
     pub fn repetition(&self) -> Repetition {
         let iterable = self.iterable();
         let iter = self.node.and_then(|n| n.iter);
-        let iterations = match (iterable.kind, iterable.len) {
-            (IterKind::Literal, Some(n)) if iter.and_then(written_len) == Some(n) => {
-                Iterations::Literal(n)
-            }
-            (IterKind::Literal, Some(n)) => Iterations::Constant(n),
-            _ if iterable.unbounded() => Iterations::Unbounded,
-            _ => Iterations::Unknown,
-        };
         let range = self.info.range;
         let header = match (self.info.kind, iter, self.node.and_then(|n| n.test)) {
             (LoopKind::For, Some(it), _) => TextRange::new(range.start(), it.end()),
@@ -628,8 +608,60 @@ impl<'m, 'a> LoopCharacter<'m, 'a> {
             range,
             header,
             iterable,
-            iterations,
+            iterations: iterations_of(&iterable, iter),
         }
+    }
+
+    /// The `for` statement of this loop (`None` for `while` loops and comprehensions).
+    pub fn for_stmt(&self) -> Option<&'a ast::StmtFor> {
+        self.node.and_then(|n| n.for_stmt)
+    }
+}
+
+impl SemanticModel<'_> {
+    /// How often code repeated once per item of `items` runs when no loop statement
+    /// walks them (`functools.reduce(f, items, init)`): the same iterable verdict
+    /// as a `for` loop over `items`, reported over `range` (the whole call; the
+    /// header ends at the iterable).
+    pub fn repetition_over(&self, items: &Expr, range: TextRange) -> Repetition {
+        let iterable = iterable_over(self, items, None);
+        Repetition {
+            range,
+            header: TextRange::new(range.start(), items.end().max(range.start())),
+            iterable,
+            iterations: iterations_of(&iterable, Some(items)),
+        }
+    }
+}
+
+/// The iterable verdict for `it`, walked by the loop target `target` (`None`: no
+/// target to read, as in a `reduce`).
+fn iterable_over(model: &SemanticModel, it: &Expr, target: Option<&Expr>) -> Iterable {
+    let kind = Classify { model }.iter(it, 0);
+    // How many items: the one count in `values` (only a literal iterable has one).
+    let len = match kind {
+        IterKind::Literal => model
+            .item_count(it, Hops::DEFAULT)
+            .at_most()
+            .map(|n| n as usize),
+        _ => None,
+    };
+    Iterable {
+        kind,
+        len,
+        interval: target.is_some_and(interval_target) || interval_named(it),
+    }
+}
+
+/// The [`Iterations`] verdict of an iterable (`iter` = its expression).
+fn iterations_of(iterable: &Iterable, iter: Option<&Expr>) -> Iterations {
+    match (iterable.kind, iterable.len) {
+        (IterKind::Literal, Some(n)) if iter.and_then(written_len) == Some(n) => {
+            Iterations::Literal(n)
+        }
+        (IterKind::Literal, Some(n)) => Iterations::Constant(n),
+        _ if iterable.unbounded() => Iterations::Unbounded,
+        _ => Iterations::Unknown,
     }
 }
 
@@ -797,7 +829,11 @@ impl Classify<'_, '_> {
                     r.kind == RunKind::DriverPull
                         && matches!(
                             r.returns,
-                            Returns::Rows | Returns::RowIter | Returns::Map | Returns::LocalFrame
+                            Returns::Rows
+                                | Returns::RowIter
+                                | Returns::Map
+                                | Returns::LocalFrame
+                                | Returns::Values
                         )
                 })
             {

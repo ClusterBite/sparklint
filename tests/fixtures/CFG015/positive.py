@@ -19,6 +19,8 @@ session = (
 )
 session2 = SparkSession.builder.config(map={"spark.databricks.optimizer.dynamicFilePruning": "false"}).getOrCreate()  # expect: CFG015
 conf = SparkConf().set("spark.sql.optimizer.dynamicPartitionPruning.enabled", "false")  # expect: CFG015
+spark.conf.set("spark.sql.exchange.reuse", "false")  # expect: CFG015 ~"turns off exchange reuse"
+spark.sql("SET spark.sql.exchange.reuse = false")  # expect: CFG015 ~"self-join"
 
 
 def compare_plans(spark: SparkSession, q):

@@ -1,5 +1,5 @@
 //! "What does this transformation do to the plan?" — the ONE table of lazy DataFrame
-//! steps, the transformation counterpart of [`crate::call_run`].
+//! and RDD steps, the transformation counterpart of [`crate::call_run`].
 //!
 //! A row says, for one (receiver, method) pair, whether the step shuffles (and which
 //! arguments are its keys), combines its DataFrame argument into the result, runs
@@ -25,9 +25,11 @@
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr};
 
+use crate::chain::{Budget, Unknown, Walk};
 use crate::facts::PartitionKeys;
 use crate::infer::call_arg;
 use crate::model::SemanticModel;
+use crate::reader;
 use crate::spark_call::SparkCall;
 use crate::types::Ty;
 use crate::udf_refs::UdfRefs;
@@ -59,10 +61,14 @@ pub enum Keys {
     AllColumns,
     /// The keys of the `groupBy` the grouped data came from.
     Grouping,
+    /// Computed per row by Python, not an argument expression: the key of each
+    /// `(key, value)` pair (`rdd.reduceByKey(f)`, RDD `join`, `partitionBy(n)`) or a key
+    /// function's result (`rdd.groupBy(f)`, `sortBy(f)`).
+    Computed,
     /// The `partitionBy` of the window specification (`F.x().over(w)`): the oracle's
     /// window keys fact of the `window` argument.
     Window,
-    /// No keys (a keyless aggregate).
+    /// No keys: a keyless aggregate, an RDD `repartition(n)` (round robin).
     None,
 }
 
@@ -77,8 +83,8 @@ impl Shuffle {
     /// The key argument expressions of `call` (empty when the keys are not arguments or
     /// absent). For [`Keys::Window`] (`call` = the `over(w)` call) the arguments of the
     /// `partitionBy` that keyed `w` on every path (empty when unpartitioned or unknown).
-    /// `None` for [`Keys::Grouping`] / [`Keys::None`]: the keys are elsewhere or there
-    /// are none.
+    /// `None` for [`Keys::Grouping`] / [`Keys::Computed`] / [`Keys::None`]: the keys are
+    /// elsewhere, not expressions, or there are none.
     pub fn key_args<'a, 'e>(
         &self,
         model: &SemanticModel<'a>,
@@ -100,7 +106,7 @@ impl Shuffle {
                 Some(WindowKeys::Keys(k)) => k.iter().collect(),
                 _ => Vec::new(),
             },
-            Keys::Grouping | Keys::None => return None,
+            Keys::Grouping | Keys::Computed | Keys::None => return None,
         })
     }
 }
@@ -114,6 +120,8 @@ pub enum Combine {
     Union,
     /// `intersect` / `intersectAll` / `subtract` / `exceptAll` (rows of the receiver).
     SetOp,
+    /// `rdd.zip(other)`: pairs the items at the same position (no shuffle).
+    Zip,
 }
 
 /// What a caching step keeps.
@@ -165,6 +173,8 @@ pub enum Rows {
     Aggregate,
     /// `describe()` / `summary()`: a few statistics rows.
     Describe,
+    /// The second item of each `(key, value)` pair: `rdd.values()`.
+    Values,
 }
 
 /// Which columns, in which order, the result has.
@@ -212,6 +222,10 @@ pub struct Transform {
     pub rows: Rows,
     pub cols: Cols,
     pub commutes: Commutes,
+    /// The result has the receiver's partition count: every narrow step, and the
+    /// per-partition steps that are not [`Narrow`] (`sample`, `mapInPandas`,
+    /// `checkpoint`, `withWatermark`, ..).
+    pub keeps_count: bool,
 }
 
 impl Transform {
@@ -242,6 +256,12 @@ impl Transform {
         )
     }
 
+    /// The result has the receiver's number of partitions (rows may move or go, but no
+    /// partition is merged or split): what a partition count set below it reaches.
+    pub fn keeps_partition_count(&self) -> bool {
+        self.keeps_count
+    }
+
     /// A shuffle that only moves or orders the rows (`repartition`, `orderBy`): every
     /// row and column kept, nothing derived.
     pub fn reshapes_only(&self) -> bool {
@@ -261,7 +281,7 @@ impl Transform {
     }
 
     /// The result keeps only the columns the arguments name (`select`, `selectExpr`,
-    /// `agg`, `groupBy`): a `*` upstream is pruned there.
+    /// `agg`, `groupBy`, a grouped aggregate): a `*` upstream is pruned there.
     pub fn prunes_columns(&self) -> bool {
         matches!(self.cols, Cols::Select | Cols::Named)
     }
@@ -324,6 +344,7 @@ const fn t(recv: Ty, method: &'static str) -> Transform {
         rows: Rows::Other,
         cols: Cols::Change,
         commutes: Commutes::Never,
+        keeps_count: false,
     }
 }
 
@@ -348,8 +369,15 @@ impl Transform {
         self.effect = Some(e);
         self
     }
+    /// A narrow step (keeps the partition count too).
     const fn narrow(mut self, n: Narrow) -> Self {
         self.narrow = Some(n);
+        self.keeps_count = true;
+        self
+    }
+    /// Keeps the receiver's partition count without being [`Narrow`].
+    const fn keeps_count(mut self) -> Self {
+        self.keeps_count = true;
         self
     }
     const fn rows(mut self, r: Rows) -> Self {
@@ -372,14 +400,15 @@ impl Transform {
 
 const DF: Ty = Ty::DataFrame;
 const GD: Ty = Ty::GroupedData;
+const RDD: Ty = Ty::Rdd;
 
 use Commutes::{Always, NoArgs};
 const HASH: Part = Part::Hash;
 const RANGE: Part = Part::Range;
 const SINGLE: Part = Part::Single;
 
-/// Every DataFrame / GroupedData transformation the rules and the project analysis
-/// distinguish: (receiver, method) → what it does to the plan.
+/// Every DataFrame / GroupedData / RDD transformation the rules, the oracle and the
+/// project analysis distinguish: (receiver, method) → what it does to the plan.
 pub const ROWS: &[Transform] = &[
     // ---- joins and set operations
     t(DF, "join")
@@ -443,13 +472,17 @@ pub const ROWS: &[Transform] = &[
     t(DF, "describe").rows(Rows::Describe),
     t(DF, "summary").rows(Rows::Describe),
     // Every GroupedData method runs the grouping's shuffle.
-    t(GD, "agg").shuffle(HASH, Keys::Grouping),
-    t(GD, "avg").shuffle(HASH, Keys::Grouping),
-    t(GD, "count").shuffle(HASH, Keys::Grouping),
-    t(GD, "max").shuffle(HASH, Keys::Grouping),
-    t(GD, "mean").shuffle(HASH, Keys::Grouping),
-    t(GD, "min").shuffle(HASH, Keys::Grouping),
-    t(GD, "sum").shuffle(HASH, Keys::Grouping),
+    t(GD, "agg").shuffle(HASH, Keys::Grouping).cols(Cols::Named),
+    t(GD, "avg").shuffle(HASH, Keys::Grouping).cols(Cols::Named),
+    t(GD, "count")
+        .shuffle(HASH, Keys::Grouping)
+        .cols(Cols::Named),
+    t(GD, "max").shuffle(HASH, Keys::Grouping).cols(Cols::Named),
+    t(GD, "mean")
+        .shuffle(HASH, Keys::Grouping)
+        .cols(Cols::Named),
+    t(GD, "min").shuffle(HASH, Keys::Grouping).cols(Cols::Named),
+    t(GD, "sum").shuffle(HASH, Keys::Grouping).cols(Cols::Named),
     t(GD, "pivot").shuffle(HASH, Keys::Grouping),
     t(GD, "apply").shuffle(HASH, Keys::Grouping).python(),
     t(GD, "applyInPandas")
@@ -489,8 +522,8 @@ pub const ROWS: &[Transform] = &[
     t(DF, "coalesce").keep().commutes(Always),
     t(DF, "hint").narrow(Narrow::Mark).keep().commutes(Always),
     // ---- opaque Python
-    t(DF, "mapInPandas").python(),
-    t(DF, "mapInArrow").python(),
+    t(DF, "mapInPandas").python().keeps_count(),
+    t(DF, "mapInArrow").python().keeps_count(),
     // ---- caching
     t(DF, "cache")
         .cache(Cache::Memory)
@@ -504,11 +537,16 @@ pub const ROWS: &[Transform] = &[
         .commutes(Always),
     t(DF, "checkpoint")
         .cache(Cache::Checkpoint { local: false })
-        .keep(),
+        .keep()
+        .keeps_count(),
     t(DF, "localCheckpoint")
         .cache(Cache::Checkpoint { local: true })
-        .keep(),
-    t(DF, "unpersist").effect(Effect::Unpersist).keep(),
+        .keep()
+        .keeps_count(),
+    t(DF, "unpersist")
+        .effect(Effect::Unpersist)
+        .keep()
+        .keeps_count(),
     // ---- side effects (the result is not a plan step)
     t(DF, "createOrReplaceTempView").effect(Effect::View),
     t(DF, "createTempView").effect(Effect::View),
@@ -549,11 +587,107 @@ pub const ROWS: &[Transform] = &[
     t(DF, "replace").narrow(Narrow::Fill).keep(),
     // ---- row-count steps
     t(DF, "limit").rows(Rows::Limit).keep(),
-    t(DF, "sample").rows(Rows::Reduce).keep(),
-    t(DF, "sampleBy").rows(Rows::Reduce).keep(),
-    t(DF, "withWatermark").keep(),
+    t(DF, "sample").rows(Rows::Reduce).keep().keeps_count(),
+    t(DF, "sampleBy").rows(Rows::Reduce).keep().keeps_count(),
+    t(DF, "withWatermark").keep().keeps_count(),
     // ---- column steps
     WINDOW,
+    // ---- RDD steps. Their functions run in Python workers; a pair RDD's key is
+    // computed per row ([`Keys::Computed`]).
+    t(RDD, "map").narrow(Narrow::Project).python(),
+    t(RDD, "mapValues").narrow(Narrow::Project).python(),
+    t(RDD, "keyBy").narrow(Narrow::Project).python(),
+    t(RDD, "keys").narrow(Narrow::Project),
+    t(RDD, "values").narrow(Narrow::Project).rows(Rows::Values),
+    t(RDD, "flatMap").python().keeps_count(),
+    t(RDD, "flatMapValues").python().keeps_count(),
+    t(RDD, "mapPartitions").python().keeps_count(),
+    t(RDD, "mapPartitionsWithIndex").python().keeps_count(),
+    t(RDD, "filter")
+        .narrow(Narrow::Filter)
+        .python()
+        .rows(Rows::Reduce)
+        .keep(),
+    t(RDD, "distinct")
+        .shuffle(HASH, Keys::AllColumns)
+        .rows(Rows::Reduce)
+        .keep(),
+    t(RDD, "sample").rows(Rows::Reduce).keep().keeps_count(),
+    t(RDD, "sampleByKey")
+        .rows(Rows::Reduce)
+        .keep()
+        .keeps_count(),
+    t(RDD, "subtract")
+        .shuffle(HASH, Keys::AllColumns)
+        .combine(Combine::SetOp)
+        .rows(Rows::Reduce)
+        .keep(),
+    t(RDD, "subtractByKey")
+        .shuffle(HASH, Keys::Computed)
+        .combine(Combine::SetOp)
+        .rows(Rows::Reduce)
+        .keep(),
+    t(RDD, "intersection")
+        .shuffle(HASH, Keys::AllColumns)
+        .combine(Combine::SetOp)
+        .rows(Rows::Reduce)
+        .keep(),
+    t(RDD, "groupByKey").shuffle(HASH, Keys::Computed),
+    t(RDD, "reduceByKey").shuffle(HASH, Keys::Computed).python(),
+    t(RDD, "foldByKey").shuffle(HASH, Keys::Computed).python(),
+    t(RDD, "aggregateByKey")
+        .shuffle(HASH, Keys::Computed)
+        .python(),
+    t(RDD, "combineByKey")
+        .shuffle(HASH, Keys::Computed)
+        .python(),
+    t(RDD, "groupBy").shuffle(HASH, Keys::Computed).python(),
+    t(RDD, "cogroup")
+        .shuffle(HASH, Keys::Computed)
+        .combine(Combine::Join),
+    t(RDD, "groupWith")
+        .shuffle(HASH, Keys::Computed)
+        .combine(Combine::Join),
+    t(RDD, "union").combine(Combine::Union).keep(),
+    t(RDD, "join")
+        .shuffle(HASH, Keys::Computed)
+        .combine(Combine::Join),
+    t(RDD, "leftOuterJoin")
+        .shuffle(HASH, Keys::Computed)
+        .combine(Combine::Join),
+    t(RDD, "rightOuterJoin")
+        .shuffle(HASH, Keys::Computed)
+        .combine(Combine::Join),
+    t(RDD, "fullOuterJoin")
+        .shuffle(HASH, Keys::Computed)
+        .combine(Combine::Join),
+    t(RDD, "cartesian").combine(Combine::Join),
+    t(RDD, "zip").combine(Combine::Zip),
+    t(RDD, "sortBy")
+        .shuffle(RANGE, Keys::Computed)
+        .python()
+        .keep(),
+    t(RDD, "sortByKey").shuffle(RANGE, Keys::Computed).keep(),
+    t(RDD, "repartition").shuffle(HASH, Keys::None).keep(),
+    t(RDD, "partitionBy").shuffle(HASH, Keys::Computed).keep(),
+    t(RDD, "repartitionAndSortWithinPartitions")
+        .shuffle(HASH, Keys::Computed)
+        .keep(),
+    t(RDD, "coalesce").keep(),
+    t(RDD, "cache")
+        .cache(Cache::Memory)
+        .narrow(Narrow::Mark)
+        .keep(),
+    t(RDD, "persist")
+        .cache(Cache::Memory)
+        .narrow(Narrow::Mark)
+        .keep(),
+    t(RDD, "unpersist")
+        .effect(Effect::Unpersist)
+        .keep()
+        .keeps_count(),
+    t(RDD, "setName").narrow(Narrow::Mark).keep(),
+    t(RDD, "withResources").narrow(Narrow::Mark).keep(),
 ];
 
 /// The window shuffle of `F.x().over(w)`: hash-partitioned by the spec's
@@ -575,13 +709,65 @@ pub fn of_call(sc: &SparkCall) -> Option<&'static Transform> {
     row(sc.class(), sc.method)
 }
 
-/// Reader formats whose scan parses text or goes through a remote database
-/// (`csv`, `json`, `jdbc`, `xml`): costly enough to count as expensive lineage.
-pub const COSTLY_FORMATS: &[&str] = &["csv", "json", "jdbc", "xml"];
+// ------------------------------------------------------------------- frame use
 
-/// Whether a reader format (any case) is one of [`COSTLY_FORMATS`].
-pub fn costly_format(format: &str) -> bool {
-    COSTLY_FORMATS.contains(&format.to_ascii_lowercase().as_str())
+/// What reading `df.<attr>` (an attribute or a method of a DataFrame) does with the
+/// frame's rows: [`frame_use`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FrameUse {
+    /// Reads only what the analysed plan or the cache manager knows (`schema`,
+    /// `columns`, `dtypes`, `isStreaming`, `storageLevel`, `is_cached`): no job, no
+    /// rows.
+    Metadata,
+    /// A side effect of the table's [`Effect`] rows: a temp view registration
+    /// (`createOrReplaceTempView`, `registerTempTable`, ..: the frame is read later by
+    /// SQL), printing the schema or plan (`printSchema`, `explain`: no job), or
+    /// `unpersist()`.
+    Effect(Effect),
+    /// `cache()` / `persist()`: marks the frame for caching, lazily (no job).
+    Mark,
+    /// Anything else: an action, a transformation whose result is used, an unknown
+    /// attribute.
+    Consumes,
+}
+
+impl FrameUse {
+    /// No job reads the frame's rows here and the frame is not handed on (metadata,
+    /// printing the schema or plan, cache marks, `unpersist`). A temp view is handed on.
+    pub fn reads_no_rows(self) -> bool {
+        !matches!(self, FrameUse::Consumes | FrameUse::Effect(Effect::View))
+    }
+
+    /// Only the frame's schema / plan / cache status is asked for (metadata or printing
+    /// it): a frame used this way is only probed.
+    pub fn metadata_only(self) -> bool {
+        matches!(self, FrameUse::Metadata | FrameUse::Effect(Effect::Print))
+    }
+}
+
+/// DataFrame attributes answered from the analysed plan or the cache manager.
+const FRAME_METADATA: &[&str] = &[
+    "schema",
+    "columns",
+    "dtypes",
+    "isStreaming",
+    "storageLevel",
+    "is_cached",
+];
+
+/// What `df.<attr>` does with a DataFrame's rows (`attr` = an attribute or a method
+/// name; a method is judged by its row in the table).
+pub fn frame_use(attr: &str) -> FrameUse {
+    if FRAME_METADATA.contains(&attr) {
+        return FrameUse::Metadata;
+    }
+    match frame_row(attr) {
+        Some(r) if r.cache == Some(Cache::Memory) => FrameUse::Mark,
+        Some(Transform {
+            effect: Some(e), ..
+        }) => FrameUse::Effect(*e),
+        _ => FrameUse::Consumes,
+    }
 }
 
 // ------------------------------------------------------------------- window keys
@@ -663,7 +849,9 @@ pub enum Cost {
     /// `spark.sql(..)` whose text joins, aggregates, sorts or windows
     /// ([`crate::SqlText::is_expensive`]).
     Sql,
-    /// A reader in a [`COSTLY_FORMATS`] format (`read.csv(..)`, `format("jdbc")`).
+    /// A reader step naming a costly format ([`reader::step_format`],
+    /// [`reader::Format::costly`]): `read.csv(..)`, `format("jdbc")`,
+    /// `format(source="json")`, `load(p, format="csv")`.
     CostlyRead,
     /// A Python UDF in the arguments.
     Udf,
@@ -689,13 +877,7 @@ pub fn call_cost(
         return Some(Cost::Sql);
     }
     if recv == Ty::DataFrameReader
-        && (COSTLY_FORMATS.contains(&m)
-            || (m == "format"
-                && c.arguments
-                    .args
-                    .first()
-                    .and_then(|a| model.const_str(a))
-                    .is_some_and(costly_format)))
+        && reader::step_format(model, recv, m, c).is_some_and(|f| reader::costly_format(&f))
     {
         return Some(Cost::CostlyRead);
     }
@@ -711,38 +893,28 @@ impl<'a> SemanticModel<'a> {
     /// binding of the names it is built from, on the shared name budget
     /// ([`Hops::DEFAULT`]).
     pub fn upstream_expensive(&self, e: &Expr) -> bool {
-        self.upstream_expensive_hops(e, Hops::DEFAULT)
-    }
-
-    fn upstream_expensive_hops(&self, e: &Expr, h: Hops) -> bool {
-        let mut cur = e;
-        loop {
-            match cur {
-                Expr::Call(c) if matches!(&*c.func, Expr::Attribute(_)) => {
-                    let Expr::Attribute(a) = &*c.func else {
-                        unreachable!()
-                    };
-                    let recv = &*a.value;
-                    let rt = self.ty_of(recv).ty;
-                    if call_cost(self, rt, a.attr.as_str(), c, cur).is_some() {
-                        return true;
-                    }
-                    cur = recv;
-                }
-                Expr::Attribute(a) => cur = &a.value,
-                Expr::Subscript(s) => cur = &s.value,
-                Expr::Name(_) => {
-                    let Some((reached, h)) = self.hop(cur, h) else {
-                        return false;
-                    };
-                    return reached
-                        .iter()
-                        .filter_map(|r| r.value)
-                        .any(|v| self.upstream_expensive_hops(v, h));
-                }
-                _ => return false,
-            }
-        }
+        let walk = Walk {
+            budget: Budget::Hops(Hops::DEFAULT),
+            if_arms: false,
+            unknown: Unknown::Skip,
+        };
+        self.chain(e, walk, &mut |s| match s {
+            Expr::Call(c) => match &*c.func {
+                Expr::Attribute(a) => Some(&*a.value),
+                _ => None,
+            },
+            Expr::Attribute(a) => Some(&*a.value),
+            Expr::Subscript(x) => Some(&*x.value),
+            _ => None,
+        })
+        .any_step(&mut |s| {
+            let Expr::Call(c) = s else { return false };
+            let Expr::Attribute(a) = &*c.func else {
+                return false;
+            };
+            let rt = self.ty_of(&a.value).ty;
+            call_cost(self, rt, a.attr.as_str(), c, s).is_some()
+        })
     }
 }
 
@@ -783,6 +955,7 @@ mod tests {
                 Combine::Join => 'j',
                 Combine::Union => 'u',
                 Combine::SetOp => 's',
+                Combine::Zip => 'z',
             });
         }
         if r.python {
@@ -820,6 +993,7 @@ mod tests {
             Rows::Limit => s.push_str("Rl"),
             Rows::Aggregate => s.push_str("Ra"),
             Rows::Describe => s.push_str("Rd"),
+            Rows::Values => s.push_str("Rv"),
         }
         s.push(match r.cols {
             Cols::Keep => 'k',
@@ -835,6 +1009,73 @@ mod tests {
             Commutes::NoArgs => s.push('0'),
         }
         s
+    }
+
+    /// `df.<attr>` → what the use does with the frame's rows.
+    #[test]
+    fn frame_uses() {
+        use FrameUse::*;
+        let cases: &[(&str, FrameUse, bool, bool)] = &[
+            // (attr, use, reads_no_rows, metadata_only)
+            ("schema", Metadata, true, true),
+            ("columns", Metadata, true, true),
+            ("dtypes", Metadata, true, true),
+            ("isStreaming", Metadata, true, true),
+            ("storageLevel", Metadata, true, true),
+            ("is_cached", Metadata, true, true),
+            ("printSchema", Effect(super::Effect::Print), true, true),
+            ("explain", Effect(super::Effect::Print), true, true),
+            ("unpersist", Effect(super::Effect::Unpersist), true, false),
+            ("cache", Mark, true, false),
+            ("persist", Mark, true, false),
+            (
+                "createOrReplaceTempView",
+                Effect(super::Effect::View),
+                false,
+                false,
+            ),
+            ("createTempView", Effect(super::Effect::View), false, false),
+            (
+                "createGlobalTempView",
+                Effect(super::Effect::View),
+                false,
+                false,
+            ),
+            (
+                "createOrReplaceGlobalTempView",
+                Effect(super::Effect::View),
+                false,
+                false,
+            ),
+            (
+                "registerTempTable",
+                Effect(super::Effect::View),
+                false,
+                false,
+            ),
+            // Checkpoints run a job (eager by default).
+            ("checkpoint", Consumes, false, false),
+            ("localCheckpoint", Consumes, false, false),
+            ("count", Consumes, false, false),
+            ("collect", Consumes, false, false),
+            ("select", Consumes, false, false),
+            ("write", Consumes, false, false),
+            ("rdd", Consumes, false, false),
+            ("toPandas", Consumes, false, false),
+            ("no_such_attr", Consumes, false, false),
+        ];
+        for &(attr, want, no_rows, meta) in cases {
+            let got = frame_use(attr);
+            assert_eq!(got, want, "{attr}");
+            assert_eq!(got.reads_no_rows(), no_rows, "{attr} reads_no_rows");
+            assert_eq!(got.metadata_only(), meta, "{attr} metadata_only");
+        }
+        // Every Effect row of the DataFrame table is answered as that effect.
+        for r in ROWS.iter().filter(|r| r.recv == DF) {
+            if let Some(e) = r.effect {
+                assert_eq!(frame_use(r.method), Effect(e), "{}", r.method);
+            }
+        }
     }
 
     /// (receiver, method) → attribute code: the whole contract.
@@ -862,13 +1103,13 @@ mod tests {
             (DF, "dropDuplicatesWithinWatermark", "Rrk"),
             (DF, "describe", "Rdn"),
             (DF, "summary", "Rdn"),
-            (GD, "agg", "Shn"),
-            (GD, "avg", "Shn"),
-            (GD, "count", "Shn"),
-            (GD, "max", "Shn"),
-            (GD, "mean", "Shn"),
-            (GD, "min", "Shn"),
-            (GD, "sum", "Shn"),
+            (GD, "agg", "Shp"),
+            (GD, "avg", "Shp"),
+            (GD, "count", "Shp"),
+            (GD, "max", "Shp"),
+            (GD, "mean", "Shp"),
+            (GD, "min", "Shp"),
+            (GD, "sum", "Shp"),
             (GD, "pivot", "Shn"),
             (GD, "apply", "ShPn"),
             (GD, "applyInPandas", "ShPn"),
@@ -917,6 +1158,48 @@ mod tests {
             (DF, "sampleBy", "Rrk"),
             (DF, "withWatermark", "k"),
             (Ty::Column, "over", "Shn"),
+            (RDD, "map", "PNpn"),
+            (RDD, "mapValues", "PNpn"),
+            (RDD, "keyBy", "PNpn"),
+            (RDD, "keys", "Npn"),
+            (RDD, "values", "NpRvn"),
+            (RDD, "flatMap", "Pn"),
+            (RDD, "flatMapValues", "Pn"),
+            (RDD, "mapPartitions", "Pn"),
+            (RDD, "mapPartitionsWithIndex", "Pn"),
+            (RDD, "filter", "PNfRrk"),
+            (RDD, "distinct", "ShRrk"),
+            (RDD, "sample", "Rrk"),
+            (RDD, "sampleByKey", "Rrk"),
+            (RDD, "subtract", "ShCsRrk"),
+            (RDD, "subtractByKey", "ShCsRrk"),
+            (RDD, "intersection", "ShCsRrk"),
+            (RDD, "groupByKey", "Shn"),
+            (RDD, "reduceByKey", "ShPn"),
+            (RDD, "foldByKey", "ShPn"),
+            (RDD, "aggregateByKey", "ShPn"),
+            (RDD, "combineByKey", "ShPn"),
+            (RDD, "groupBy", "ShPn"),
+            (RDD, "cogroup", "ShCjn"),
+            (RDD, "groupWith", "ShCjn"),
+            (RDD, "union", "Cuk"),
+            (RDD, "join", "ShCjn"),
+            (RDD, "leftOuterJoin", "ShCjn"),
+            (RDD, "rightOuterJoin", "ShCjn"),
+            (RDD, "fullOuterJoin", "ShCjn"),
+            (RDD, "cartesian", "Cjn"),
+            (RDD, "zip", "Czn"),
+            (RDD, "sortBy", "SrPk"),
+            (RDD, "sortByKey", "Srk"),
+            (RDD, "repartition", "Shk"),
+            (RDD, "partitionBy", "Shk"),
+            (RDD, "repartitionAndSortWithinPartitions", "Shk"),
+            (RDD, "coalesce", "k"),
+            (RDD, "cache", "KmNmk"),
+            (RDD, "persist", "KmNmk"),
+            (RDD, "unpersist", "Euk"),
+            (RDD, "setName", "Nmk"),
+            (RDD, "withResources", "Nmk"),
         ];
         for (ty, m, want) in cases {
             let r = row(*ty, m).unwrap_or_else(|| panic!("no row for {ty:?}.{m}"));
@@ -927,7 +1210,8 @@ mod tests {
             (DF, "count"),
             (DF, "collect"),
             (GD, "cogroup"),
-            (Ty::Rdd, "map"),
+            (RDD, "collect"),
+            (RDD, "checkpoint"),
         ] {
             assert!(row(ty, m).is_none(), "{ty:?}.{m}");
         }
@@ -944,10 +1228,77 @@ mod tests {
         }
     }
 
+    /// RDD rows: which steps shuffle (by a computed key or all columns) and which
+    /// combine another RDD.
+    #[test]
+    fn rdd_rows() {
+        let names = |f: fn(&Transform) -> bool| -> Vec<&str> {
+            ROWS.iter()
+                .filter(|r| r.recv == RDD && f(r))
+                .map(|r| r.method)
+                .collect()
+        };
+        assert_eq!(
+            names(|r| r.shuffle.is_some_and(|s| s.keys == Keys::Computed)),
+            [
+                "subtractByKey",
+                "groupByKey",
+                "reduceByKey",
+                "foldByKey",
+                "aggregateByKey",
+                "combineByKey",
+                "groupBy",
+                "cogroup",
+                "groupWith",
+                "join",
+                "leftOuterJoin",
+                "rightOuterJoin",
+                "fullOuterJoin",
+                "sortBy",
+                "sortByKey",
+                "partitionBy",
+                "repartitionAndSortWithinPartitions"
+            ]
+        );
+        assert_eq!(
+            names(|r| r.combine.is_some()),
+            [
+                "subtract",
+                "subtractByKey",
+                "intersection",
+                "cogroup",
+                "groupWith",
+                "union",
+                "join",
+                "leftOuterJoin",
+                "rightOuterJoin",
+                "fullOuterJoin",
+                "cartesian",
+                "zip"
+            ]
+        );
+        assert_eq!(
+            names(|r| r.rows == Rows::Reduce),
+            [
+                "filter",
+                "distinct",
+                "sample",
+                "sampleByKey",
+                "subtract",
+                "subtractByKey",
+                "intersection"
+            ]
+        );
+    }
+
     #[test]
     fn derived_questions() {
+        // The DataFrame / GroupedData / Column rows (RDD rows: `rdd_rows`).
         let names = |f: fn(&Transform) -> bool| -> Vec<&str> {
-            ROWS.iter().filter(|r| f(r)).map(|r| r.method).collect()
+            ROWS.iter()
+                .filter(|r| r.recv != RDD && f(r))
+                .map(|r| r.method)
+                .collect()
         };
         assert_eq!(
             names(|r| r.recv == DF && r.expensive()),
@@ -994,6 +1345,38 @@ mod tests {
                 "toDF",
                 "drop",
                 "alias"
+            ]
+        );
+        assert_eq!(
+            names(Transform::keeps_partition_count),
+            [
+                "sortWithinPartitions",
+                "hint",
+                "mapInPandas",
+                "mapInArrow",
+                "cache",
+                "persist",
+                "checkpoint",
+                "localCheckpoint",
+                "unpersist",
+                "select",
+                "selectExpr",
+                "withColumn",
+                "withColumns",
+                "withColumnRenamed",
+                "withColumnsRenamed",
+                "withMetadata",
+                "toDF",
+                "drop",
+                "alias",
+                "filter",
+                "where",
+                "dropna",
+                "fillna",
+                "replace",
+                "sample",
+                "sampleBy",
+                "withWatermark"
             ]
         );
         assert_eq!(
@@ -1079,11 +1462,22 @@ mod tests {
                 "rollup",
                 "cube",
                 "agg",
+                "agg",
+                "avg",
+                "count",
+                "max",
+                "mean",
+                "min",
+                "sum",
                 "select",
                 "selectExpr"
             ]
         );
-        assert!(costly_format("CSV") && costly_format("jdbc") && !costly_format("delta"));
+        assert!(
+            reader::costly_format("CSV")
+                && reader::costly_format("jdbc")
+                && !reader::costly_format("delta")
+        );
     }
 
     #[test]

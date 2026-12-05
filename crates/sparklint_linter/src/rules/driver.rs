@@ -3,8 +3,9 @@
 use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::{Ranged, TextRange};
 use sparklint_semantic::call_run::{Returns, RunKind, run_of_ty};
+use sparklint_semantic::handle::Kind;
 use sparklint_semantic::pulled::{Holds, PathStep, Pull, Pulled};
-use sparklint_semantic::{SqlSiteKind, Ty, int_literal};
+use sparklint_semantic::{SqlSiteKind, Ty};
 
 use super::Rule;
 use super::describe;
@@ -82,9 +83,15 @@ pub fn topandas_unbounded(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let Some(sc) = ch.model.spark_call(expr) else {
         return;
     };
-    // A pull of a driver-side frame (`toPandas` / `toArrow` / `to_pandas` / `to_numpy`).
-    let hit = run_of_ty(sc.class(), sc.method).is_some_and(|r| r.returns == Returns::LocalFrame);
-    if !hit || !sc.has_no_args() || sc.driver_sized() {
+    // A pull of a driver-side frame (`toPandas` / `toArrow` / `to_pandas` / `to_numpy`),
+    // or of every value of a pandas-on-Spark frame (`to_list()`, `to_dict(orient)`:
+    // their arguments shape the result, not the rows).
+    let hit = match run_of_ty(sc.class(), sc.method).map(|r| r.returns) {
+        Some(Returns::LocalFrame) => sc.has_no_args(),
+        Some(Returns::Values) => true,
+        _ => false,
+    };
+    if !hit || sc.driver_sized() {
         return;
     }
     let (m, sev) = topandas_message(sc.method, sc.receiver_ty.ty, sc.receiver_ty.facts.reduced);
@@ -127,6 +134,7 @@ const ACT005_WRITE: Msg = Msg::new(
 pub fn action_in_loop(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
     // A job, a pull, a write or a Delta table operation (`dt.vacuum()`,
     // `dt.merge(..)…execute()`); not a display, a stream start or a checkpoint.
+    // `spark.sql(f"INSERT INTO {t} ..")` / `spark.sql(f"OPTIMIZE {t}")` too.
     let Some(run) = ch.model.call_run(expr).filter(|r| r.kind().runs_job()) else {
         return;
     };
@@ -169,17 +177,15 @@ fn collected_list(ch: &Checker, e: &Expr) -> bool {
         .any(|p| p.holds.values() && !p.fits_driver())
 }
 
-/// Whether a name interpolated into SQL text (an f-string hole) holds collected values.
+/// Whether SQL text interpolates collected values (an f-string hole holding them, or a
+/// string joined from them: `ids_sql = ",".join(map(str, ids))`).
 fn holes_have_collected(ch: &Checker, holes: &[&Expr]) -> bool {
-    let mut hit = false;
-    for h in holes {
-        walk_exprs(h, &mut |e| {
-            if !hit && matches!(e, Expr::Name(_)) && collected_list(ch, e) {
-                hit = true;
-            }
-        });
-    }
-    hit
+    holes.iter().any(|h| {
+        ch.model
+            .pulled_inside(h)
+            .iter()
+            .any(|p| p.holds.spelled_values() && !p.fits_driver())
+    })
 }
 
 pub fn collect_to_filter_roundtrip(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
@@ -291,22 +297,10 @@ fn unbounded_pulls<'e>(ch: &Checker<'e>, e: &'e Expr) -> Vec<(Pulled<'e>, Pull<'
         .into_iter()
         .filter_map(|p| {
             let pull = p.pull?;
-            let only_here = p.bindings().all(|b| ch.model.binding_uses(b).count() == 1);
-            (pull.recv == Ty::DataFrame && !p.fits_driver() && only_here).then_some((p, pull))
+            (pull.recv == Ty::DataFrame && !p.fits_driver() && ch.model.serves_only_here(&p))
+                .then_some((p, pull))
         })
         .collect()
-}
-
-/// Whether the builtin aggregate (`len` when `len`) computes over what `holds` holds
-/// row by row: `len` of a local frame counts its rows, its other aggregates walk the
-/// column labels; an iterator has no `len`; one row is not the rows.
-fn aggregates_rows(holds: Holds, len: bool) -> bool {
-    match holds {
-        Holds::RowList | Holds::Values | Holds::Series => true,
-        Holds::RowIter => !len,
-        Holds::PandasFrame | Holds::OtherFrame => len,
-        Holds::Row => false,
-    }
 }
 
 /// The diagnostic's overlap sites: every distinct pull call (the first is the site).
@@ -343,10 +337,13 @@ pub fn collect_driver_compute(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) 
     let hits: Vec<_> = unbounded_pulls(ch, arg)
         .into_iter()
         .filter(|(p, _)| {
-            aggregates_rows(p.holds, len)
-                && !p.path.iter().any(|(st, w)| {
-                    *st == PathStep::Wrap && matches!(w, Expr::Call(wc) if is_driver_agg(ch, wc))
-                })
+            (if len {
+                p.holds.counted_by_len()
+            } else {
+                p.holds.walked_per_row()
+            }) && !p.path.iter().any(|(st, w)| {
+                *st == PathStep::Wrap && matches!(w, Expr::Call(wc) if is_driver_agg(ch, wc))
+            })
         })
         .collect();
     let Some((first, pull)) = hits.first() else {
@@ -381,20 +378,22 @@ pub fn collect_subscript(ch: &mut Checker, s: &ast::ExprSubscript, expr: &Expr) 
     enum Pick {
         First,
         Last,
-        Take(i64),
+        /// The bound as written (`5`, `TOP_N`).
+        Take(String),
     }
+    // Index and bounds are constants: literals or names holding one (`[:TOP_N]`).
+    let int = |e: &Expr| ch.model.const_int(e);
     let pick = match &*s.slice {
         Expr::Slice(sl) => {
-            let lower_zero = sl
-                .lower
-                .as_deref()
-                .is_none_or(|l| int_literal(l) == Some(0));
-            match sl.upper.as_deref().and_then(int_literal) {
-                Some(n) if n > 0 && lower_zero && sl.step.is_none() => Pick::Take(n),
+            let lower_zero = sl.lower.as_deref().is_none_or(|l| int(l) == Some(0));
+            match sl.upper.as_deref() {
+                Some(u) if int(u).is_some_and(|n| n > 0) && lower_zero && sl.step.is_none() => {
+                    Pick::Take(ch.slice(u.range()).to_string())
+                }
                 _ => return,
             }
         }
-        e => match int_literal(e) {
+        e => match int(e) {
             Some(0) => Pick::First,
             Some(-1) => Pick::Last,
             _ => return,
@@ -403,10 +402,7 @@ pub fn collect_subscript(ch: &mut Checker, s: &ast::ExprSubscript, expr: &Expr) 
     // The collected list itself, directly or through names only.
     let hits: Vec<_> = unbounded_pulls(ch, &s.value)
         .into_iter()
-        .filter(|(p, _)| {
-            p.holds == Holds::RowList
-                && p.path.iter().all(|(st, _)| matches!(st, PathStep::Name(_)))
-        })
+        .filter(|(p, _)| p.holds == Holds::RowList && p.through_names())
         .collect();
     let Some((first, pull)) = hits.first() else {
         return;
@@ -425,7 +421,7 @@ pub fn collect_subscript(ch: &mut Checker, s: &ast::ExprSubscript, expr: &Expr) 
             format!("{base}.tail(1)[0]"),
         ),
         Pick::Take(n) => (
-            msg!(ACT009_SLICE, expr.range(), call, n = n.to_string()),
+            msg!(ACT009_SLICE, expr.range(), call, n = n.clone()),
             format!("{base}.take({n})"),
         ),
     };
@@ -471,30 +467,34 @@ pub fn rdd_collect(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     }
     let row_action = pull(Ty::DataFrame);
     let recv = sc.receiver;
-    let mut e = recv;
-    let base = loop {
-        if let Expr::Attribute(a) = e
-            && a.attr.as_str() == "rdd"
-            && ch.model.is_dataframe(&a.value)
-        {
-            break &*a.value;
-        }
-        match ch.model.spark_call(e) {
-            Some(sc) if sc.class() == Ty::Rdd => e = sc.receiver,
-            _ => return,
-        }
+    // The frame under the RDD handle, through RDD steps, names (every reaching binding)
+    // and if-expression arms (`pairs = df.rdd.map(..)` then `pairs.collectAsMap()`):
+    // every action on such a name runs the steps again. Every path must start at
+    // `<frame>.rdd`. `held` = a name or branch was crossed, so the fix (which rewrites
+    // only this expression) is not offered.
+    let Some(under) = ch.model.handle_through(recv, &[Kind::Rdd], &mut |e| {
+        ch.model
+            .spark_call(e)
+            .filter(|sc| sc.class() == Ty::Rdd)
+            .map(|sc| sc.receiver)
+    }) else {
+        return;
     };
+    let (held, steps, base) = (under.held(), under.steps, under.first().frame);
     // A frame that fits on the driver (row bound, catalog metadata, local data) costs
     // nothing either way; DBX002 still reports the `.rdd` access.
-    if ch.model.ty_of(base).driver_sized() {
+    if under.any_fits_driver() {
         return;
     }
-    let direct = matches!(recv, Expr::Attribute(a) if a.value.range() == base.range());
+    let direct = !steps;
     if direct && !row_action {
         return;
     }
     let call = describe::call(ch, expr);
-    let d = if direct {
+    let d = if direct && held {
+        let fixed = describe::method(ch, base, m, Some(&c.arguments));
+        msg!(ACT011, method_range(expr), call, fixed)
+    } else if direct {
         let args = ch.slice(c.arguments.range);
         let text = format!("{}.{m}{args}", paren_src(ch, base));
         let fixed = describe::method(ch, base, m, Some(&c.arguments));

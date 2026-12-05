@@ -293,8 +293,10 @@ themselves; a new SQL question becomes a `SqlText` method with table tests.
 
 Spark config writes likewise have one matcher, `rules/conf.rs`: `writes(call)` (conf
 set/unset, builder `config` incl. maps, `SparkConf().set/setIfMissing/setAll`, SQL
-`SET`; constant keys followed through names) and `file_sets(key)`. CFG003 and STM001's
-session-checkpoint check use it directly. Config-*value* rules
+`SET`; constant keys followed through names) and `in_force(meaning, at)` (the value of a
+catalogue setting in force at a call: the last effective write before it, an unset
+clears it). CFG003 uses `writes` directly; IOD001 (streaming schema inference) and
+STM001 (session checkpoint location) ask `in_force`. Config-*value* rules
 (CFG001/002/007-021, STM011, IOD019) are rows, not hooks: `Rule::new("CODE").conf(&Conf::new(
 KEYS, verdict))`, optionally `.table(PROPS, table_verdict)` for `spark.sql`
 `TBLPROPERTIES (..)`. Keys are listed with their usual casing (matched

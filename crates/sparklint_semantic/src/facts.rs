@@ -6,11 +6,14 @@
 //! - how it merges where control-flow paths meet ([`Fact::merge`]: if/else, loop
 //!   back edges, several `return`s),
 //! - what one DataFrame, RDD or WindowSpec step does to it ([`Fact::step`]),
+//! - whether it survives a call that changes the value's type ([`Fact::KEPT_BY`]:
+//!   `to_spark()`, `pandas_api()`, `collect()`, `groupBy(..)`, `list(..)`, ...),
 //! - and (in its doc comment) where it starts.
 //!
 //! The [`facts!`] table below turns the rows into the [`Facts`] struct, its
-//! [`Facts::meet`], [`Facts::NONE`] and [`Facts::after`]. A new fact is one row
-//! type + one table line; `infer.rs` only says *which* [`Step`] a call is.
+//! [`Facts::meet`], [`Facts::NONE`], [`Facts::after`] and [`Facts::convert`]. A new
+//! fact is one row type + one table line; `infer.rs` only says *which* [`Step`] or
+//! [`Conversion`] a call is.
 
 use std::hash::{Hash, Hasher};
 
@@ -29,6 +32,31 @@ pub trait Fact {
     fn merge(a: Self::Value, b: Self::Value) -> Self::Value;
     /// The fact after one DataFrame / RDD / WindowSpec step.
     fn step(v: Self::Value, s: &Step) -> Self::Value;
+    /// The type-changing calls the fact survives; every other one forgets it.
+    const KEPT_BY: &'static [Conversion];
+    /// The fact after a type-changing call: kept when listed in [`Self::KEPT_BY`].
+    fn convert(v: Self::Value, c: Conversion) -> Self::Value {
+        if Self::KEPT_BY.contains(&c) {
+            v
+        } else {
+            Self::UNKNOWN
+        }
+    }
+}
+
+/// A call that changes the value's type but not the data behind it: the result takes
+/// the facts that survive it ([`Fact::KEPT_BY`]). `infer.rs` declares which one a call
+/// is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conversion {
+    /// The same rows behind another API, or a handle on them: `psdf.to_spark()`,
+    /// `df.pandas_api()`, `rdd.toDF()`, `df.toJSON()`, `df.na.fill(..)`, `groupBy(..)` and
+    /// its aggregate, `df.write` / `writeStream` / `writeTo(..)`, `randomSplit`'s frames,
+    /// `list(rows)` / `sorted(rows)` / `reversed(rows)`.
+    Keep,
+    /// The rows pulled to the driver: `collect()`, `take(n)`, `head()`, `toPandas()`,
+    /// `psdf.to_pandas()`, `rdd.collect()`. Sets [`FromSpark`].
+    Pull,
 }
 
 /// A step from one DataFrame (or RDD) to the next, or from one WindowSpec to the next,
@@ -180,6 +208,7 @@ pub struct Bounded;
 impl Fact for Bounded {
     type Value = Option<u64>;
     const UNKNOWN: Option<u64> = None;
+    const KEPT_BY: &'static [Conversion] = &[Conversion::Keep, Conversion::Pull];
     fn merge(a: Option<u64>, b: Option<u64>) -> Option<u64> {
         match (a, b) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -212,6 +241,7 @@ pub struct RowLimited;
 impl Fact for RowLimited {
     type Value = bool;
     const UNKNOWN: bool = false;
+    const KEPT_BY: &'static [Conversion] = &[Conversion::Keep, Conversion::Pull];
     fn merge(a: bool, b: bool) -> bool {
         a && b
     }
@@ -231,6 +261,7 @@ pub struct Reduced;
 impl Fact for Reduced {
     type Value = bool;
     const UNKNOWN: bool = false;
+    const KEPT_BY: &'static [Conversion] = &[Conversion::Keep, Conversion::Pull];
     fn merge(a: bool, b: bool) -> bool {
         a && b
     }
@@ -251,6 +282,7 @@ pub struct Cached;
 impl Fact for Cached {
     type Value = bool;
     const UNKNOWN: bool = false;
+    const KEPT_BY: &'static [Conversion] = &[];
     fn merge(a: bool, b: bool) -> bool {
         a && b
     }
@@ -269,6 +301,7 @@ pub struct Streaming;
 impl Fact for Streaming {
     type Value = bool;
     const UNKNOWN: bool = false;
+    const KEPT_BY: &'static [Conversion] = &[Conversion::Keep];
     fn merge(a: bool, b: bool) -> bool {
         a || b
     }
@@ -278,11 +311,16 @@ impl Fact for Streaming {
 }
 
 /// For lists / pandas frames: produced on the driver from a Spark value
-/// (`collect`, `toPandas`, ...). Merge: on any path. Step: kept.
+/// (`collect`, `toPandas`, ...). Merge: on any path. Step: kept. Conversion: set by a
+/// pull.
 pub struct FromSpark;
 impl Fact for FromSpark {
     type Value = bool;
     const UNKNOWN: bool = false;
+    const KEPT_BY: &'static [Conversion] = &[Conversion::Keep];
+    fn convert(v: bool, c: Conversion) -> bool {
+        c == Conversion::Pull || (Self::KEPT_BY.contains(&c) && v)
+    }
     fn merge(a: bool, b: bool) -> bool {
         a || b
     }
@@ -293,20 +331,23 @@ impl Fact for FromSpark {
 
 /// DataFrame built from driver-side data (or a catalog metadata command such as
 /// `spark.sql("SHOW TBLPROPERTIES t")`) and kept through row-wise steps: it fits in
-/// driver memory, so a shuffle or a collect of it is cheap. Origin: [`Local::of_data`],
-/// `SqlText::catalog_metadata` and, for RDDs, `sc.parallelize(<literal list>)` (`df.rdd`
-/// keeps the frame's fact). Merge: on every path. Step: kept; a join/union is
+/// driver memory, so a shuffle or a collect of it is cheap. Origin: the origin table
+/// ([`crate::origin`]: driver data by [`Local::of_data`] or a known item count,
+/// `SqlText::catalog_metadata`; `df.rdd` keeps the frame's fact). Merge: on every path. Step: kept; a join/union is
 /// local only when both sides are.
 pub struct Local;
 impl Local {
-    /// `createDataFrame(data)`: local when `data` is a list, tuple, pandas or numpy value.
+    /// Data an origin builds a frame from (`createDataFrame(data)`, `ps.DataFrame(data)`,
+    /// `sc.parallelize(c)`, [`crate::origin`]): local when it is a list, tuple, dict,
+    /// pandas or numpy value.
     pub fn of_data(data: Ty) -> bool {
-        matches!(data, Ty::List(_) | Ty::Tuple) || data.is_local_data()
+        matches!(data, Ty::List(_) | Ty::Tuple | Ty::Dict) || data.is_local_data()
     }
 }
 impl Fact for Local {
     type Value = bool;
     const UNKNOWN: bool = false;
+    const KEPT_BY: &'static [Conversion] = &[Conversion::Keep, Conversion::Pull];
     fn merge(a: bool, b: bool) -> bool {
         a && b
     }
@@ -339,6 +380,7 @@ pub struct WinPartitioning;
 impl Fact for WinPartitioning {
     type Value = Partitioning;
     const UNKNOWN: Partitioning = Partitioning::Unknown;
+    const KEPT_BY: &'static [Conversion] = &[];
     fn merge(a: Partitioning, b: Partitioning) -> Partitioning {
         if a == b { a } else { Partitioning::Unknown }
     }
@@ -373,6 +415,7 @@ pub struct WinKeys;
 impl Fact for WinKeys {
     type Value = PartitionKeys;
     const UNKNOWN: PartitionKeys = PartitionKeys::Unknown;
+    const KEPT_BY: &'static [Conversion] = &[];
     fn merge(a: PartitionKeys, b: PartitionKeys) -> PartitionKeys {
         if a == b { a } else { PartitionKeys::Unknown }
     }
@@ -389,6 +432,7 @@ pub struct WinOrdered;
 impl Fact for WinOrdered {
     type Value = bool;
     const UNKNOWN: bool = false;
+    const KEPT_BY: &'static [Conversion] = &[];
     fn merge(a: bool, b: bool) -> bool {
         a || b
     }
@@ -403,6 +447,7 @@ pub struct WinFramed;
 impl Fact for WinFramed {
     type Value = bool;
     const UNKNOWN: bool = false;
+    const KEPT_BY: &'static [Conversion] = &[];
     fn merge(a: bool, b: bool) -> bool {
         a || b
     }
@@ -418,6 +463,7 @@ pub struct WinFrameGrowing;
 impl Fact for WinFrameGrowing {
     type Value = bool;
     const UNKNOWN: bool = false;
+    const KEPT_BY: &'static [Conversion] = &[];
     fn merge(a: bool, b: bool) -> bool {
         a && b
     }
@@ -441,6 +487,7 @@ pub struct FreshBuilder;
 impl Fact for FreshBuilder {
     type Value = bool;
     const UNKNOWN: bool = false;
+    const KEPT_BY: &'static [Conversion] = &[];
     fn merge(a: bool, b: bool) -> bool {
         a && b
     }
@@ -459,6 +506,7 @@ pub struct FrameColumns;
 impl Fact for FrameColumns {
     type Value = Columns;
     const UNKNOWN: Columns = Columns::Unknown;
+    const KEPT_BY: &'static [Conversion] = &[];
     fn merge(a: Columns, b: Columns) -> Columns {
         if a == b { a } else { Columns::Unknown }
     }
@@ -504,6 +552,7 @@ pub struct RawText;
 impl Fact for RawText {
     type Value = FileText;
     const UNKNOWN: FileText = FileText::Unknown;
+    const KEPT_BY: &'static [Conversion] = &[];
     fn merge(a: FileText, b: FileText) -> FileText {
         if a == b { a } else { FileText::Unknown }
     }
@@ -544,6 +593,18 @@ macro_rules! facts {
             /// The facts after one DataFrame / RDD / WindowSpec step.
             pub fn after(self, s: &Step) -> Facts {
                 Facts { $( $field: <$row as Fact>::step(self.$field, s), )* }
+            }
+
+            /// The facts after each of `steps`, in order (a chain of DataFrame steps,
+            /// the steps of a SQL query: [`crate::sql::QueryRows`]).
+            pub fn fold(self, steps: &[Step]) -> Facts {
+                steps.iter().fold(self, |f, s| f.after(s))
+            }
+
+            /// The facts of the result of a type-changing call on a value with these
+            /// facts.
+            pub fn convert(self, c: Conversion) -> Facts {
+                Facts { $( $field: <$row as Fact>::convert(self.$field, c), )* }
             }
         }
     };
@@ -789,6 +850,7 @@ mod tests {
         merges::<Local>(true);
         assert!(Local::of_data(Ty::List(crate::types::Elem::Row)));
         assert!(Local::of_data(Ty::Tuple) && Local::of_data(Ty::PandasFrame));
+        assert!(Local::of_data(Ty::Dict));
         assert!(!Local::of_data(Ty::DataFrame) && !Local::of_data(Ty::Unknown));
         let with = |l| Step::Combine {
             union: false,
@@ -982,6 +1044,63 @@ mod tests {
         };
         assert!(f(Text).raw_file_text());
         assert!(!f(PathAndText).raw_file_text() && !Facts::NONE.raw_file_text());
+    }
+
+    /// Which facts each conversion keeps: (conversion, kept facts).
+    #[test]
+    fn conversions() {
+        use Conversion::*;
+        let all = Facts {
+            bounded: Some(3),
+            row_limited: true,
+            reduced: true,
+            cached: true,
+            streaming: true,
+            from_spark: true,
+            local: true,
+            win_partitioning: Partitioning::Global,
+            win_keys: PartitionKeys::None,
+            win_ordered: true,
+            win_framed: true,
+            win_frame_growing: true,
+            fresh_builder: true,
+            columns: Columns::Known(ColumnList::names(["a"])),
+            file_text: FileText::Text,
+        };
+        // (conversion, bounded, row_limited, reduced, streaming, from_spark, local):
+        // the row facts survive; a pull leaves streaming behind and marks driver data.
+        for (c, want) in [
+            (Keep, (Some(3), T, T, T, T, T)),
+            (Pull, (Some(3), T, T, F, T, T)),
+        ] {
+            let f = all.convert(c);
+            let got = (
+                f.bounded,
+                f.row_limited,
+                f.reduced,
+                f.streaming,
+                f.from_spark,
+                f.local,
+            );
+            assert_eq!(got, want, "{c:?}");
+            // Never kept: what belongs to the old value itself.
+            assert_eq!(
+                Facts {
+                    bounded: None,
+                    row_limited: false,
+                    reduced: false,
+                    streaming: false,
+                    from_spark: false,
+                    local: false,
+                    ..f
+                },
+                Facts::NONE,
+                "{c:?}"
+            );
+        }
+        // A pull marks driver data even when nothing else is known.
+        assert!(Facts::NONE.convert(Pull).from_spark);
+        assert_eq!(Facts::NONE.convert(Keep), Facts::NONE);
     }
 
     #[test]

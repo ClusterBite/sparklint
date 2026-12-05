@@ -58,3 +58,11 @@ u = Grouper().groupBy().applyInPandas(score, schema="x")
 
 
 suppressed = df.groupBy().applyInPandas(score, schema=df.schema)  # noqa: PRF035
+
+
+def keyed_on_one_path(cond):
+    g = df.groupBy() if cond else df.groupBy("k")
+    return g.applyInPandas(score, schema="id long, v double")
+
+
+keyed_cube = df.cube("k").applyInPandas(score, schema="id long, v double")

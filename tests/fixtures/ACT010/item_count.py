@@ -15,11 +15,15 @@ once = [(1, "a")]
 once.append((2, "b"))
 sc.parallelize(once).toDF().groupBy("k").applyInPandas(f, schema="k int").display()
 
-# Filled in a loop: as many rows as the loop runs, also when the frame is named.
+# Filled in a loop: no row bound, but still a Python list on the driver. Driver data
+# survives `groupBy(..)` and its aggregate like any other conversion: not reported.
 filled = []
 for i in range(10):
     filled.append((i, "x"))
 loaded = sc.parallelize(filled).toDF()
-loaded.groupBy("k").applyInPandas(f, schema="k int").display()  # expect: ACT010
+loaded.groupBy("k").applyInPandas(f, schema="k int").display()
 frame = spark.createDataFrame(filled)
-frame.groupBy("k").applyInPandas(f, schema="k int").display()  # expect: ACT010
+frame.groupBy("k").applyInPandas(f, schema="k int").display()
+
+# Reported: a table read, grouped the same way.
+spark.table("t").groupBy("k").applyInPandas(f, schema="k int").display()  # expect: ACT010

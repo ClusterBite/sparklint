@@ -7,13 +7,19 @@
 //! name resolution behind both, also used for other function-taking calls
 //! (`df.foreach(fn)`, `rdd.map(fn)`, `mapInPandas(fn)`).
 //!
+//! For a pandas UDF it also answers how Spark evaluates it ([`UdfTarget::pandas_kind`]:
+//! scalar, scalar iterator, grouped aggregate, grouped map), from the call or decorator
+//! (`functionType` positional or keyword, `PandasUDFType.X` / `PythonEvalType.X` / the
+//! number) or else the wrapped def's type hints, read through `annotation`.
+//!
 //! A name argument is followed through EVERY binding that reaches it (`f = lambda ..` in one
 //! branch, `def f` in the other): each binding that is a lambda or a same-file def becomes
 //! one [`Wrapped`]; [`Resolved::bindings`] says how many bindings reached the name, so a
 //! rule can tell "fully resolved" (`fns.len() == bindings`) from "some paths unknown".
 
 use ruff_python_ast::{self as ast, Expr};
-use sparklint_semantic::{BindingId, Ty, call_arg};
+use sparklint_semantic::annotation::Annotation;
+use sparklint_semantic::{BindingId, Hops, Ty, call_arg};
 
 use crate::checker::Checker;
 
@@ -81,6 +87,8 @@ pub(crate) struct UdfTarget<'a, 't> {
     pub resolved: Resolved<'a, 't>,
     /// The decorator (shape [`Shape::Decorator`]).
     pub decorator: Option<&'a ast::Decorator>,
+    /// The factory / register call, or the decorator's call (`@pandas_udf(..)`).
+    pub call: Option<&'t ast::ExprCall>,
 }
 
 /// The name a message shows: a def's name, a name-bound lambda's name, else `<lambda>`.
@@ -185,6 +193,7 @@ pub(crate) fn udf_target<'a: 't, 't>(
         keyword,
         resolved: arg.map(|a| wrapped_fns(ch, a)).unwrap_or_default(),
         decorator: None,
+        call: Some(c),
     })
 }
 
@@ -217,7 +226,140 @@ pub(crate) fn decorated_udf<'a>(
             bindings: 0,
         },
         decorator: Some(dec),
+        call: match &dec.expression {
+            Expr::Call(c) => Some(c),
+            _ => None,
+        },
     })
+}
+
+// ------------------------------------------------------------ pandas UDF kind
+
+/// How Spark evaluates a pandas UDF (`PandasUDFType` / pyspark's eval type).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PandasKind {
+    /// Series -> Series per batch (`SCALAR`, the default).
+    Scalar,
+    /// An iterator of batches -> an iterator (`SCALAR_ITER`, `Iterator[..]` hints).
+    ScalarIter,
+    /// Series -> one value per group (`GROUPED_AGG`, a scalar return hint).
+    GroupedAgg,
+    /// DataFrame -> DataFrame per group (legacy `GROUPED_MAP`).
+    GroupedMap,
+    /// A function type is given but not readable (`functionType=ft` from a parameter).
+    Unknown,
+}
+
+impl PandasKind {
+    /// Spark calls it once per group (grouped aggregate or grouped map).
+    pub(crate) fn per_group(self) -> bool {
+        matches!(self, PandasKind::GroupedAgg | PandasKind::GroupedMap)
+    }
+}
+
+/// The function-type spellings: `PandasUDFType.<name>`, pyspark's
+/// `PythonEvalType.<name>`, or the number.
+const FUNCTION_TYPES: &[(&str, i128, PandasKind)] = &[
+    ("SCALAR", 200, PandasKind::Scalar),
+    ("SQL_SCALAR_PANDAS_UDF", 200, PandasKind::Scalar),
+    ("GROUPED_MAP", 201, PandasKind::GroupedMap),
+    ("SQL_GROUPED_MAP_PANDAS_UDF", 201, PandasKind::GroupedMap),
+    ("GROUPED_AGG", 202, PandasKind::GroupedAgg),
+    ("SQL_GROUPED_AGG_PANDAS_UDF", 202, PandasKind::GroupedAgg),
+    ("SCALAR_ITER", 204, PandasKind::ScalarIter),
+    ("SQL_SCALAR_PANDAS_ITER_UDF", 204, PandasKind::ScalarIter),
+];
+
+/// The kind a function-type value names (through names bound to it), if it names one.
+fn function_type(ch: &Checker, e: &Expr) -> Option<PandasKind> {
+    let row = match ch.model.value_of(e, Hops::DEFAULT) {
+        Expr::Attribute(a) => FUNCTION_TYPES
+            .iter()
+            .find(|(name, ..)| *name == a.attr.as_str()),
+        _ => {
+            let n = ch.model.constant(e)?.as_int()?;
+            FUNCTION_TYPES.iter().find(|(_, num, _)| *num == n)
+        }
+    };
+    row.map(|&(.., k)| k)
+}
+
+/// The function type a `pandas_udf(..)` call passes, as pyspark reads it: `functionType=`,
+/// else the third positional (`pandas_udf(f, schema, ft)`), else a second positional that
+/// is a function type (`@pandas_udf(schema, ft)`: the first argument is then the return
+/// type). `None` = not given; [`PandasKind::Unknown`] = given but not readable.
+fn given_function_type(ch: &Checker, c: &ast::ExprCall) -> Option<PandasKind> {
+    if let Some(ft) = ch.model.given_arg(c, 2, "functionType") {
+        return Some(function_type(ch, ft).unwrap_or(PandasKind::Unknown));
+    }
+    c.arguments
+        .args
+        .get(1)
+        .filter(|a| !a.is_starred_expr())
+        .and_then(|a| function_type(ch, a))
+}
+
+/// The kind a def's type hints give: an iterator first parameter or return
+/// (`Iterator[pd.Series]`) = [`PandasKind::ScalarIter`], a scalar return (`-> float`,
+/// `-> np.float64`) = [`PandasKind::GroupedAgg`], else [`PandasKind::Scalar`]; read
+/// through [`sparklint_semantic::annotation`].
+fn hinted_kind(ch: &Checker, f: &ast::StmtFunctionDef) -> PandasKind {
+    let first = f
+        .parameters
+        .iter_non_variadic_params()
+        .next()
+        .and_then(|p| p.parameter.annotation.as_deref())
+        .and_then(|a| ch.model.annotation(a));
+    let ret = f.returns.as_deref().and_then(|r| ch.model.annotation(r));
+    if first.is_some_and(Annotation::iterates) || ret.is_some_and(Annotation::iterates) {
+        PandasKind::ScalarIter
+    } else if ret.is_some_and(scalar_return) {
+        PandasKind::GroupedAgg
+    } else {
+        PandasKind::Scalar
+    }
+}
+
+/// A return annotation naming one value, not a batch: `int` / `float` / `bool` / `str` or
+/// a numpy scalar (every union member).
+fn scalar_return(a: &Annotation) -> bool {
+    let m = a.members();
+    !m.types.is_empty()
+        && m.types.iter().all(|t| {
+            matches!(t, Annotation::Name(n) if n.q.as_deref().is_some_and(|q| {
+                matches!(q, "builtins.int" | "builtins.float" | "builtins.bool" | "builtins.str")
+                    || (q.starts_with("numpy.") && q != "numpy.ndarray")
+            }))
+        })
+}
+
+impl UdfTarget<'_, '_> {
+    /// How Spark evaluates this pandas UDF when it wraps `func`: the function type the
+    /// call / decorator gives (positional or `functionType=`), else `func`'s type hints,
+    /// else scalar. `None` when the factory is not `pandas_udf`.
+    pub(crate) fn pandas_kind(&self, ch: &Checker, func: Option<UdfFn>) -> Option<PandasKind> {
+        if self.factory != Factory::PandasUdf {
+            return None;
+        }
+        let given = self.call.and_then(|c| given_function_type(ch, c));
+        Some(given.unwrap_or_else(|| match func {
+            Some(UdfFn::Def(f)) => hinted_kind(ch, f),
+            _ => PandasKind::Scalar,
+        }))
+    }
+
+    /// The kind for every function the UDF may wrap (the function type alone when none
+    /// resolved).
+    pub(crate) fn pandas_kinds(&self, ch: &Checker) -> Vec<PandasKind> {
+        if self.resolved.fns.is_empty() {
+            return self.pandas_kind(ch, None).into_iter().collect();
+        }
+        self.resolved
+            .fns
+            .iter()
+            .filter_map(|w| self.pandas_kind(ch, Some(w.func)))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -417,5 +559,219 @@ mod tests {
             assert_eq!(t.shape, Shape::Decorator);
             assert_eq!(shown_name(t.arg, &t.resolved.fns[0]), "b");
         });
+    }
+
+    const PANDAS: &str = "import numpy as np\n\
+                          import pandas as pd\n\
+                          from typing import Iterator, Optional, Tuple\n\
+                          from pyspark.sql.functions import PandasUDFType\n\
+                          from pyspark.rdd import PythonEvalType\n";
+
+    /// The pandas kinds of the call `needle` (appended as `u = <needle>`), or of the
+    /// decorated `def <name>` when `needle` is `def <name>`.
+    fn kinds_of(body: &str, needle: &str) -> Option<Vec<PandasKind>> {
+        let src = match needle.strip_prefix("def ") {
+            Some(_) => format!("{PRELUDE}{PANDAS}{body}"),
+            None => format!("{PRELUDE}{PANDAS}{body}u = {needle}\n"),
+        };
+        with_checker(&src, &["ALL"], |ch| {
+            if let Some(name) = needle.strip_prefix("def ") {
+                struct D<'s, 'b> {
+                    name: &'s str,
+                    found: Option<&'b ast::StmtFunctionDef>,
+                }
+                impl<'b> Visitor<'b> for D<'_, 'b> {
+                    fn visit_stmt(&mut self, s: &'b Stmt) {
+                        if let Stmt::FunctionDef(f) = s
+                            && f.name.as_str() == self.name
+                        {
+                            self.found = Some(f);
+                        }
+                        visitor::walk_stmt(self, s);
+                    }
+                }
+                let mut d = D { name, found: None };
+                d.visit_body(&ch.module.body);
+                let f = d.found.unwrap_or_else(|| panic!("no def `{name}`"));
+                return decorated_udf(ch, f, Factory::PandasUdf)
+                    .map(|t| t.pandas_kind(ch, Some(UdfFn::Def(f))).into_iter().collect());
+            }
+            struct V<'s, 'b> {
+                src: &'s str,
+                needle: &'s str,
+                found: Option<&'b Expr>,
+            }
+            impl<'b> Visitor<'b> for V<'_, 'b> {
+                fn visit_expr(&mut self, e: &'b Expr) {
+                    if self.found.is_none()
+                        && matches!(e, Expr::Call(_))
+                        && &self.src[e.range()] == self.needle
+                    {
+                        self.found = Some(e);
+                    }
+                    visitor::walk_expr(self, e);
+                }
+            }
+            let mut v = V {
+                src: &src,
+                needle,
+                found: None,
+            };
+            v.visit_body(&ch.module.body);
+            let e = v.found.unwrap_or_else(|| panic!("no call `{needle}`"));
+            udf_target(ch, e).map(|t| t.pandas_kinds(ch))
+        })
+    }
+
+    /// Every pyspark spelling of a pandas UDF's evaluation kind -> the kind.
+    #[test]
+    fn pandas_kind_table() {
+        use PandasKind::{GroupedAgg, GroupedMap, Scalar, ScalarIter, Unknown};
+        const F: &str = "def g(v):\n    return v\n";
+        let cases: &[(&str, &str, Option<&[PandasKind]>)] = &[
+            // call form: no function type, no hints = scalar
+            (F, "pandas_udf(g, 'double')", Some(&[Scalar])),
+            // call form: positional / keyword function type
+            (
+                F,
+                "pandas_udf(g, 'double', PandasUDFType.GROUPED_AGG)",
+                Some(&[GroupedAgg]),
+            ),
+            (
+                F,
+                "pandas_udf(g, 'a long', functionType=PandasUDFType.GROUPED_MAP)",
+                Some(&[GroupedMap]),
+            ),
+            (
+                F,
+                "pandas_udf(f=g, returnType='double', functionType=PandasUDFType.SCALAR_ITER)",
+                Some(&[ScalarIter]),
+            ),
+            (
+                F,
+                "pandas_udf(g, 'double', PandasUDFType.SCALAR)",
+                Some(&[Scalar]),
+            ),
+            // the eval-type constant and its number, also through a name
+            (
+                F,
+                "pandas_udf(g, 'double', PythonEvalType.SQL_GROUPED_AGG_PANDAS_UDF)",
+                Some(&[GroupedAgg]),
+            ),
+            (F, "pandas_udf(g, 'a long', 201)", Some(&[GroupedMap])),
+            (
+                &format!("{F}ft = PandasUDFType.GROUPED_AGG\n"),
+                "pandas_udf(g, 'double', ft)",
+                Some(&[GroupedAgg]),
+            ),
+            (
+                &format!("{F}ft = 204\n"),
+                "pandas_udf(g, 'double', functionType=ft)",
+                Some(&[ScalarIter]),
+            ),
+            // given but unreadable; None = not given
+            (
+                "def h(g, ft):\n    return pandas_udf(g, 'double', ft)\n",
+                "pandas_udf(g, 'double', ft)",
+                Some(&[Unknown]),
+            ),
+            (F, "pandas_udf(g, 'double', None)", Some(&[Scalar])),
+            // factory call without a function (decorator factory): second positional
+            (
+                "",
+                "pandas_udf('double', PandasUDFType.GROUPED_AGG)",
+                Some(&[GroupedAgg]),
+            ),
+            ("", "pandas_udf('double')", Some(&[Scalar])),
+            // decorator forms
+            (
+                "@pandas_udf('double', PandasUDFType.GROUPED_AGG)\ndef a(v):\n    return 1.0\n",
+                "def a",
+                Some(&[GroupedAgg]),
+            ),
+            (
+                "@pandas_udf('double', functionType=PandasUDFType.SCALAR_ITER)\ndef a(it):\n    yield it\n",
+                "def a",
+                Some(&[ScalarIter]),
+            ),
+            (
+                "@pandas_udf(returnType='id long', functionType=PandasUDFType.GROUPED_MAP)\ndef a(pdf):\n    return pdf\n",
+                "def a",
+                Some(&[GroupedMap]),
+            ),
+            (
+                "@pandas_udf('double')\ndef a(v):\n    return v\n",
+                "def a",
+                Some(&[Scalar]),
+            ),
+            // type hints
+            (
+                "@pandas_udf('double')\ndef a(v: pd.Series) -> pd.Series:\n    return v\n",
+                "def a",
+                Some(&[Scalar]),
+            ),
+            (
+                "@pandas_udf('double')\ndef a(v: pd.Series) -> float:\n    return 1.0\n",
+                "def a",
+                Some(&[GroupedAgg]),
+            ),
+            (
+                "@pandas_udf('double')\ndef a(v: pd.DataFrame) -> np.float64:\n    return 1.0\n",
+                "def a",
+                Some(&[GroupedAgg]),
+            ),
+            (
+                "@pandas_udf('double')\ndef a(v: pd.Series) -> Optional[int]:\n    return 1\n",
+                "def a",
+                Some(&[GroupedAgg]),
+            ),
+            (
+                "@pandas_udf('double')\ndef a(v: pd.Series) -> np.ndarray:\n    return v\n",
+                "def a",
+                Some(&[Scalar]),
+            ),
+            (
+                "@pandas_udf('double')\ndef a(it: Iterator[pd.Series]) -> Iterator[pd.Series]:\n    yield from it\n",
+                "def a",
+                Some(&[ScalarIter]),
+            ),
+            (
+                "@pandas_udf('double')\ndef a(it: 'Iterator[Tuple[pd.Series, pd.Series]]'):\n    yield from it\n",
+                "def a",
+                Some(&[ScalarIter]),
+            ),
+            (
+                "@pandas_udf\ndef a(v: pd.Series) -> float:\n    return 1.0\n",
+                "def a",
+                Some(&[GroupedAgg]),
+            ),
+            // the function type wins over hints
+            (
+                "@pandas_udf('double', PandasUDFType.SCALAR)\ndef a(v: pd.Series) -> float:\n    return 1.0\n",
+                "def a",
+                Some(&[Scalar]),
+            ),
+            // call form with hints: per wrapped def (every reaching binding)
+            (
+                "def g(v: pd.Series) -> float:\n    return 1.0\n",
+                "pandas_udf(g, 'double')",
+                Some(&[GroupedAgg]),
+            ),
+            (
+                "if c:\n    def g(v: pd.Series) -> float:\n        return 1.0\nelse:\n    g = lambda v: v\n",
+                "pandas_udf(g, 'double')",
+                Some(&[GroupedAgg, Scalar]),
+            ),
+            // not a pandas UDF
+            (F, "F.udf(g, 'double')", Some(&[])),
+            ("def a(x):\n    return x\n", "def a", None),
+        ];
+        for (body, needle, want) in cases {
+            assert_eq!(
+                kinds_of(body, needle).as_deref(),
+                *want,
+                "{needle} in\n{body}"
+            );
+        }
     }
 }

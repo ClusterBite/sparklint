@@ -30,6 +30,14 @@ for k, v in df.toPandas().to_dict().items():
     print(k, v)
 for col_name, values in df.toPandas().to_dict("list").items():
     print(col_name, values)
+# A pandas frame's items() yields one (label, column) pair per column.
+for col_name, column in df.toPandas().items():
+    print(col_name, column.dtype)
+pdf = df.toPandas()
+for col_name, column in pdf.items():
+    print(col_name, column.dtype)
+for i, row in pdf.iterrows():  # expect: ACT004
+    print(i, row)
 for rec in df.limit(10).toArrow().to_pylist():
     print(rec)
 for rec in df.agg(F.max("a")).toPandas().to_dict("records"):

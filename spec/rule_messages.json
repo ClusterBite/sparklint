@@ -182,7 +182,7 @@
     {
       "help": "Remove the line. If one query misbehaves under AQE, fix that query (a join hint, or a targeted AQE setting) instead of switching AQE off for everything.",
       "id": "aqe-disabled",
-      "message": "Adaptive Query Execution disabled (spark.sql.adaptive.enabled=false): no partition coalescing, skew-join splitting or runtime broadcast conversion for the rest of the session."
+      "message": "Adaptive Query Execution disabled ({key}=false): no partition coalescing, skew-join splitting or runtime broadcast conversion for the rest of the session."
     },
     {
       "help": "Remove the line; to bound task size use spark.sql.adaptive.advisoryPartitionSizeInBytes instead.",
@@ -236,6 +236,11 @@
       "help": "Remove the line. If one reader bug forced it, set it back right after that read (or noqa it with the reason).",
       "id": "pushdown-disabled",
       "message": "{key}=false: {format} scans stop using row-group min/max statistics to skip data, so every filtered read decodes all of it."
+    },
+    {
+      "help": "Remove the line (the default is true). If one reader bug forced it, set it back right after that read (or noqa it with the reason).",
+      "id": "parser-pushdown-disabled",
+      "message": "{key}=false: {format} reads stop applying filters while parsing, so every row is converted in full before the filter drops it."
     },
     {
       "help": "Drop the option (the default pushes filters down), or put the filter into the `query`/`dbtable` subquery yourself.",
@@ -298,24 +303,29 @@
   ],
   "CFG013": [
     {
-      "help": "Remove it (Databricks: \"Don't set this property\"). To bound partition size use spark.sql.adaptive.advisoryPartitionSizeInBytes / coalescePartitions.minPartitionSize.",
+      "help": "Remove it (Databricks: \"Don't set this property\"). To control partition size use spark.sql.adaptive.advisoryPartitionSizeInBytes / coalescePartitions.minPartitionSize; to make AQE follow the advisory size, set spark.sql.adaptive.coalescePartitions.parallelismFirst=false.",
       "id": "min-partition-num",
-      "message": "{key}={value} overrides AQE's minPartitionSize: AQE can no longer merge small post-shuffle partitions below this count, so small shuffles keep many tiny tasks (and small output files)."
+      "message": "{key}={value} makes AQE keep about {value} post-shuffle partitions or more: the coalescing target shrinks to the shuffle size / {value} (on Databricks it also overrides minPartitionSize), so small shuffles keep many tiny tasks (and small output files). The key is deprecated since Spark 3.2."
+    },
+    {
+      "help": "Remove it. AQE coalesces post-shuffle partitions by size: spark.sql.adaptive.advisoryPartitionSizeInBytes / coalescePartitions.minPartitionSize.",
+      "id": "legacy-key",
+      "message": "{key}={value} is a Spark 2.x setting that Spark 3.0 and later ignore: it no longer sets a minimum post-shuffle partition count."
     }
   ],
   "CFG014": [
     {
-      "help": "Remove the line (usually a workaround for one old codegen-size or reader-type error). If one query still needs it, set it back right after that query, or noqa it with the reason.",
+      "help": "Remove the line (usually a workaround for one old codegen-size or reader-type error). If one query still needs it, set it back right after that query, or noqa it with the reason. On Photon compute the cost falls on the operators and scans that run in the Spark engine (Photon runs its own columnar engine).",
       "id": "whole-stage-codegen",
       "message": "{key}=false turns off whole-stage code generation: every operator of every query runs row by row through virtual iterator calls instead of one compiled loop, multiplying CPU time for the whole session."
     },
     {
-      "help": "Remove the line (usually a workaround for one old codegen-size or reader-type error). If one query still needs it, set it back right after that query, or noqa it with the reason.",
+      "help": "Remove the line (usually a workaround for one old codegen-size or reader-type error). If one query still needs it, set it back right after that query, or noqa it with the reason. On Photon compute the cost falls on the operators and scans that run in the Spark engine (Photon runs its own columnar engine).",
       "id": "parquet-vectorized-reader",
       "message": "{key}=false makes every Parquet/Delta scan decode values row by row instead of in columnar batches, multiplying CPU time for the whole session."
     },
     {
-      "help": "Remove the line (usually a workaround for one old codegen-size or reader-type error). If one query still needs it, set it back right after that query, or noqa it with the reason.",
+      "help": "Remove the line (usually a workaround for one old codegen-size or reader-type error). If one query still needs it, set it back right after that query, or noqa it with the reason. On Photon compute the cost falls on the operators and scans that run in the Spark engine (Photon runs its own columnar engine).",
       "id": "orc-vectorized-reader",
       "message": "{key}=false makes every ORC scan decode values row by row instead of in columnar batches, multiplying CPU time for the whole session."
     }
@@ -330,6 +340,11 @@
       "help": "Remove the line (usually left from a plan comparison or a benchmark). If one query needs it off, set it back right after that query, or noqa it with the reason.",
       "id": "dynamic-partition-pruning",
       "message": "{key}=false turns off dynamic partition pruning: a join on a partition column reads every partition of the big table instead of only the ones the small side selects."
+    },
+    {
+      "help": "Remove the line (usually left from a plan comparison or a benchmark). If one query needs it off, set it back right after that query, or noqa it with the reason.",
+      "id": "exchange-reuse",
+      "message": "{key}=false turns off exchange reuse: dynamic partition pruning only runs by reusing the join's broadcast (by default), so a join on a partition column reads every partition, and a subplan used twice in one query (a self-join, a CTE read twice) runs its shuffle again."
     }
   ],
   "CFG016": [
@@ -756,6 +771,11 @@
       "help": "Build the full list first: df.withColumnsRenamed({old: new, ...}) (Spark >= 3.4), df.drop(*cols), or one df.select(...).",
       "id": "loop",
       "message": ".{method}() in a loop adds one plan node per iteration — batch it into one call."
+    },
+    {
+      "help": "Build the full list first: df.withColumnsRenamed({old: new, ...}) (Spark >= 3.4), df.drop(*cols), or one df.select(...).",
+      "id": "reduce",
+      "message": "functools.reduce(...{method}...) adds one plan node per element — batch it into one call."
     }
   ],
   "PRF003": [

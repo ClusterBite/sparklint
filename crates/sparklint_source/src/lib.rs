@@ -38,6 +38,9 @@
 //!   `%R <code>` with arguments on the same line are IPython LINE magics (ipython-sql /
 //!   JupySQL, rpy2): the rest of the cell is Python ([`IPYTHON_LINE_MAGICS`]).
 
+pub mod spark_conf;
+pub mod spark_settings;
+
 use std::path::{Path, PathBuf};
 
 use ruff_notebook::Notebook;

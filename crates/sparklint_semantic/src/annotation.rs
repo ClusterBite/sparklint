@@ -13,10 +13,15 @@
 //! - [`Annotation::kinds`]: the return-kind summary (`returns.rs`, UDF006).
 //!
 //! A new typing spelling is taught in [`form`] (or [`Annotation::read`]) once.
+//!
+//! Def parameter and return annotations are read once by the builder (in the scope the
+//! def is evaluated in); [`SemanticModel::annotation`] hands them out.
 
 use ruff_python_ast::{self as ast, Expr};
+use ruff_text_size::Ranged;
 
 use crate::api;
+use crate::model::SemanticModel;
 use crate::returns::{Kind, Kinds, kind_of_ty};
 use crate::types::{Elem, Ty, TypeInfo};
 
@@ -73,6 +78,9 @@ pub enum Form {
     Wrapper,
     /// List-like containers (element = the first argument).
     List,
+    /// Iterators (`Iterator[X]`, `Iterable[X]`, `Generator[X, ..]`): list-like to the
+    /// oracle, and the pandas UDF iterator form.
+    Iterator,
     Dict,
     Tuple,
     Set,
@@ -85,8 +93,8 @@ pub fn form(name: &str) -> Form {
         "Optional" => Form::Optional,
         "Union" => Form::Union,
         "Annotated" | "Final" | "ClassVar" => Form::Wrapper,
-        "list" | "List" | "Sequence" | "Iterable" | "Iterator" | "Generator" | "Collection"
-        | "MutableSequence" => Form::List,
+        "list" | "List" | "Sequence" | "Collection" | "MutableSequence" => Form::List,
+        "Iterable" | "Iterator" | "Generator" => Form::Iterator,
         "dict" | "Dict" | "Mapping" | "MutableMapping" => Form::Dict,
         "tuple" | "Tuple" => Form::Tuple,
         "set" | "Set" | "FrozenSet" | "frozenset" => Form::Set,
@@ -200,6 +208,14 @@ impl Annotation {
         }
     }
 
+    /// A union member is an iterator form (`Iterator[X]`, `Optional[Iterable[X]]`,
+    /// `"Generator[X, None, None]"`); a bare unsubscripted `Iterator` is not.
+    pub fn iterates(&self) -> bool {
+        self.members().types.iter().any(
+            |t| matches!(t, Annotation::Subscript { base, .. } if base.form() == Form::Iterator),
+        )
+    }
+
     /// The oracle projection: the type a value annotated this way has.
     ///
     /// `Union[..]` = its one resolvable non-None member (unresolvable members are
@@ -246,7 +262,7 @@ impl Annotation {
                         _ => None,
                     }
                 }
-                Form::List => {
+                Form::List | Form::Iterator => {
                     let elem = args
                         .first()
                         .and_then(Annotation::type_info)
@@ -288,6 +304,14 @@ impl Annotation {
     }
 }
 
+impl SemanticModel<'_> {
+    /// The normalised annotation of a def parameter or return (`ann` = the annotation
+    /// expression); `None` for any other expression.
+    pub fn annotation(&self, ann: &Expr) -> Option<&Annotation> {
+        self.annotations.get(&ann.range())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,7 +339,7 @@ mod tests {
             panic!("no def");
         };
         let r = f.returns.as_ref().expect("annotated");
-        let a = &model.return_annotations[&r.range()];
+        let a = &model.annotations[&r.range()];
         (a.type_info().map(|t| t.ty), a.kinds().top())
     }
 
@@ -354,6 +378,50 @@ mod tests {
                 t => t,
             });
             assert_eq!((t, k), (*ty, *kind), "{ann}");
+        }
+    }
+
+    /// `Annotation::iterates` for the return annotation `ann`.
+    fn iterates(ann: &str) -> bool {
+        let full = format!(
+            "{PRELUDE}import collections.abc\nfrom typing import Iterable, Generator\nimport pandas as pd\ndef f(x) -> {ann}:\n    pass\n"
+        );
+        let m = ruff_python_parser::parse_module(&full)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &m,
+            TextSize::of(full.as_str()),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let Some(Stmt::FunctionDef(f)) = m.body.last() else {
+            panic!("no def");
+        };
+        model
+            .annotation(f.returns.as_deref().expect("annotated"))
+            .expect("recorded")
+            .iterates()
+    }
+
+    #[test]
+    fn iterator_forms() {
+        let cases: &[(&str, bool)] = &[
+            ("Iterator[pd.Series]", true),
+            ("Iterable[pd.Series]", true),
+            ("Generator[pd.Series, None, None]", true),
+            ("typing.Iterator[pd.Series]", true),
+            ("collections.abc.Iterator[pd.Series]", true),
+            ("'Iterator[pd.Series]'", true),
+            ("Optional[Iterator[pd.Series]]", true),
+            ("Iterator[pd.Series] | None", true),
+            ("Iterator", false),
+            ("pd.Series", false),
+            ("List[pd.Series]", false),
+            ("float", false),
+        ];
+        for (ann, want) in cases {
+            assert_eq!(iterates(ann), *want, "{ann}");
         }
     }
 }

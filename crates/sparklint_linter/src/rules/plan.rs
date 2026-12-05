@@ -9,10 +9,13 @@ use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use sparklint_semantic::call_run::RunKind;
+use sparklint_semantic::chain::{Walk, agreed};
 use sparklint_semantic::columns::{self, ColumnRefs, column_args, mentions_name};
+use sparklint_semantic::handle::Kind;
 use sparklint_semantic::transform;
 use sparklint_semantic::{
-    BindingId, Hops, SparkCall, SqlCond as JoinCond, SqlSite, SqlSiteKind, Ty, str_literal,
+    BindingId, Hops, SparkCall, SqlSite, SqlSiteKind, Ty, condition::Conjunct, condition::JoinCond,
+    str_literal,
 };
 
 use super::Rule;
@@ -20,7 +23,7 @@ use super::describe::short;
 use super::flow::{self, Sink};
 use super::helpers::*;
 use super::msg::Msg;
-use super::plan_facts::{Conj, conjuncts, join_cond, small_side};
+use super::plan_facts::small_side;
 use crate::checker::{Checker, Node};
 use crate::diagnostic::{Edit, Fix, Severity};
 use crate::msg;
@@ -271,7 +274,9 @@ pub fn non_equi_join(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     let Some(on) = sc.arg(1, "on") else {
         return;
     };
-    if join_cond(ch, on, 0) != JoinCond::NonEqui {
+    // No usable equi-key: an equality inside an OR (PRF032's case when it wins at
+    // this site) or under `~` is none either.
+    if ch.model.condition(on).join_cond() != JoinCond::NonEqui {
         return;
     }
     let small = small_side(ch, c, rt);
@@ -295,9 +300,12 @@ pub fn or_join_condition(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     let Some(on) = sc.arg(1, "on") else {
         return;
     };
-    let mut cs = Vec::new();
-    conjuncts(ch, on, Hops::DEFAULT, &mut cs);
-    if !cs.contains(&Conj::OrWithEq) || cs.iter().any(|k| matches!(k, Conj::Equi | Conj::Unknown)) {
+    let cs = ch.model.condition(on).join_keys();
+    if !cs.contains(&Conjunct::OrWithEq)
+        || cs
+            .iter()
+            .any(|k| matches!(k, Conjunct::Equi | Conjunct::Unknown))
+    {
         return;
     }
     let small = small_side(ch, c, rt);
@@ -393,52 +401,62 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
     let Some(refs) = predicate_refs(ch, pred, site) else {
         return;
     };
-    // Walk down the receiver chain; remember columns created above the explode.
+    // Walk down the receiver chain (one binding per name, no if-arms); remember columns
+    // created above the explode.
+    let walk = Walk {
+        if_arms: false,
+        ..Walk::DEFAULT
+    };
+    let paths = ch
+        .model
+        .chain(recv, walk, &mut |e| {
+            let sc = ch.model.spark_call(e).filter(|sc| sc.is_dataframe())?;
+            explode_outputs(ch, &sc).is_none().then_some(sc.receiver)
+        })
+        .paths();
+    // Past a name with several bindings the walk stops (the steps every path shares).
+    let (path, usable) = match &paths[..] {
+        [p] => (p, p.steps.len()),
+        [p, ..] => (p, agreed(&paths, |s| s.expr.range())),
+        [] => return,
+    };
     let mut later: Vec<(String, &Expr)> = Vec::new();
-    let mut e = recv;
-    let mut same_expr = true;
-    let mut hops = Hops::DEFAULT;
-    let (explode_range, outputs) = loop {
-        if let Some(sc) = ch.model.spark_call(e)
-            && sc.is_dataframe()
-        {
-            let (cc, r, mm) = (sc.call, sc.receiver, sc.method);
-            match mm {
-                "withColumn" => {
-                    let name = cc
-                        .arguments
-                        .args
-                        .first()
-                        .and_then(|a| ch.model.exact_text(a));
-                    let (Some(n), Some(v)) = (name, cc.arguments.args.get(1)) else {
-                        return; // a column we cannot name could be the filter's
-                    };
-                    if is_explode_call(ch, v) {
-                        break (method_range(e), vec![n]);
-                    }
-                    later.push((n, v));
-                }
-                "select" => {
-                    if let Some(outs) = select_explode_outputs(ch, cc) {
-                        break (method_range(e), outs);
-                    }
-                    // A select drops/renames columns: stop (refs may be new names).
-                    return;
-                }
-                _ if commutes_with_filter(&sc) => {}
-                _ => return,
+    for step in &path.steps[..usable] {
+        let Some(sc) = ch.model.spark_call(step.expr) else {
+            return;
+        };
+        match sc.method {
+            "withColumn" => {
+                let name = sc
+                    .call
+                    .arguments
+                    .args
+                    .first()
+                    .and_then(|a| ch.model.exact_text(a));
+                let (Some(n), Some(v)) = (name, sc.call.arguments.args.get(1)) else {
+                    return; // a column we cannot name could be the filter's
+                };
+                later.push((n, v));
             }
-            e = r;
-            continue;
+            // A select drops/renames columns: stop (refs may be new names).
+            "select" => return,
+            _ if commutes_with_filter(&sc) => {}
+            _ => return,
         }
-        if let Some((v, h)) = ch.model.hop_one(e, hops) {
-            hops = h;
-            same_expr = false;
-            e = v;
-            continue;
-        }
+    }
+    if paths.len() != 1 {
+        return;
+    }
+    let Some(root) = path.root else { return };
+    let Some(outputs) = ch
+        .model
+        .spark_call(root)
+        .filter(|sc| sc.is_dataframe())
+        .and_then(|sc| explode_outputs(ch, &sc))
+    else {
         return;
     };
+    let (explode_range, same_expr) = (method_range(root), !path.crossed);
     // Columns derived from the explode output after it.
     let mut derived: FxHashSet<String> = outputs.into_iter().collect();
     for (name, v) in later.iter().rev() {
@@ -461,6 +479,20 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
         return;
     }
     ch.report(msg!(PRF012, range));
+}
+
+/// The columns an explode step creates: `withColumn(name, explode(..))` with a
+/// readable name, or a `select` with explode outputs.
+fn explode_outputs(ch: &Checker, sc: &SparkCall) -> Option<Vec<String>> {
+    match sc.method {
+        "withColumn" => {
+            let args = &sc.call.arguments.args;
+            let n = ch.model.exact_text(args.first()?)?;
+            is_explode_call(ch, args.get(1)?).then(|| vec![n])
+        }
+        "select" => select_explode_outputs(ch, sc.call),
+        _ => None,
+    }
 }
 
 // ------------------------------------------------------------------ PRF015
@@ -972,6 +1004,9 @@ const GROUP_MAP_FNS: &[&str] = &[
     "transformWithState",
 ];
 
+/// The groupings PRF035 reads under a GroupedData handle.
+const PRF035_GROUPINGS: &[Kind] = Kind::GROUPINGS;
+
 /// Streaming stateful grouped functions: one group = one state and one task per batch.
 const STATEFUL_FNS: &[&str] = &[
     "applyInPandasWithState",
@@ -991,13 +1026,25 @@ pub fn keyless_grouped_pandas(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr)
     if sc.class() != Ty::GroupedData {
         return;
     }
-    let Some(group) = grouping_call(ch, sc.receiver) else {
+    // The grouping under the GroupedData handle: chained, or held in a name (every
+    // reaching binding and if-expression arm must be a grouping of a frame that does
+    // not fit the driver).
+    let Some(under) = ch.model.handle(sc.receiver, PRF035_GROUPINGS) else {
         return;
     };
-    let Some(g) = ch.model.spark_call_named(group, &["groupBy", "groupby"]) else {
+    if under.any_fits_driver() {
+        return;
+    }
+    let Some(groups) = under
+        .handles
+        .iter()
+        .map(|h| ch.model.spark_call(h.step))
+        .collect::<Option<Vec<_>>>()
+    else {
         return;
     };
-    if !g.is_dataframe() || g.driver_sized() {
+    let g = &groups[0];
+    if groups.iter().any(|g| grouping_keys(ch, g.call).is_none()) {
         return;
     }
     let Some(keys) = grouping_keys(ch, g.call) else {
@@ -1013,20 +1060,6 @@ pub fn keyless_grouped_pandas(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr)
         loop_variant(ch, expr, &PRF035, &PRF035_LOOP)
     };
     ch.report(msg!(v, method_range(expr), grouping, method = sc.method));
-}
-
-/// The expression that produced a `GroupedData` receiver: the receiver itself, or the
-/// value of the single binding of a name receiver (`g = df.groupBy(); g.applyInPandas(..)`).
-fn grouping_call<'a>(ch: &Checker<'a>, recv: &'a Expr) -> Option<&'a Expr> {
-    match recv {
-        Expr::Call(_) => Some(recv),
-        Expr::Name(_) => ch
-            .model
-            .hop_one(recv, Hops::DEFAULT)
-            .map(|(v, _)| v)
-            .filter(|v| v.is_call_expr()),
-        _ => None,
-    }
 }
 
 /// A grouping that makes one global group.

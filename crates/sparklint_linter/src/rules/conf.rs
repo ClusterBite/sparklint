@@ -3,21 +3,26 @@
 //! **Matcher.** [`writes`] is the one matcher for Spark config writes with a constant
 //! key — `spark.conf.set(k, v)` / `unset(k)`, `SparkSession.builder.config(k, v)` (also
 //! `config(map={...})`, a dict bound to a name), `SparkConf().set/setIfMissing/setAll`
-//! and `spark.sql("SET k = v")` (through `sparklint_semantic::sql`) — and [`file_sets`]
-//! answers "does this file set key k". CFG003 (static confs at runtime), STM001
+//! and `spark.sql("SET k = v")` (through `sparklint_semantic::sql`) — and [`in_force`]
+//! answers "which value of setting X is in force at this call". CFG003 (static confs at runtime), STM001
 //! (session checkpoint default) and other analyses use them too; no rule matches
 //! config keys in source text.
 //!
 //! **Config-value rules.** A rule that judges the value a config key is set to is one
-//! [`Conf`] row on its `Rule` (`Rule::new("CFG0nn").conf(&Conf::new(KEYS, verdict))`):
-//! the session keys it watches (with their usual casing, matched case-insensitively),
-//! optionally the table properties it watches in `spark.sql` `TBLPROPERTIES (..)`
+//! [`Conf`] row on its `Rule` (`Rule::new("CFG0nn").conf(&Conf::new(MEANINGS, verdict))`):
+//! the settings it watches, by their [`Meaning`] tag in the Spark settings catalogue
+//! (`sparklint_source::spark_settings`: keys, aliases, display casing, owner),
+//! optionally the table properties it watches in `spark.sql` `TBLPROPERTIES (..)`,
+//! writer V2 `tableProperty(k, v)` and Delta builder `property(k, v)` chains
 //! (`.table(PROPS, table_verdict)`), and verdict functions that turn a value into a
 //! [`Finding`]. This module owns the rest: one [`writes`] per call for all enabled rows,
-//! per-key dispatch, the display name of the key ([`Setting::key`]), recording, the
-//! "set back later" downgrade (a flagged write that a later write of the same key in
-//! the file undoes — another value or `spark.conf.unset(k)` — is a scoped workaround:
-//! it stays reported, at info), table properties and reporting. Rules with an extra
+//! per-key dispatch, the display name of the key ([`Setting::key`]), whether a write
+//! takes effect at all ([`takes_effect`]: a launch-time setting written on a running
+//! session does nothing; CFG003 reports it and no verdict sees it), recording, the
+//! "set back later" downgrade (a flagged write that a later EFFECTIVE write of the same
+//! key in the file undoes — a value the verdict accepts, or `spark.conf.unset(k)` — is
+//! a scoped workaround: it stays reported, at info; a repeat of the flagged value is no
+//! restore), table properties and reporting. Rules with an extra
 //! shape keep a separate hook on the same `Rule` (CFG008's JDBC-reader half,
 //! `config_stream::jdbc_pushdown_disabled`; IOD019's writer option).
 //!
@@ -36,12 +41,14 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::TextRange;
 use rustc_hash::FxHashMap;
+use sparklint_semantic::chain::{self, Budget, Unknown, Walk};
 use sparklint_semantic::{Hops, SqlText, Ty, call_arg};
+use sparklint_source::spark_settings::{self as catalogue, Meaning, Meaning as M, Owner};
 
 use super::Rule;
 use super::helpers::*;
-use super::msg::{Args, Msg};
-use crate::checker::Checker;
+use super::msg::{Args, Msg, Show};
+use crate::checker::{Checker, Node};
 use crate::config::LinterSettings;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::finding;
@@ -50,11 +57,7 @@ use crate::finding;
 pub const RULES: &[Rule] = &[
     Rule::new("CFG001")
         .conf(&Conf::new(
-            &[
-                "spark.sql.adaptive.enabled",
-                "spark.sql.adaptive.coalescePartitions.enabled",
-                "spark.sql.adaptive.skewJoin.enabled",
-            ],
+            &[M::AqeEnabled, M::AqeCoalesce, M::AqeSkewJoin],
             aqe_disabled,
         ))
         .msgs(&[CFG001_AQE, CFG001_COALESCE, CFG001_SKEW]),
@@ -67,22 +70,20 @@ pub const RULES: &[Rule] = &[
     Rule::new("CFG008")
         .conf(&Conf::new(
             &[
-                "spark.sql.parquet.filterPushdown",
-                "spark.sql.orc.filterPushdown",
+                M::ParquetFilterPushdown,
+                M::OrcFilterPushdown,
+                M::CsvFilterPushdown,
+                M::JsonFilterPushdown,
+                M::AvroFilterPushdown,
             ],
             predicate_pushdown_disabled,
         ))
         .call(super::config_stream::jdbc_pushdown_disabled)
-        .msgs(&[CFG008, super::config_stream::CFG008_JDBC]),
+        .msgs(&[CFG008, CFG008_PARSER, super::config_stream::CFG008_JDBC]),
     Rule::new("CFG009")
         .conf(
             &Conf::new(
-                &[
-                    "spark.databricks.delta.optimizeWrite.enabled",
-                    "spark.databricks.delta.autoCompact.enabled",
-                    "spark.databricks.delta.properties.defaults.autoOptimize.optimizeWrite",
-                    "spark.databricks.delta.properties.defaults.autoOptimize.autoCompact",
-                ],
+                &[M::OptimizeWrite, M::AutoCompact],
                 delta_file_compaction_disabled,
             )
             .table(
@@ -95,45 +96,36 @@ pub const RULES: &[Rule] = &[
         )
         .msgs(&[CFG009, CFG009_TABLE]),
     Rule::new("CFG010")
-        .conf(&Conf::new(
-            &["spark.databricks.io.cache.enabled"],
-            disk_cache_disabled,
-        ))
+        .conf(&Conf::new(&[M::DiskCache], disk_cache_disabled))
         .msgs(&[CFG010]),
     Rule::new("CFG011")
         .conf(&Conf::new(
-            &["spark.sql.execution.arrow.maxRecordsPerBatch"],
+            &[M::ArrowMaxRecordsPerBatch],
             arrow_batch_size_extreme,
         ))
         .msgs(&[CFG011_UNLIMITED, CFG011_HIGH, CFG011_LOW]),
     Rule::new("CFG012")
         .conf(&Conf::new(
             &[
-                "spark.sql.files.maxPartitionBytes",
-                "spark.sql.adaptive.advisoryPartitionSizeInBytes",
-                // Spark 3.0 name of the advisory size (still read as a fallback).
-                "spark.sql.adaptive.shuffle.targetPostShuffleInputSize",
-                "spark.sql.files.openCostInBytes",
+                M::MaxPartitionBytes,
+                M::AdvisoryPartitionSize,
+                M::FileOpenCost,
             ],
             file_partition_size_extreme,
         ))
         .msgs(&[CFG012_OPEN_COST, CFG012_HIGH, CFG012_LOW]),
     Rule::new("CFG013")
         .conf(&Conf::new(
-            &[
-                "spark.sql.adaptive.coalescePartitions.minPartitionNum",
-                // Spark 3.0 name.
-                "spark.sql.adaptive.minNumPostShufflePartitions",
-            ],
+            &[M::MinPartitionNum, M::LegacyMinPostShufflePartitions],
             aqe_min_partition_num_set,
         ))
-        .msgs(&[CFG013]),
+        .msgs(&[CFG013, CFG013_LEGACY]),
     Rule::new("CFG014")
         .conf(&Conf::new(
             &[
-                "spark.sql.codegen.wholeStage",
-                "spark.sql.parquet.enableVectorizedReader",
-                "spark.sql.orc.enableVectorizedReader",
+                M::WholeStageCodegen,
+                M::ParquetVectorizedReader,
+                M::OrcVectorizedReader,
             ],
             engine_acceleration_disabled,
         ))
@@ -141,42 +133,36 @@ pub const RULES: &[Rule] = &[
     Rule::new("CFG015")
         .conf(&Conf::new(
             &[
-                "spark.databricks.optimizer.dynamicFilePruning",
-                "spark.sql.optimizer.dynamicPartitionPruning.enabled",
+                M::DynamicFilePruning,
+                M::DynamicPartitionPruning,
+                M::ExchangeReuse,
             ],
             dynamic_pruning_disabled,
         ))
-        .msgs(&[CFG015_FILE, CFG015_PARTITION]),
+        .msgs(&[CFG015_FILE, CFG015_PARTITION, CFG015_REUSE]),
     Rule::new("CFG016")
-        .conf(&Conf::new(
-            &["spark.sql.broadcastTimeout"],
-            broadcast_timeout_raised,
-        ))
+        .conf(&Conf::new(&[M::BroadcastTimeout], broadcast_timeout_raised))
         .msgs(&[CFG016_NEVER, CFG016_RAISED]),
     Rule::new("CFG017")
         .conf(&Conf::new(
-            &["spark.driver.maxResultSize"],
+            &[M::DriverMaxResultSize],
             driver_result_limit_removed,
         ))
         .msgs(&[CFG017_UNLIMITED, CFG017_HUGE]),
     Rule::new("CFG018")
         .conf(&Conf::new(
             &[
-                "spark.shuffle.compress",
-                "spark.shuffle.spill.compress",
-                "spark.broadcast.compress",
-                "spark.sql.inMemoryColumnarStorage.compressed",
+                M::ShuffleCompress,
+                M::ShuffleSpillCompress,
+                M::BroadcastCompress,
+                M::ColumnarCacheCompressed,
             ],
             io_compression_disabled,
         ))
         .msgs(&[CFG018_SHUFFLE, CFG018_SPILL, CFG018_BROADCAST, CFG018_CACHE]),
     Rule::new("CFG019")
         .conf(
-            &Conf::new(
-                &["spark.databricks.delta.properties.defaults.enableDeletionVectors"],
-                deletion_vectors_disabled,
-            )
-            .table(
+            &Conf::new(&[M::DeletionVectors], deletion_vectors_disabled).table(
                 &["delta.enableDeletionVectors"],
                 deletion_vectors_property_off,
             ),
@@ -184,11 +170,7 @@ pub const RULES: &[Rule] = &[
         .msgs(&[CFG019, CFG019_TABLE]),
     Rule::new("CFG020")
         .conf(
-            &Conf::new(
-                &["spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols"],
-                file_statistics_disabled,
-            )
-            .table(
+            &Conf::new(&[M::DataSkippingNumIndexedCols], file_statistics_disabled).table(
                 &[
                     "delta.dataSkippingNumIndexedCols",
                     "delta.dataSkippingStatsColumns",
@@ -199,20 +181,14 @@ pub const RULES: &[Rule] = &[
         .msgs(&[CFG020_NONE, CFG020_ALL]),
     Rule::new("CFG021")
         .conf(&Conf::new(
-            &[
-                "spark.sql.optimizer.excludedRules",
-                "spark.sql.adaptive.optimizer.excludedRules",
-            ],
+            &[M::OptimizerExcludedRules, M::AqeOptimizerExcludedRules],
             optimizer_rules_excluded,
         ))
         .msgs(&[CFG021]),
     Rule::new("CFG022")
         .conf(
-            &Conf::new(
-                &["spark.databricks.delta.properties.defaults.targetFileSize"],
-                target_file_size_default_small,
-            )
-            .table(&["delta.targetFileSize"], target_file_size_property_small),
+            &Conf::new(&[M::TargetFileSize], target_file_size_default_small)
+                .table(&["delta.targetFileSize"], target_file_size_property_small),
         )
         .msgs(&[CFG022, CFG022_TABLE]),
 ];
@@ -222,8 +198,13 @@ pub const RULES: &[Rule] = &[
 /// A session config value as a verdict sees it.
 #[derive(Debug, Clone, Copy)]
 pub struct Setting<'a> {
-    /// The watched key, with the usual casing from the row (for messages).
+    /// The key as the catalogue spells it (usual casing, for messages).
     pub key: &'static str,
+    /// What the key means (the catalogue's tag): verdicts branch on it, never on the
+    /// key text.
+    pub meaning: Meaning,
+    /// Who owns the key (a session switch or a table default ...).
+    pub owner: Owner,
     /// Normalised constant value text (`"false"`, `"-1"`, `"10m"`).
     pub value: &'a str,
     /// How the write reaches Spark (a launch-time key set on a running session is
@@ -237,7 +218,20 @@ pub struct Setting<'a> {
 pub struct Prop {
     /// The watched property, with the usual casing from the row.
     pub key: &'static str,
+    /// What the property means (the settings catalogue's tag): verdicts branch on it,
+    /// never on the key text.
+    pub meaning: Option<Meaning>,
     pub value: String,
+}
+
+impl Prop {
+    fn new(key: &'static str, value: String) -> Self {
+        Prop {
+            key,
+            meaning: catalogue::lookup(key).and_then(|k| k.meaning()),
+            value,
+        }
+    }
 }
 
 /// What a verdict reports: the message variant (rendered message and help) and the
@@ -289,11 +283,11 @@ pub type Verdict = fn(&Setting<'_>) -> Option<Finding>;
 /// never empty): at most one finding per statement.
 pub type TableVerdict = fn(&[Prop]) -> Option<Finding>;
 
-/// One config-value rule: the keys it watches and its verdicts (see the module doc).
+/// One config-value rule: the settings it watches and its verdicts (see the module doc).
 #[derive(Debug)]
 pub struct Conf {
-    /// Session config keys with their usual casing (matched case-insensitively).
-    pub keys: &'static [&'static str],
+    /// The catalogue meanings it watches (every key with that tag).
+    pub keys: &'static [Meaning],
     pub verdict: Verdict,
     /// Table properties with their usual casing (matched case-insensitively).
     pub table_keys: &'static [&'static str],
@@ -301,7 +295,7 @@ pub struct Conf {
 }
 
 impl Conf {
-    pub const fn new(keys: &'static [&'static str], verdict: Verdict) -> Self {
+    pub const fn new(keys: &'static [Meaning], verdict: Verdict) -> Self {
         Self {
             keys,
             verdict,
@@ -317,12 +311,8 @@ impl Conf {
         self
     }
 
-    /// The watched key matching lower-cased `key`, in its usual casing.
-    fn key(&self, key: &str) -> Option<&'static str> {
-        self.keys
-            .iter()
-            .copied()
-            .find(|k| k.eq_ignore_ascii_case(key))
+    fn watches(&self, m: Meaning) -> bool {
+        self.keys.contains(&m)
     }
 
     fn table_key(&self, key: &str) -> Option<&'static str> {
@@ -340,6 +330,8 @@ pub struct ConfWrite {
     /// Lower-cased key.
     pub key: String,
     pub at: TextRange,
+    /// The value written (see [`Write::value`]).
+    pub value: Option<String>,
     /// `Some` when the rule flags this write.
     pub diag: Option<Diagnostic>,
 }
@@ -349,14 +341,34 @@ pub struct ConfWrite {
 /// `spark.sql` statement are judged and reported here.
 pub(crate) fn on_call(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     for w in writes(ch, c, expr) {
+        let Some(known) = catalogue::lookup(&w.key) else {
+            continue;
+        };
+        let Some(meaning) = known.meaning() else {
+            continue;
+        };
+        // A table property written as a session setting configures nothing.
+        if known.owner() == Owner::DeltaTable {
+            continue;
+        }
+        if !ch.hooks.conf.iter().any(|(_, r)| r.watches(meaning)) {
+            continue;
+        }
+        // A write that does nothing is CFG003's; value verdicts never see it, and it
+        // sets nothing back.
+        if !takes_effect(ch, &w) {
+            continue;
+        }
         for i in 0..ch.hooks.conf.len() {
             let (code, row) = ch.hooks.conf[i];
-            let Some(key) = row.key(&w.key) else {
+            if !row.watches(meaning) {
                 continue;
-            };
+            }
             let diag = w.value.as_deref().and_then(|value| {
                 let s = Setting {
-                    key,
+                    key: known.name,
+                    meaning,
+                    owner: known.owner(),
                     value,
                     via: w.via,
                     settings: ch.settings,
@@ -367,6 +379,7 @@ pub(crate) fn on_call(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
                 code,
                 key: w.key.clone(),
                 at: w.at,
+                value: w.value.clone(),
                 diag,
             });
         }
@@ -375,11 +388,12 @@ pub(crate) fn on_call(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
         return;
     }
     // `ALTER TABLE .. SET TBLPROPERTIES ('delta.x' = 'false')`, `CREATE TABLE ..
-    // TBLPROPERTIES (..)`.
-    let Some(q) = session_sql(ch, c, expr) else {
-        return;
+    // TBLPROPERTIES (..)`; `df.writeTo(t).tableProperty(k, v)…` and Delta's
+    // `DeltaTable.create(spark).property(k, v)…` (one finding per chain).
+    let props = match session_sql(ch, c, expr) {
+        Some(q) => q.properties("TBLPROPERTIES"),
+        None => chain_properties(ch, expr),
     };
-    let props = q.properties("TBLPROPERTIES");
     if props.is_empty() {
         return;
     }
@@ -390,12 +404,7 @@ pub(crate) fn on_call(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
         };
         let mine: Vec<Prop> = props
             .iter()
-            .filter_map(|(k, v)| {
-                row.table_key(k).map(|key| Prop {
-                    key,
-                    value: v.clone(),
-                })
-            })
+            .filter_map(|(k, v)| row.table_key(k).map(|key| Prop::new(key, v.clone())))
             .collect();
         if mine.is_empty() {
             continue;
@@ -414,7 +423,10 @@ pub(crate) fn on_finish(ch: &mut Checker) {
     }
 }
 
-/// Report `code`'s flagged writes; a write undone later in the file is info.
+/// Report `code`'s flagged writes; a write undone later in the file is info: some
+/// later write of the same key in the file ([`FileSettings`], strictly after it) takes
+/// effect and is not one `code` flags (an accepted value, an unset, a value that is
+/// not constant).
 fn finish(ch: &mut Checker, code: &'static str) {
     let mut mine: Vec<ConfWrite> = Vec::new();
     ch.state.conf_writes.retain_mut(|w| {
@@ -423,6 +435,7 @@ fn finish(ch: &mut Checker, code: &'static str) {
                 code: w.code,
                 key: std::mem::take(&mut w.key),
                 at: w.at,
+                value: w.value.take(),
                 diag: w.diag.take(),
             });
             false
@@ -431,19 +444,51 @@ fn finish(ch: &mut Checker, code: &'static str) {
         }
     });
     mine.sort_by_key(|w| w.at.start());
-    for i in 0..mine.len() {
-        let Some(mut d) = mine[i].diag.take() else {
+    // A flagged write is known by its key, call and value: the verdict depends on
+    // nothing else.
+    let flagged: Vec<(String, TextRange, Option<String>)> = mine
+        .iter()
+        .filter(|w| w.diag.is_some())
+        .map(|w| (w.key.clone(), w.at, w.value.clone()))
+        .collect();
+    for w in mine {
+        let Some(mut d) = w.diag else {
             continue;
         };
-        let restored = mine[i + 1..]
-            .iter()
-            .any(|l| l.key == mine[i].key && l.diag.is_none() && l.at.start() > mine[i].at.start());
-        if restored {
+        if set_back_later(ch, &w.key, w.at, &flagged) {
             d.message.push_str(SET_BACK_NOTE);
             d = d.with_severity(Severity::Info);
         }
         ch.report(d);
     }
+}
+
+/// Some write of `key` after `at` takes effect and is not a flagged one.
+fn set_back_later(
+    ch: &mut Checker,
+    key: &str,
+    at: TextRange,
+    flagged: &[(String, TextRange, Option<String>)],
+) -> bool {
+    let later: Vec<Write> = file_settings(ch).later(key, at).cloned().collect();
+    later.iter().any(|l| {
+        takes_effect(ch, l)
+            && !quoted_sql_value(l)
+            && !(l.value.is_some()
+                && flagged
+                    .iter()
+                    .any(|(k, a, v)| k == &l.key && *a == l.at && v == &l.value))
+    })
+}
+
+/// A SQL `SET k = 'v'` / `SET k = "v"`: Spark keeps the quotes in the value, so a
+/// boolean, numeric, size or duration setting rejects it (the statement fails) and it
+/// sets nothing back.
+fn quoted_sql_value(w: &Write) -> bool {
+    w.via == Via::Sql
+        && w.value
+            .as_deref()
+            .is_some_and(|v| v.starts_with(['\'', '"']))
 }
 
 /// Appended to a config-value finding whose key a later write in the file sets back
@@ -458,6 +503,64 @@ fn session_sql(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Option<SqlText> 
         return None;
     }
     ch.model.sql_query(c)
+}
+
+/// The table-property call at `e`: `writeTo(t).tableProperty(k, v)` on a Spark
+/// `DataFrameWriterV2`, or `property(k, v)` on a Delta `DeltaTableBuilder`. Returns
+/// the receiver and the call.
+fn property_call<'e>(ch: &Checker, e: &'e Expr) -> Option<(&'e Expr, &'e ast::ExprCall)> {
+    let Expr::Call(c) = e else { return None };
+    let Expr::Attribute(a) = &*c.func else {
+        return None;
+    };
+    let is_prop = match a.attr.as_str() {
+        "tableProperty" => ch
+            .model
+            .spark_call_named(e, &["tableProperty"])
+            .is_some_and(|sc| sc.is(Ty::DataFrameWriterV2, "tableProperty")),
+        "property" => ch.model.is_delta_table_builder(&a.value),
+        _ => false,
+    };
+    is_prop.then_some((&*a.value, c))
+}
+
+/// Table properties set by the builder chain ending at `expr` (see
+/// [`property_call`]), constant key and value only, innermost first. Empty unless
+/// `expr` is the OUTERMOST property call of its written chain
+/// ([`chain::outermost`]), so one chain is judged once. The chain is the written one
+/// ([`Walk::SYNTAX`]): a builder continued through a name is a chain of its own.
+fn chain_properties(ch: &Checker, expr: &Expr) -> Vec<(String, String)> {
+    if property_call(ch, expr).is_none() {
+        return Vec::new();
+    }
+    let enclosing = (0..).map_while(|i| match ch.ancestor(i) {
+        Some(Node::Expr(e)) => Some(e),
+        _ => None,
+    });
+    if !chain::outermost(expr, enclosing, |o| property_call(ch, o).is_some()) {
+        return Vec::new();
+    }
+    // Every method call is a step; the property calls among them carry the pairs.
+    let tree = ch
+        .model
+        .chain(expr, Walk::SYNTAX, &mut |s| match method_call(s) {
+            Some((_, recv, _)) => Some(recv),
+            None => None,
+        });
+    let mut out: Vec<(String, String)> = tree
+        .steps
+        .iter()
+        .filter_map(|&s| property_call(ch, s))
+        .filter_map(|(_, c)| {
+            let key = call_arg(c, 0, "key")
+                .or_else(|| call_arg(c, 0, "property"))
+                .and_then(|k| ch.model.const_str(k))?;
+            let value = call_arg(c, 1, "value").and_then(|v| ch.model.const_str(v))?;
+            Some((key.to_string(), value.to_string()))
+        })
+        .collect();
+    out.reverse();
+    out
 }
 
 // ------------------------------------------------------------------ matcher
@@ -480,6 +583,22 @@ impl Via {
     pub fn is_runtime(self) -> bool {
         matches!(self, Via::RuntimeConf | Via::Sql)
     }
+}
+
+/// Whether a config write takes effect: a launch-time setting (the settings
+/// catalogue's [`Owner::Launch`]) written on a session that already runs — at runtime
+/// (`spark.conf.set`, SQL `SET`), or by builder / `SparkConf` code in a notebook whose
+/// session is already up ([`super::config_stream::session_already_running`]) — does
+/// nothing. CFG003 reports exactly the writes this rejects; config-value verdicts only
+/// see the others.
+pub(crate) fn takes_effect(ch: &mut Checker, w: &Write) -> bool {
+    if !catalogue::launch_time(&w.key) {
+        return true;
+    }
+    if w.via.is_runtime() {
+        return false;
+    }
+    !(ch.is_notebook() && super::config_stream::session_already_running(ch, w.at))
 }
 
 /// A config write with a constant key.
@@ -512,30 +631,36 @@ const SPARKCONF_SETTERS: &[&str] = &[
 /// How many names a `SparkConf` receiver is followed through.
 const SPARKCONF_HOPS: Hops = Hops::DEFAULT;
 
-/// `SparkConf()` / `SparkConf().setAppName(..)` / a name bound once to one.
-fn is_sparkconf(ch: &Checker, mut e: &Expr, hops: Hops) -> bool {
-    loop {
-        match e {
-            Expr::Call(c) => {
-                if let Some(q) = ch.model.qualified_name(&c.func)
-                    && matches!(q.as_str(), "pyspark.SparkConf" | "pyspark.conf.SparkConf")
-                {
-                    return true;
-                }
-                match method_call(e) {
-                    Some((_, recv, m)) if SPARKCONF_SETTERS.contains(&m) => e = recv,
-                    _ => return false,
-                }
+/// A `SparkConf()` constructor call.
+fn is_sparkconf_new(ch: &Checker, e: &Expr) -> bool {
+    let Expr::Call(c) = e else { return false };
+    ch.model
+        .qualified_name(&c.func)
+        .is_some_and(|q| matches!(q.as_str(), "pyspark.SparkConf" | "pyspark.conf.SparkConf"))
+}
+
+/// `SparkConf()` / `SparkConf().setAppName(..)` / a name bound once to one: the
+/// chain through the setters (no if-arms, a name with several bindings or an unknown
+/// value is no single answer) ends at the constructor.
+fn is_sparkconf(ch: &Checker, e: &Expr) -> bool {
+    let walk = Walk {
+        budget: Budget::Hops(SPARKCONF_HOPS),
+        if_arms: false,
+        unknown: Unknown::EndAll,
+    };
+    let paths = ch
+        .model
+        .chain(e, walk, &mut |s| {
+            if is_sparkconf_new(ch, s) {
+                return None;
             }
-            Expr::Name(_) => {
-                return ch
-                    .model
-                    .hop_one(e, hops)
-                    .is_some_and(|(v, h)| is_sparkconf(ch, v, h));
+            match method_call(s) {
+                Some((_, recv, m)) if SPARKCONF_SETTERS.contains(&m) => Some(recv),
+                _ => None,
             }
-            _ => return false,
-        }
-    }
+        })
+        .paths();
+    matches!(&paths[..], [p] if p.root.is_some_and(|r| is_sparkconf_new(ch, r)))
 }
 
 /// A config value's text as Spark reads it ([`SemanticModel::option_text`]), trimmed
@@ -583,7 +708,7 @@ fn loop_pairs<'e>(ch: &Checker<'e>, k: &Expr, v: &Expr) -> Option<Vec<(&'e Expr,
 
 /// The config writes with a constant key made by this call (several for
 /// `config(map={...})` / `SparkConf().setAll([...])`). This is the one matcher for
-/// Spark config writes: rules learn about config only through it and [`file_sets`].
+/// Spark config writes: rules learn about config only through it and [`in_force`].
 pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write> {
     let at = method_range(expr);
     let pair = |via: Via, k: Option<&Expr>, v: Option<&Expr>| -> Vec<Write> {
@@ -596,7 +721,7 @@ pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write>
                 .filter_map(|(k, v)| {
                     let name = key_text(ch, k)?;
                     Some(Write {
-                        key: name.to_ascii_lowercase(),
+                        key: catalogue::fold(&name),
                         name,
                         value: value_text(ch, v),
                         unset: false,
@@ -608,7 +733,7 @@ pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write>
         }
         match (k.and_then(|k| key_text(ch, k)), v) {
             (Some(name), Some(v)) => vec![Write {
-                key: name.to_ascii_lowercase(),
+                key: catalogue::fold(&name),
                 name,
                 value: value_text(ch, v),
                 unset: false,
@@ -631,7 +756,7 @@ pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write>
                 .and_then(|k| key_text(ch, k))
                 .map(|name| {
                     vec![Write {
-                        key: name.to_ascii_lowercase(),
+                        key: catalogue::fold(&name),
                         name,
                         value: None,
                         unset: true,
@@ -666,7 +791,7 @@ pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write>
                 .and_then(|q| q.set_pair())
                 .and_then(|p| {
                     Some(vec![Write {
-                        key: p.key.to_ascii_lowercase(),
+                        key: catalogue::fold(&p.key),
                         name: p.key,
                         value: Some(p.value?),
                         unset: false,
@@ -679,12 +804,12 @@ pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write>
         };
     }
     match method_call(expr) {
-        Some((_, recv, "set" | "setIfMissing")) if is_sparkconf(ch, recv, SPARKCONF_HOPS) => pair(
+        Some((_, recv, "set" | "setIfMissing")) if is_sparkconf(ch, recv) => pair(
             Via::SparkConf,
             call_arg(c, 0, "key"),
             call_arg(c, 1, "value"),
         ),
-        Some((_, recv, "setAll")) if is_sparkconf(ch, recv, SPARKCONF_HOPS) => {
+        Some((_, recv, "setAll")) if is_sparkconf(ch, recv) => {
             let items = call_arg(c, 0, "pairs")
                 .and_then(|p| ch.model.items_of(p, Hops::DEFAULT))
                 .unwrap_or_default();
@@ -699,37 +824,21 @@ pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write>
     }
 }
 
-/// One config write of the file, as the per-file index keeps it.
-#[derive(Debug, Clone)]
-pub(crate) struct FileSetting {
-    /// Normalised constant value text (see [`Write::value`]).
-    #[allow(dead_code)] // not every build reads it
-    pub value: Option<String>,
-    /// `spark.conf.unset(k)`.
-    pub unset: bool,
-    /// The write call (see [`Write::at`]).
-    #[allow(dead_code)] // part of the index; no reader yet
-    pub at: TextRange,
-}
-
 /// Every config write of a file by lower-cased key, in source order: anything
 /// [`writes`] sees (conf.set / unset, builder config, SparkConf, SQL `SET`). A key
 /// mentioned only in a comment or an unrelated string is not in it. Built once per
-/// file ([`file_settings`]).
+/// file ([`file_settings`]); the question rules ask of it is [`in_force`].
 #[derive(Debug, Default)]
 pub(crate) struct FileSettings {
-    by_key: FxHashMap<String, Vec<FileSetting>>,
+    by_key: FxHashMap<String, Vec<Write>>,
 }
 
 impl FileSettings {
-    /// The writes of `key` (lower-cased), in source order.
-    pub(crate) fn writes(&self, key: &str) -> &[FileSetting] {
-        self.by_key.get(key).map_or(&[], Vec::as_slice)
-    }
-
-    /// Some write sets `key` (an unset does not count).
-    pub(crate) fn sets(&self, key: &str) -> bool {
-        self.writes(key).iter().any(|w| !w.unset)
+    /// The writes of `key` (any casing), in source order.
+    pub(crate) fn writes(&self, key: &str) -> &[Write] {
+        self.by_key
+            .get(&catalogue::fold(key))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The constant values `key` is set to, in source order.
@@ -737,6 +846,73 @@ impl FileSettings {
     pub(crate) fn values<'s>(&'s self, key: &str) -> impl Iterator<Item = &'s str> + 's {
         self.writes(key).iter().filter_map(|w| w.value.as_deref())
     }
+
+    /// The writes of every spelling of `meaning` (catalogue rows and aliases), ordered
+    /// by position in the file.
+    fn writes_of(&self, meaning: Meaning) -> Vec<&Write> {
+        let mut out: Vec<&Write> = catalogue::spellings(meaning)
+            .flat_map(|k| self.writes(k))
+            .collect();
+        out.sort_by_key(|w| w.at.start());
+        out
+    }
+
+    /// The writes of `key` (any casing) that start after `at`, in source order.
+    fn later(&self, key: &str, at: TextRange) -> impl Iterator<Item = &Write> {
+        self.writes(key)
+            .iter()
+            .filter(move |w| w.at.start() > at.start())
+    }
+}
+
+/// The value of a setting in force at a call ([`in_force`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InForce {
+    /// No write sets it (Spark's default applies).
+    Default,
+    /// Set; the value text when it is constant.
+    Set(Option<String>),
+}
+
+impl InForce {
+    /// The setting is explicitly set (to any value).
+    pub(crate) fn is_set(&self) -> bool {
+        matches!(self, InForce::Set(_))
+    }
+
+    /// The constant value in force, if set to one.
+    pub(crate) fn value(&self) -> Option<&str> {
+        match self {
+            InForce::Set(v) => v.as_deref(),
+            InForce::Default => None,
+        }
+    }
+}
+
+/// The value of the setting `meaning` (every catalogue spelling) in force at the call
+/// at `at`: the last write before it in the file that takes effect ([`takes_effect`]);
+/// `spark.conf.unset(k)` clears it back to Spark's default. Source order is the
+/// order: a write placed after the call does not count (also when a function defined
+/// earlier is called later).
+pub(crate) fn in_force(ch: &mut Checker, meaning: Meaning, at: TextRange) -> InForce {
+    let before: Vec<Write> = file_settings(ch)
+        .writes_of(meaning)
+        .into_iter()
+        .filter(|w| w.at.start() < at.start())
+        .cloned()
+        .collect();
+    let mut now = InForce::Default;
+    for w in &before {
+        if !takes_effect(ch, w) {
+            continue;
+        }
+        now = if w.unset {
+            InForce::Default
+        } else {
+            InForce::Set(w.value.clone())
+        };
+    }
+    now
 }
 
 /// The per-file settings index ([`FileSettings`]), built on first use.
@@ -750,15 +926,7 @@ pub(crate) fn file_settings<'c>(ch: &'c Checker) -> &'c FileSettings {
             fn visit_expr(&mut self, e: &'b Expr) {
                 if let Expr::Call(c) = e {
                     for w in writes(self.ch, c, e) {
-                        self.index
-                            .by_key
-                            .entry(w.key)
-                            .or_default()
-                            .push(FileSetting {
-                                value: w.value,
-                                unset: w.unset,
-                                at: w.at,
-                            });
+                        self.index.by_key.entry(w.key.clone()).or_default().push(w);
                     }
                 }
                 visitor::walk_expr(self, e);
@@ -775,39 +943,16 @@ pub(crate) fn file_settings<'c>(ch: &'c Checker) -> &'c FileSettings {
     })
 }
 
-/// Whether some call in this file sets config `key` (lower-cased) to a value
-/// ([`FileSettings::sets`]).
-pub(crate) fn file_sets(ch: &Checker, key: &str) -> bool {
-    file_settings(ch).sets(key)
-}
-
-/// Spark's `byteFromString` (bytes unit): `"10485760"`, `"10m"`, `"1gb"`, `"-1"`.
+/// Spark's `byteFromString` (bytes unit): `"10485760"`, `"10m"`, `"1gb"`, `"-1"`
+/// ([`sparklint_source::spark_conf::bytes`]).
 pub(crate) fn parse_bytes(s: &str) -> Option<i128> {
-    let s = s.trim().to_ascii_lowercase();
-    let (neg, s) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s.as_str()),
-    };
-    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return None;
-    }
-    let n: i128 = s[..digits].parse().ok()?;
-    let mult: i128 = match &s[digits..] {
-        "" | "b" => 1,
-        "k" | "kb" => 1 << 10,
-        "m" | "mb" => 1 << 20,
-        "g" | "gb" => 1 << 30,
-        "t" | "tb" => 1 << 40,
-        "p" | "pb" => 1 << 50,
-        _ => return None,
-    };
-    let v = n.checked_mul(mult)?;
-    Some(if neg { -v } else { v })
+    sparklint_source::spark_conf::bytes(s).map(i128::from)
 }
 
-/// `1073741824` → `1 GB`, `10485760` → `10 MB`.
-fn human_bytes(n: i128) -> String {
+/// `1073741824` → `1 GB`, `10485760` → `10 MB`, `"1.5g"` → `1.5 GB`. The largest unit
+/// that shows the value EXACTLY (whole or one decimal) wins, so a value just past a
+/// threshold never prints as the threshold itself (`"1025m"` → `1025 MB`, not `1.0 GB`).
+pub(crate) fn human_bytes(n: i128) -> String {
     const UNITS: &[(&str, i128)] = &[
         ("TB", 1 << 40),
         ("GB", 1 << 30),
@@ -815,12 +960,12 @@ fn human_bytes(n: i128) -> String {
         ("KB", 1 << 10),
     ];
     for (u, m) in UNITS {
-        if n >= *m {
-            let v = n as f64 / *m as f64;
-            return if v.fract() == 0.0 {
-                format!("{v:.0} {u}")
+        if n >= *m && (n * 10) % m == 0 {
+            let (whole, tenths) = (n / m, (n * 10 / m) % 10);
+            return if tenths == 0 {
+                format!("{whole} {u}")
             } else {
-                format!("{v:.1} {u}")
+                format!("{whole}.{tenths} {u}")
             };
         }
     }
@@ -828,7 +973,7 @@ fn human_bytes(n: i128) -> String {
 }
 
 fn is_false(v: &str) -> bool {
-    v.eq_ignore_ascii_case("false")
+    sparklint_source::spark_conf::is_false(v)
 }
 
 // ------------------------------------------------------------------ CFG001
@@ -836,7 +981,7 @@ fn is_false(v: &str) -> bool {
 const CFG001_AQE: Msg = Msg::new(
     "CFG001",
     "aqe-disabled",
-    "Adaptive Query Execution disabled (spark.sql.adaptive.enabled=false): no partition coalescing, skew-join splitting or runtime broadcast conversion for the rest of the session.",
+    "Adaptive Query Execution disabled ({key}=false): no partition coalescing, skew-join splitting or runtime broadcast conversion for the rest of the session.",
 )
 .help("Remove the line. If one query misbehaves under AQE, fix that query (a join hint, or a targeted AQE setting) instead of switching AQE off for everything.");
 const CFG001_COALESCE: Msg = Msg::new(
@@ -856,21 +1001,18 @@ fn aqe_disabled(s: &Setting) -> Option<Finding> {
     if !is_false(s.value) {
         return None;
     }
-    let m = match s.key {
-        "spark.sql.adaptive.enabled" => &CFG001_AQE,
-        "spark.sql.adaptive.coalescePartitions.enabled" => &CFG001_COALESCE,
-        _ => &CFG001_SKEW,
-    };
-    Some(finding!(m))
+    let key = s.key;
+    Some(match s.meaning {
+        M::AqeEnabled => finding!(CFG001_AQE, key),
+        M::AqeCoalesce => finding!(CFG001_COALESCE),
+        M::AqeSkewJoin => finding!(CFG001_SKEW),
+        _ => return None,
+    })
 }
 
 // ------------------------------------------------------------------ CFG002 / CFG007
 
-const BROADCAST_KEYS: &[&str] = &[
-    "spark.sql.autoBroadcastJoinThreshold",
-    "spark.sql.adaptive.autoBroadcastJoinThreshold",
-    "spark.databricks.adaptive.autoBroadcastJoinThreshold",
-];
+const BROADCAST_KEYS: &[Meaning] = &[M::BroadcastThreshold, M::AqeBroadcastThreshold];
 
 const CFG002: Msg = Msg::new(
     "CFG002",
@@ -885,7 +1027,7 @@ fn broadcast_disabled(s: &Setting) -> Option<Finding> {
         return None;
     }
     let (key, value) = (s.key, s.value);
-    let scope = if key.contains(".adaptive.") {
+    let scope = if s.meaning == M::AqeBroadcastThreshold {
         "runtime (AQE) broadcast conversion"
     } else {
         "automatic broadcast joins"
@@ -934,16 +1076,32 @@ const CFG008: Msg = Msg::new(
 )
 .help("Remove the line. If one reader bug forced it, set it back right after that read (or noqa it with the reason).");
 
+/// CSV / JSON / Avro (Spark 3.0+ / 3.1+): filters are applied while parsing, so
+/// rows that fail them are never converted. Smaller effect than skipping whole
+/// row groups, hence info.
+const CFG008_PARSER: Msg = Msg::new(
+    "CFG008",
+    "parser-pushdown-disabled",
+    "{key}=false: {format} reads stop applying filters while parsing, so every row is converted in full before the filter drops it.",
+)
+.help("Remove the line (the default is true). If one reader bug forced it, set it back right after that read (or noqa it with the reason).");
+
 fn predicate_pushdown_disabled(s: &Setting) -> Option<Finding> {
     if !is_false(s.value) {
         return None;
     }
     let key = s.key;
-    let format = if key.contains(".orc.") {
-        "ORC"
-    } else {
-        "Parquet"
+    let (format, parser) = match s.meaning {
+        M::ParquetFilterPushdown => ("Parquet", false),
+        M::OrcFilterPushdown => ("ORC", false),
+        M::CsvFilterPushdown => ("CSV", true),
+        M::JsonFilterPushdown => ("JSON", true),
+        M::AvroFilterPushdown => ("Avro", true),
+        _ => return None,
     };
+    if parser {
+        return Some(finding!(CFG008_PARSER, key, format).info());
+    }
     Some(finding!(CFG008, key, format))
 }
 
@@ -968,12 +1126,12 @@ fn delta_file_compaction_disabled(s: &Setting) -> Option<Finding> {
         return None;
     }
     let key = s.key;
-    let what = if key.contains("optimizeWrite") {
-        "optimized writes"
-    } else {
-        "auto compaction"
+    let what = match s.meaning {
+        M::OptimizeWrite => "optimized writes",
+        M::AutoCompact => "auto compaction",
+        _ => return None,
     };
-    let scope = if key.contains(".defaults.") {
+    let scope = if s.owner == Owner::DeltaDefault {
         "every Delta table this session creates"
     } else {
         "every Delta table this session writes"
@@ -1019,25 +1177,28 @@ const ARROW_BATCH_HIGH: i64 = 100_000;
 /// Below this many rows per batch, the vectorised path loses most of its benefit.
 const ARROW_BATCH_LOW: i64 = 500;
 
-const CFG011_HIGH_HELP: &str = "Keep the default 10000, or lower it for wide rows; for memory per batch use spark.sql.execution.arrow.maxBytesPerBatch and size spark.executor.memoryOverhead for Python.";
+const CFG011_HIGH_HELP: &str = "Keep the default {default}, or lower it for wide rows; for memory per batch use spark.sql.execution.arrow.maxBytesPerBatch and size spark.executor.memoryOverhead for Python.";
 const CFG011_UNLIMITED: Msg = Msg::new(
     "CFG011",
     "unlimited",
-    "spark.sql.execution.arrow.maxRecordsPerBatch={n} removes the Arrow batch limit: each pandas UDF / applyInPandas / mapInPandas / toPandas batch holds a whole partition outside the JVM heap (Python worker killed, exit 137, no JVM error).",
+    "{key}={n} removes the Arrow batch limit: each pandas UDF / applyInPandas / mapInPandas / toPandas batch holds a whole partition outside the JVM heap (Python worker killed, exit 137, no JVM error).",
 )
-.help(CFG011_HIGH_HELP);
+.help(CFG011_HIGH_HELP)
+.setting(M::ArrowMaxRecordsPerBatch, Show::Text);
 const CFG011_HIGH: Msg = Msg::new(
     "CFG011",
     "too-high",
-    "spark.sql.execution.arrow.maxRecordsPerBatch={n} (default 10000): Arrow batches live in executor memory overhead, so big batches of wide rows get Python workers killed (exit 137 / container exceeded memory) on every pandas UDF in the job.",
+    "{key}={n} (default {default}): Arrow batches live in executor memory overhead, so big batches of wide rows get Python workers killed (exit 137 / container exceeded memory) on every pandas UDF in the job.",
 )
-.help(CFG011_HIGH_HELP);
+.help(CFG011_HIGH_HELP)
+.setting(M::ArrowMaxRecordsPerBatch, Show::Text);
 const CFG011_LOW: Msg = Msg::new(
     "CFG011",
     "too-low",
-    "spark.sql.execution.arrow.maxRecordsPerBatch={n} (default 10000): batches this small spend more time crossing the JVM/Python boundary than computing, losing most of the vectorised speed-up.",
+    "{key}={n} (default {default}): batches this small spend more time crossing the JVM/Python boundary than computing, losing most of the vectorised speed-up.",
 )
-.help("Use the default 10000 unless rows are very wide; if memory forced this, raise spark.executor.memoryOverhead instead.");
+.help("Use the default {default} unless rows are very wide; if memory forced this, raise spark.executor.memoryOverhead instead.")
+.setting(M::ArrowMaxRecordsPerBatch, Show::Text);
 
 fn arrow_batch_size_extreme(s: &Setting) -> Option<Finding> {
     let n: i64 = s.value.trim().parse().ok()?;
@@ -1062,9 +1223,10 @@ const PARTITION_LOW_HELP: &str = "Keep the default. If a CPU-heavy UDF stage nee
 const CFG012_OPEN_COST: Msg = Msg::new(
     "CFG012",
     "open-cost-free",
-    "spark.sql.files.openCostInBytes={value} (default 4 MB): small files count as free to open, so one scan task gets packed with thousands of them (slow listing-bound straggler tasks).",
+    "{key}={value} (default {default}): small files count as free to open, so one scan task gets packed with thousands of them (slow listing-bound straggler tasks).",
 )
-.help(PARTITION_LOW_HELP);
+.help(PARTITION_LOW_HELP)
+.setting(M::FileOpenCost, Show::Bytes);
 const CFG012_HIGH: Msg = Msg::new(
     "CFG012",
     "too-big",
@@ -1081,22 +1243,19 @@ const CFG012_LOW: Msg = Msg::new(
 fn file_partition_size_extreme(s: &Setting) -> Option<Finding> {
     let (name, v) = (s.key, s.value);
     let n = parse_bytes(v)?;
-    let (default, high) = match name {
-        "spark.sql.files.maxPartitionBytes" => ("128 MB", 1i128 << 30),
-        "spark.sql.files.openCostInBytes" => {
+    let (high, what) = match s.meaning {
+        M::MaxPartitionBytes => (1i128 << 30, "scan"),
+        M::FileOpenCost => {
             // Only 0 / negative is a problem: every file then counts as free to open.
             if n > 0 {
                 return None;
             }
             return Some(finding!(CFG012_OPEN_COST, value = v).info());
         }
-        _ => ("64 MB", 2i128 << 30),
+        M::AdvisoryPartitionSize => (2i128 << 30, "post-shuffle"),
+        _ => return None,
     };
-    let what = if name.starts_with("spark.sql.files.") {
-        "scan"
-    } else {
-        "post-shuffle"
-    };
+    let default = Show::Bytes.default_of(s.meaning)?;
     if n <= 0 {
         return None;
     }
@@ -1115,17 +1274,33 @@ fn file_partition_size_extreme(s: &Setting) -> Option<Finding> {
 const CFG013: Msg = Msg::new(
     "CFG013",
     "min-partition-num",
-    "{key}={value} overrides AQE's minPartitionSize: AQE can no longer merge small post-shuffle partitions below this count, so small shuffles keep many tiny tasks (and small output files).",
+    "{key}={value} makes AQE keep about {value} post-shuffle partitions or more: the coalescing target shrinks to the shuffle size / {value} (on Databricks it also overrides minPartitionSize), so small shuffles keep many tiny tasks (and small output files). The key is deprecated since Spark 3.2.",
 )
-.help("Remove it (Databricks: \"Don't set this property\"). To bound partition size use spark.sql.adaptive.advisoryPartitionSizeInBytes / coalescePartitions.minPartitionSize.");
+.help("Remove it (Databricks: \"Don't set this property\"). To control partition size use spark.sql.adaptive.advisoryPartitionSizeInBytes / coalescePartitions.minPartitionSize; to make AQE follow the advisory size, set spark.sql.adaptive.coalescePartitions.parallelismFirst=false.");
+const CFG013_LEGACY: Msg = Msg::new(
+    "CFG013",
+    "legacy-key",
+    "{key}={value} is a Spark 2.x setting that Spark 3.0 and later ignore: it no longer sets a minimum post-shuffle partition count.",
+)
+.help("Remove it. AQE coalesces post-shuffle partitions by size: spark.sql.adaptive.advisoryPartitionSizeInBytes / coalescePartitions.minPartitionSize.");
 
 fn aqe_min_partition_num_set(s: &Setting) -> Option<Finding> {
+    // The Spark 2.x key still works when the project targets Spark 2.
+    if s.meaning == M::LegacyMinPostShufflePartitions && s.settings.spark_version >= (3, 0) {
+        return Some(finding!(CFG013_LEGACY, key = s.key, value = s.value).info());
+    }
+    // Spark rejects anything but a positive int; 1 is the same as
+    // `parallelismFirst=false` (AQE follows the advisory size), so harmless.
+    let n: i64 = s.value.trim().parse().ok()?;
+    if n <= 1 {
+        return None;
+    }
     Some(finding!(CFG013, key = s.key, value = s.value).info())
 }
 
 // ------------------------------------------------------------------ CFG014
 
-const CFG014_HELP: &str = "Remove the line (usually a workaround for one old codegen-size or reader-type error). If one query still needs it, set it back right after that query, or noqa it with the reason.";
+const CFG014_HELP: &str = "Remove the line (usually a workaround for one old codegen-size or reader-type error). If one query still needs it, set it back right after that query, or noqa it with the reason. On Photon compute the cost falls on the operators and scans that run in the Spark engine (Photon runs its own columnar engine).";
 const CFG014_CODEGEN: Msg = Msg::new(
     "CFG014",
     "whole-stage-codegen",
@@ -1150,10 +1325,11 @@ fn engine_acceleration_disabled(s: &Setting) -> Option<Finding> {
         return None;
     }
     let key = s.key;
-    let m = match key {
-        "spark.sql.codegen.wholeStage" => &CFG014_CODEGEN,
-        "spark.sql.parquet.enableVectorizedReader" => &CFG014_PARQUET,
-        _ => &CFG014_ORC,
+    let m = match s.meaning {
+        M::WholeStageCodegen => &CFG014_CODEGEN,
+        M::ParquetVectorizedReader => &CFG014_PARQUET,
+        M::OrcVectorizedReader => &CFG014_ORC,
+        _ => return None,
     };
     Some(finding!(m, key))
 }
@@ -1173,48 +1349,34 @@ const CFG015_PARTITION: Msg = Msg::new(
     "{key}=false turns off dynamic partition pruning: a join on a partition column reads every partition of the big table instead of only the ones the small side selects.",
 )
 .help(CFG015_HELP);
+const CFG015_REUSE: Msg = Msg::new(
+    "CFG015",
+    "exchange-reuse",
+    "{key}=false turns off exchange reuse: dynamic partition pruning only runs by reusing the join's broadcast (by default), so a join on a partition column reads every partition, and a subplan used twice in one query (a self-join, a CTE read twice) runs its shuffle again.",
+)
+.help(CFG015_HELP);
 
 fn dynamic_pruning_disabled(s: &Setting) -> Option<Finding> {
     if !is_false(s.value) {
         return None;
     }
     let key = s.key;
-    let m = if key.starts_with("spark.databricks.") {
-        &CFG015_FILE
-    } else {
-        &CFG015_PARTITION
+    let m = match s.meaning {
+        M::DynamicFilePruning => &CFG015_FILE,
+        M::DynamicPartitionPruning => &CFG015_PARTITION,
+        M::ExchangeReuse => &CFG015_REUSE,
+        _ => return None,
     };
     Some(finding!(m, key))
 }
 
 // ------------------------------------------------------------------ CFG016
 
-/// Spark's default `spark.sql.broadcastTimeout`, in seconds.
-const BROADCAST_TIMEOUT_DEFAULT_S: i128 = 300;
-
-/// Spark's `timeStringAs(s, SECONDS)` in milliseconds: `"600"` (seconds), `"600s"`,
-/// `"10min"`, `"1h"`, `"1500ms"`, `"-1"`.
+/// Spark's `timeStringAs(s, SECONDS)` (whole seconds, as Spark reads a `timeConf(SECONDS)`
+/// key) in milliseconds ([`sparklint_source::spark_conf::time_as`]).
 fn parse_seconds_ms(s: &str) -> Option<i128> {
-    let s = s.trim().to_ascii_lowercase();
-    let (neg, s) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s.as_str()),
-    };
-    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return None;
-    }
-    let n: i128 = s[..digits].parse().ok()?;
-    let ms: i128 = match &s[digits..] {
-        "" | "s" | "sec" | "secs" | "second" | "seconds" => n.checked_mul(1000)?,
-        "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => n,
-        "us" | "usec" | "usecs" | "microsecond" | "microseconds" => n / 1000,
-        "m" | "min" | "mins" | "minute" | "minutes" => n.checked_mul(60_000)?,
-        "h" | "hour" | "hours" => n.checked_mul(3_600_000)?,
-        "d" | "day" | "days" => n.checked_mul(86_400_000)?,
-        _ => return None,
-    };
-    Some(if neg { -ms } else { ms })
+    use sparklint_source::spark_conf::{TimeUnit, time_as};
+    time_as(s, TimeUnit::Seconds).map(|secs| i128::from(secs) * 1000)
 }
 
 /// The CFG016 message for a `spark.sql.broadcastTimeout` value, or None (default or
@@ -1223,15 +1385,17 @@ const CFG016_HELP: &str = "Find the join that times out: shrink or filter its br
 const CFG016_NEVER: Msg = Msg::new(
     "CFG016",
     "never-times-out",
-    "spark.sql.broadcastTimeout={value} (default 300 s): a negative value means a broadcast never times out, so an oversized or stuck broadcast holds the whole cluster until someone kills the job.",
+    "{key}={value} (default {default}): a negative value means a broadcast never times out, so an oversized or stuck broadcast holds the whole cluster until someone kills the job.",
 )
-.help(CFG016_HELP);
+.help(CFG016_HELP)
+.setting(M::BroadcastTimeout, Show::Seconds);
 const CFG016_RAISED: Msg = Msg::new(
     "CFG016",
     "raised",
-    "spark.sql.broadcastTimeout raised to {timeout} (default 300 s): a broadcast that needs longer is usually far bigger than estimated or built by a slow query, and the longer wait keeps the cluster busy on it (AQE broadcast stages ignore this setting since Spark 3.2).",
+    "{key} raised to {timeout} (default {default}): a broadcast that needs longer is usually far bigger than estimated or built by a slow query, and the longer wait keeps the cluster busy on it (AQE broadcast stages ignore this setting since Spark 3.2).",
 )
-.help(CFG016_HELP);
+.help(CFG016_HELP)
+.setting(M::BroadcastTimeout, Show::Seconds);
 
 fn broadcast_timeout_raised(s: &Setting) -> Option<Finding> {
     let v = s.value;
@@ -1239,7 +1403,9 @@ fn broadcast_timeout_raised(s: &Setting) -> Option<Finding> {
     let f = if ms < 0 {
         finding!(CFG016_NEVER, value = v)
     } else {
-        if ms <= BROADCAST_TIMEOUT_DEFAULT_S * 1000 {
+        // Spark's default (the settings catalogue's) or lower is fine.
+        let default_ms = catalogue::default_of(M::BroadcastTimeout).and_then(parse_seconds_ms)?;
+        if ms <= default_ms {
             return None;
         }
         let secs = ms / 1000;
@@ -1260,25 +1426,23 @@ fn broadcast_timeout_raised(s: &Setting) -> Option<Finding> {
 /// A `spark.driver.maxResultSize` at or above this is reported (info).
 const DRIVER_RESULT_HUGE: i128 = 16 << 30;
 
-const CFG017_HELP: &str = "Keep a limit (the default 1g, or a few GB sized below the driver memory) and bring less data to the driver: aggregate or limit in Spark, write the result to a table, or iterate with toLocalIterator().";
+const CFG017_HELP: &str = "Keep a limit (the default {default}, or a few GB sized below the driver memory) and bring less data to the driver: aggregate or limit in Spark, write the result to a table, or iterate with toLocalIterator().";
 const CFG017_UNLIMITED: Msg = Msg::new(
     "CFG017",
     "unlimited",
-    "spark.driver.maxResultSize={value} removes the driver's result limit (default 1g): an oversized collect(), toPandas() or broadcast then crashes the driver with an out-of-memory error, losing the session while the cluster sits idle, instead of failing that one job cleanly.",
+    "{key}={value} removes the driver's result limit (default {default}): an oversized collect(), toPandas() or broadcast then crashes the driver with an out-of-memory error, losing the session while the cluster sits idle, instead of failing that one job cleanly.",
 )
-.help(CFG017_HELP);
+.help(CFG017_HELP)
+.setting(M::DriverMaxResultSize, Show::Text);
 const CFG017_HUGE: Msg = Msg::new(
     "CFG017",
     "huge",
-    "spark.driver.maxResultSize raised to {size} (default 1g): results this large are serialised and held on the driver, which usually runs out of memory or stalls in garbage collection before the limit is reached.",
+    "{key} raised to {size} (default {default}): results this large are serialised and held on the driver, which usually runs out of memory or stalls in garbage collection before the limit is reached.",
 )
-.help(CFG017_HELP);
+.help(CFG017_HELP)
+.setting(M::DriverMaxResultSize, Show::Text);
 
 fn driver_result_limit_removed(s: &Setting) -> Option<Finding> {
-    // A launch-time key: on a running session the write has no effect (CFG003).
-    if s.via.is_runtime() {
-        return None;
-    }
     let v = s.value;
     let n = parse_bytes(v)?;
     Some(if n <= 0 {
@@ -1320,16 +1484,15 @@ const CFG018_CACHE: Msg = Msg::new(
 
 fn io_compression_disabled(s: &Setting) -> Option<Finding> {
     let key = s.key;
-    // The core (non-SQL) keys are read at launch: on a running session the write is
-    // rejected or ignored, which CFG003 reports.
-    if !is_false(s.value) || (s.via.is_runtime() && !key.starts_with("spark.sql.")) {
+    if !is_false(s.value) {
         return None;
     }
-    let m = match key {
-        "spark.shuffle.compress" => &CFG018_SHUFFLE,
-        "spark.shuffle.spill.compress" => &CFG018_SPILL,
-        "spark.broadcast.compress" => &CFG018_BROADCAST,
-        _ => &CFG018_CACHE,
+    let m = match s.meaning {
+        M::ShuffleCompress => &CFG018_SHUFFLE,
+        M::ShuffleSpillCompress => &CFG018_SPILL,
+        M::BroadcastCompress => &CFG018_BROADCAST,
+        M::ColumnarCacheCompressed => &CFG018_CACHE,
+        _ => return None,
     };
     Some(finding!(m, key))
 }
@@ -1416,7 +1579,7 @@ fn file_statistics_disabled(s: &Setting) -> Option<Finding> {
 /// for every column).
 fn file_statistics_properties(props: &[Prop]) -> Option<Finding> {
     props.iter().find_map(|p| {
-        if p.key == "delta.dataSkippingStatsColumns" {
+        if p.meaning == Some(M::DataSkippingStatsColumns) {
             p.value
                 .trim()
                 .is_empty()
@@ -1455,7 +1618,7 @@ fn optimizer_rules_excluded(s: &Setting) -> Option<Finding> {
         return None;
     }
     let key = s.key;
-    let scope = if key.contains(".adaptive.") {
+    let scope = if s.meaning == M::AqeOptimizerExcludedRules {
         "every adaptive re-optimisation"
     } else {
         "every query"
@@ -1507,7 +1670,7 @@ fn target_file_size_property_small(props: &[Prop]) -> Option<Finding> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Conf, Finding, Prop, Setting, Severity, Via, excluded_rule_names, parse_bytes,
+        Conf, Finding, Prop, Setting, Severity, Via, excluded_rule_names, human_bytes, parse_bytes,
         parse_seconds_ms,
     };
     use crate::config::LinterSettings;
@@ -1524,12 +1687,15 @@ mod tests {
     /// engine does: case-insensitively, shown with the row's casing).
     fn verdict_via(code: &str, key: &str, value: &str, via: Via) -> Option<Finding> {
         let row = row(code);
-        let key = row
-            .key(&key.to_ascii_lowercase())
-            .unwrap_or_else(|| panic!("{code} does not watch {key}"));
+        let known = sparklint_source::spark_settings::lookup(key)
+            .unwrap_or_else(|| panic!("{key} is not in the settings catalogue"));
+        let meaning = known.meaning().expect("a watched key has a meaning");
+        assert!(row.watches(meaning), "{code} does not watch {key}");
         let settings = LinterSettings::default();
         (row.verdict)(&Setting {
-            key,
+            key: known.name,
+            meaning,
+            owner: known.owner(),
             value,
             via,
             settings: &settings,
@@ -1549,28 +1715,29 @@ mod tests {
         let row = row(code);
         let props: Vec<Prop> = props
             .iter()
-            .map(|(k, v)| Prop {
-                key: row
+            .map(|(k, v)| {
+                let key = row
                     .table_key(k)
-                    .unwrap_or_else(|| panic!("{code} does not watch {k}")),
-                value: v.to_string(),
+                    .unwrap_or_else(|| panic!("{code} does not watch {k}"));
+                Prop::new(key, v.to_string())
             })
             .collect();
         (row.table_verdict.expect("table verdict"))(&props)
     }
 
     #[test]
-    fn rows_watch_distinct_keys_with_display_casing() {
+    fn rows_watch_distinct_catalogued_meanings() {
+        use sparklint_source::spark_settings::spellings;
         for r in crate::rules::table() {
             let Some(c) = r.conf else { continue };
             assert!(!c.keys.is_empty(), "{} watches no key", r.code);
-            for (i, k) in c.keys.iter().enumerate() {
-                assert_eq!(k.trim(), *k, "{}: {k}", r.code);
+            for (i, m) in c.keys.iter().enumerate() {
                 assert!(
-                    !c.keys[..i].iter().any(|o| o.eq_ignore_ascii_case(k)),
-                    "{} lists {k} twice",
+                    spellings(*m).next().is_some(),
+                    "{}: {m:?} has no key",
                     r.code
                 );
+                assert!(!c.keys[..i].contains(m), "{} lists {m:?} twice", r.code);
             }
             assert_eq!(
                 c.table_keys.is_empty(),
@@ -1600,6 +1767,25 @@ mod tests {
             f.message
                 .starts_with("spark.sql.orc.filterPushdown=false: ORC scans")
         );
+        for (key, format) in [
+            ("spark.sql.csv.filterPushdown.enabled", "CSV"),
+            ("spark.sql.json.filterpushdown.enabled", "JSON"),
+            ("spark.sql.avro.filterPushdown.enabled", "Avro"),
+        ] {
+            let f = verdict("CFG008", key, "false").unwrap();
+            assert!(
+                f.message
+                    .contains(&format!("{format} reads stop applying filters")),
+                "{key}: {}",
+                f.message
+            );
+            assert_eq!(
+                sev("CFG008", key, "FALSE"),
+                Some(Some(Severity::Info)),
+                "{key}"
+            );
+            assert_eq!(sev("CFG008", key, "true"), None, "{key}");
+        }
     }
 
     #[test]
@@ -1608,10 +1794,12 @@ mod tests {
             ("CFG001", "spark.sql.adaptive.enabled"),
             ("CFG001", "spark.sql.adaptive.skewJoin.enabled"),
             ("CFG008", "spark.sql.parquet.filterPushdown"),
+            ("CFG008", "spark.sql.orc.filterPushdown"),
             ("CFG009", "spark.databricks.delta.autoCompact.enabled"),
             ("CFG010", "spark.databricks.io.cache.enabled"),
             ("CFG014", "spark.sql.codegen.wholeStage"),
             ("CFG015", "spark.databricks.optimizer.dynamicFilePruning"),
+            ("CFG015", "spark.sql.exchange.reuse"),
             ("CFG018", "spark.sql.inMemoryColumnarStorage.compressed"),
             (
                 "CFG019",
@@ -1676,18 +1864,105 @@ mod tests {
         );
     }
 
+    /// The settings engine: whether a write takes effect (catalogue owner + how it is
+    /// written + session already running) and what counts as setting it back. Each
+    /// case lists `line:CODE[severity]` (`+` = "set back later" note) for CFG001,
+    /// CFG003, CFG017 and CFG018.
     #[test]
-    fn launch_time_keys_on_a_running_session_are_cfg003s() {
-        let key = "spark.driver.maxResultSize";
-        assert!(verdict_via("CFG017", key, "0", Via::RuntimeConf).is_none());
-        assert!(verdict_via("CFG017", key, "0", Via::Sql).is_none());
-        assert!(verdict_via("CFG017", key, "0", Via::Builder).is_some());
-        assert!(verdict_via("CFG017", key, "0", Via::SparkConf).is_some());
-        let key = "spark.shuffle.compress";
-        assert!(verdict_via("CFG018", key, "false", Via::RuntimeConf).is_none());
-        assert!(verdict_via("CFG018", key, "false", Via::Builder).is_some());
-        let key = "spark.sql.inMemoryColumnarStorage.compressed";
-        assert!(verdict_via("CFG018", key, "false", Via::Sql).is_some());
+    fn engine_effect_and_restore() {
+        const PY: &str = "from pyspark.sql import SparkSession\nfrom pyspark import SparkConf\n";
+        const DBX: &str = "# Databricks notebook source\nfrom pyspark.sql import SparkSession\n";
+        let cases: &[(&str, &str, &[&str])] = &[
+            // A launch-time key at runtime does nothing: CFG003 only.
+            (
+                PY,
+                "spark.conf.set('spark.driver.maxResultSize', '0')\n\
+                 spark.sql('SET spark.shuffle.compress = false')",
+                &["3:CFG003[error]", "4:CFG003[error]"],
+            ),
+            // Builder / SparkConf in a plain module take effect: the value rule.
+            (
+                PY,
+                "s = SparkSession.builder.config('spark.driver.maxResultSize', '0').getOrCreate()\n\
+                 c = SparkConf().set('spark.shuffle.compress', 'false')",
+                &["3:CFG017[warning]", "4:CFG018[warning]"],
+            ),
+            // The same writes on a running notebook session are ignored: CFG003 only
+            // (the value rule stays silent).
+            (
+                DBX,
+                "s = SparkSession.builder.config('spark.driver.maxResultSize', '0').getOrCreate()\n\
+                 s = SparkSession.builder.config('spark.shuffle.compress', 'false').getOrCreate()",
+                &["3:CFG003[warning]", "4:CFG003[warning]"],
+            ),
+            // A later write that does nothing sets nothing back.
+            (
+                PY,
+                "s = SparkSession.builder.config('spark.shuffle.compress', 'false').getOrCreate()\n\
+                 s.conf.set('spark.shuffle.compress', 'true')\n\
+                 s.conf.unset('spark.shuffle.compress')",
+                &["3:CFG018[warning]", "4:CFG003[error]", "5:CFG003[error]"],
+            ),
+            // A repeat of the same flagged value is no restore.
+            (
+                PY,
+                "spark.conf.set('spark.sql.adaptive.enabled', 'false')\n\
+                 spark.conf.set('spark.sql.adaptive.enabled', 'false')",
+                &["3:CFG001[warning]", "4:CFG001[warning]"],
+            ),
+            // An effective later write of an accepted value, or an unset, restores.
+            (
+                PY,
+                "spark.conf.set('spark.sql.adaptive.enabled', 'false')\n\
+                 spark.conf.set('spark.sql.adaptive.enabled', 'true')\n\
+                 spark.conf.set('spark.sql.inMemoryColumnarStorage.compressed', 'false')\n\
+                 spark.conf.unset('spark.sql.inMemoryColumnarStorage.compressed')",
+                &["3:CFG001[info]+", "5:CFG018[info]+"],
+            ),
+            // The review's repro: builder in a running notebook, then the same values
+            // at runtime. No value finding, no "set back later".
+            (
+                DBX,
+                "spark = (SparkSession.builder\n\
+                 .config('spark.shuffle.compress', 'false')\n\
+                 .config('spark.driver.maxResultSize', '0')\n\
+                 .getOrCreate())\n\
+                 spark.conf.set('spark.shuffle.compress', 'false')\n\
+                 spark.conf.set('spark.driver.maxResultSize', '0')\n\
+                 spark.conf.set('spark.sql.inMemoryColumnarStorage.compressed', 'false')",
+                &[
+                    "4:CFG003[warning]",
+                    "5:CFG003[warning]",
+                    "7:CFG003[error]",
+                    "8:CFG003[error]",
+                    "9:CFG018[warning]",
+                ],
+            ),
+        ];
+        let settings =
+            LinterSettings::for_selectors(&["CFG001", "CFG003", "CFG017", "CFG018"]).unwrap();
+        for (head, body, want) in cases {
+            let src = format!("{head}{body}\n");
+            let f =
+                sparklint_source::SourceFile::from_text(std::path::Path::new("t.py"), src.clone());
+            let mut got: Vec<(usize, String)> =
+                crate::lint_source(&f, &settings, &sparklint_semantic::NoSummaries, None)
+                    .into_iter()
+                    .map(|d| {
+                        let line = src[..usize::from(d.range.start())].matches('\n').count() + 1;
+                        let sev = format!("{:?}", d.severity).to_ascii_lowercase();
+                        let note = if d.message.ends_with(super::SET_BACK_NOTE) {
+                            "+"
+                        } else {
+                            ""
+                        };
+                        (line, format!("{line}:{}[{sev}]{note}", d.code))
+                    })
+                    .collect();
+            got.sort();
+            let got: Vec<String> = got.into_iter().map(|(_, s)| s).collect();
+            assert_eq!(got, *want, "{body}");
+        }
     }
 
     #[test]
@@ -1859,15 +2134,26 @@ mod tests {
     }
 
     #[test]
-    fn min_partition_num_any_value() {
-        let k = "spark.sql.adaptive.minNumPostShufflePartitions";
-        assert_eq!(sev("CFG013", k, "1"), Some(Some(Severity::Info)));
-        assert!(
-            verdict("CFG013", k, "200")
-                .unwrap()
-                .message
-                .starts_with("spark.sql.adaptive.minNumPostShufflePartitions=200")
-        );
+    fn min_partition_num_values() {
+        let k = "spark.sql.adaptive.coalescePartitions.minPartitionNum";
+        assert_eq!(sev("CFG013", k, "2"), Some(Some(Severity::Info)));
+        assert_eq!(sev("CFG013", k, " 400 "), Some(Some(Severity::Info)));
+        // 1 = AQE follows the advisory size; Spark rejects the rest.
+        for v in ["1", "0", "-5", "1.5", "abc", ""] {
+            assert!(verdict("CFG013", k, v).is_none(), "{v}");
+        }
+        // The Spark 2.x key: ignored since 3.0, whatever its value.
+        let old = "spark.sql.adaptive.minNumPostShufflePartitions";
+        for v in ["200", "1", "-1"] {
+            let f = verdict("CFG013", old, v).unwrap();
+            assert_eq!(f.severity, Some(Severity::Info));
+            assert!(
+                f.message
+                    .starts_with(&format!("{old}={v} is a Spark 2.x setting")),
+                "{}",
+                f.message
+            );
+        }
     }
 
     #[test]
@@ -1885,6 +2171,8 @@ mod tests {
         assert_eq!(parse_bytes("auto"), None);
         assert_eq!(parse_bytes(""), None);
         assert_eq!(parse_bytes("10 m"), None);
+        assert_eq!(parse_bytes("1mib"), Some(1 << 20));
+        assert_eq!(parse_bytes("9223372036854775808"), None);
     }
 
     #[test]
@@ -1895,7 +2183,9 @@ mod tests {
         assert_eq!(parse_seconds_ms("10m"), Some(600_000));
         assert_eq!(parse_seconds_ms("1h"), Some(3_600_000));
         assert_eq!(parse_seconds_ms("2d"), Some(172_800_000));
-        assert_eq!(parse_seconds_ms("1500ms"), Some(1500));
+        // whole seconds, as Spark reads the key
+        assert_eq!(parse_seconds_ms("1500ms"), Some(1000));
+        assert_eq!(parse_seconds_ms("10sec"), None);
         assert_eq!(parse_seconds_ms("-1"), Some(-1000));
         assert_eq!(parse_seconds_ms("1.5h"), None);
         assert_eq!(parse_seconds_ms("forever"), None);
@@ -1974,7 +2264,7 @@ mod tests {
                 "400",
                 rt
             ),
-            "spark.sql.adaptive.coalescePartitions.minPartitionNum=400 overrides AQE's minPartitionSize: AQE can no longer merge small post-shuffle partitions below this count, so small shuffles keep many tiny tasks (and small output files)."
+            "spark.sql.adaptive.coalescePartitions.minPartitionNum=400 makes AQE keep about 400 post-shuffle partitions or more: the coalescing target shrinks to the shuffle size / 400 (on Databricks it also overrides minPartitionSize), so small shuffles keep many tiny tasks (and small output files). The key is deprecated since Spark 3.2."
         );
         assert_eq!(
             msg(
@@ -1993,6 +2283,10 @@ mod tests {
                 rt
             ),
             "spark.sql.optimizer.dynamicPartitionPruning.enabled=false turns off dynamic partition pruning: a join on a partition column reads every partition of the big table instead of only the ones the small side selects."
+        );
+        assert_eq!(
+            msg("CFG015", "spark.sql.exchange.reuse", "false", rt),
+            "spark.sql.exchange.reuse=false turns off exchange reuse: dynamic partition pruning only runs by reusing the join's broadcast (by default), so a join on a partition column reads every partition, and a subplan used twice in one query (a self-join, a CTE read twice) runs its shuffle again."
         );
         assert_eq!(
             msg("CFG016", "spark.sql.broadcastTimeout", "-1", rt),
@@ -2022,16 +2316,118 @@ mod tests {
             assert_eq!(ws[0].value.as_deref(), Some("dynamic"));
             assert!(!ws[0].unset && ws[1].unset);
             assert_eq!(idx.values(mode).collect::<Vec<_>>(), ["dynamic"]);
-            assert!(idx.sets(mode));
             assert_eq!(
                 idx.values("spark.sql.shuffle.partitions")
                     .collect::<Vec<_>>(),
                 ["8"]
             );
-            assert!(idx.sets("spark.sql.ansi.enabled"));
+            assert_eq!(idx.writes("spark.sql.ansi.enabled").len(), 1);
             // Comments and unrelated strings are no writes.
-            assert!(!idx.sets("spark.sql.adaptive.enabled"));
-            assert!(super::file_sets(ch, "spark.sql.ansi.enabled"));
+            assert!(idx.writes("spark.sql.adaptive.enabled").is_empty());
+            let end = ruff_text_size::TextRange::empty(ruff_text_size::TextSize::of(src));
+            assert_eq!(
+                super::in_force(ch, super::M::ShufflePartitions, end),
+                super::InForce::Set(Some("8".into()))
+            );
+            assert_eq!(
+                super::in_force(ch, super::M::AqeEnabled, end),
+                super::InForce::Default
+            );
         });
+    }
+
+    /// The value of a setting in force at a call: the last effective write before it.
+    #[test]
+    fn in_force_at_a_call() {
+        use super::InForce::{Default, Set};
+        let set = |v: &str| Set(Some(v.to_string()));
+        let head =
+            "from pyspark.sql import SparkSession\nspark = SparkSession.builder.getOrCreate()\n";
+        let k = "spark.sql.streaming.schemaInference";
+        let cases: Vec<(&str, String, super::InForce)> = vec![
+            ("not set", "READ\n".into(), Default),
+            (
+                "set then read",
+                format!("spark.conf.set('{k}', 'true')\nREAD\n"),
+                set("true"),
+            ),
+            (
+                "false then read",
+                format!("spark.conf.set('{k}', 'false')\nREAD\n"),
+                set("false"),
+            ),
+            (
+                "read then set",
+                format!("READ\nspark.conf.set('{k}', 'true')\n"),
+                Default,
+            ),
+            (
+                "set then unset",
+                format!("spark.conf.set('{k}', 'true')\nspark.conf.unset('{k}')\nREAD\n"),
+                Default,
+            ),
+            (
+                "any casing, SQL SET",
+                "spark.sql('SET spark.sql.streaming.SCHEMAINFERENCE = true')\nREAD\n".into(),
+                set("true"),
+            ),
+            (
+                "last write wins",
+                format!("spark.conf.set('{k}', 'true')\nspark.conf.set('{k}', 'false')\nREAD\n"),
+                set("false"),
+            ),
+            (
+                "non-constant value",
+                format!("spark.conf.set('{k}', v)\nREAD\n"),
+                Set(None),
+            ),
+        ];
+        for (name, body, want) in cases {
+            let src = format!("{head}{body}").replace("READ", "df = spark.readStream.json('/p')");
+            let at = src.find("spark.readStream").unwrap();
+            let at =
+                ruff_text_size::TextRange::empty(ruff_text_size::TextSize::try_from(at).unwrap());
+            crate::checker::testing::with_checker(&src, &["ALL"], |ch| {
+                assert_eq!(
+                    super::in_force(ch, super::M::StreamingSchemaInference, at),
+                    want,
+                    "{name}"
+                );
+            });
+        }
+    }
+
+    /// A help text that states several defaults in prose agrees with the catalogue.
+    #[test]
+    fn stated_defaults_match_the_catalogue() {
+        use super::super::msg::Show;
+        let scan = Show::Bytes.default_of(super::M::MaxPartitionBytes).unwrap();
+        let advisory = Show::Bytes
+            .default_of(super::M::AdvisoryPartitionSize)
+            .unwrap();
+        assert!(
+            super::PARTITION_HIGH_HELP.contains(&format!("({scan} scan / {advisory} advisory)")),
+            "{}",
+            super::PARTITION_HIGH_HELP
+        );
+    }
+
+    #[test]
+    fn human_bytes_is_exact() {
+        let cases: &[(i128, &str)] = &[
+            (1 << 30, "1 GB"),
+            (3 << 29, "1.5 GB"),
+            (1025 << 20, "1025 MB"),
+            (2049 << 20, "2049 MB"),
+            (8191 << 10, "8191 KB"),
+            (10 << 20, "10 MB"),
+            (4096, "4 KB"),
+            ((1 << 30) + 1, "1073741825 bytes"),
+            (512, "512 bytes"),
+            (4 << 50, "4096 TB"),
+        ];
+        for (n, want) in cases {
+            assert_eq!(human_bytes(*n), *want, "{n}");
+        }
     }
 }

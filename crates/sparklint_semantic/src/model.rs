@@ -231,9 +231,9 @@ pub struct SemanticModel<'a> {
     /// Every `x.partitionBy(..)` call, by range: the calls the window keys fact
     /// ([`crate::facts::PartitionKeys::Call`]) names (see [`crate::transform`]).
     pub(crate) partition_calls: FxHashMap<TextRange, &'a ruff_python_ast::ExprCall>,
-    /// Normalised def return annotations, by annotation range (strings parsed with the
-    /// scope at the def).
-    pub(crate) return_annotations: FxHashMap<TextRange, crate::annotation::Annotation>,
+    /// Normalised def parameter and return annotations, by annotation range (names and
+    /// strings resolved in the scope the def is evaluated in).
+    pub(crate) annotations: FxHashMap<TextRange, crate::annotation::Annotation>,
     /// Names whose item is assigned (`d[k] = v`, `d[k] += v`), by use offset.
     pub(crate) item_stores: FxHashSet<TextSize>,
     /// What each in-place store puts into a container, by the container name's
@@ -269,7 +269,7 @@ impl<'a> SemanticModel<'a> {
             loops: Vec::new(),
             loop_nodes: FxHashMap::default(),
             partition_calls: FxHashMap::default(),
-            return_annotations: FxHashMap::default(),
+            annotations: FxHashMap::default(),
             item_stores: FxHashSet::default(),
             stores: FxHashMap::default(),
             branches: Vec::new(),

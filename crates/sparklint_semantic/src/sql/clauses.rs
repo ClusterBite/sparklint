@@ -155,31 +155,6 @@ pub(super) struct Cmp {
     pub right_literal: bool,
 }
 
-impl Cmp {
-    /// `a = b` / `a <=> b` with two non-literal sides: a join key, not a filter.
-    pub fn key_equality(&self) -> bool {
-        matches!(self.kind, CmpOp::Eq | CmpOp::NullSafeEq)
-            && !self.left.is_empty()
-            && !self.right.is_empty()
-            && !self.left_literal
-            && !self.right_literal
-    }
-
-    /// A range / inequality / pattern comparison (`<`, `!=`, `BETWEEN`, `LIKE`).
-    pub fn non_equi(&self) -> bool {
-        matches!(
-            self.kind,
-            CmpOp::Ne
-                | CmpOp::Lt
-                | CmpOp::Le
-                | CmpOp::Gt
-                | CmpOp::Ge
-                | CmpOp::Between
-                | CmpOp::Like
-        )
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CmpOp {
     /// `=` / `==`.
@@ -214,14 +189,6 @@ impl Pred {
             PredKind::Or(xs) | PredKind::And(xs) => xs.iter().for_each(|x| x.walk_cmps(out)),
             PredKind::Not(x) => x.walk_cmps(out),
             PredKind::Atom(c) => out.extend(c),
-        }
-    }
-
-    /// The node's own-level AND operands (itself when it is no AND).
-    pub fn conjuncts(&self) -> &[Pred] {
-        match &self.kind {
-            PredKind::And(xs) => xs,
-            _ => std::slice::from_ref(self),
         }
     }
 }

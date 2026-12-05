@@ -70,7 +70,15 @@ impl Size {
     /// bound that comes only from aggregating the frame (`agg(..)`, `describe()`,
     /// `summary()`, `SELECT count(*) FROM t`) is not: that preview scans everything.
     pub fn cheap_preview(self) -> bool {
-        self.local || (self.has_row_bound() && self.row_limited)
+        self.local || self.reads_few_rows()
+    }
+
+    /// A job over it reads only a few rows (a probe): the row bound comes from a
+    /// limit-like step (`limit(n)`, SQL `LIMIT n`, kept by later aggregates) or a small
+    /// origin, on every side of a join / union. An aggregate alone (`agg(..)`,
+    /// `SELECT count(*) FROM t LIMIT 1`) still reads every input row.
+    pub fn reads_few_rows(self) -> bool {
+        self.has_row_bound() && self.row_limited
     }
 
     /// A shuffle of it (`repartition(n)` before a write) is cheap and only sets the
@@ -113,70 +121,82 @@ mod tests {
     #[test]
     fn verdict_per_shape() {
         // shape, size, [one_row, fits_driver, cheap_action, cheap_preview,
-        //               cheap_shuffle, broadcastable, small_output]
+        //               cheap_shuffle, broadcastable, small_output, reads_few_rows]
         for (shape, s, want) in [
-            ("table", size(None, false, false), [false; 7]),
+            ("table", size(None, false, false), [false; 8]),
             (
                 "filtered",
                 size(None, false, true),
-                [false, false, false, false, false, false, true],
+                [false, false, false, false, false, false, true, false],
             ),
             (
                 "limit(5).agg(..)",
                 size(Some(1), false, false),
-                [true, true, true, true, true, true, true],
+                [true, true, true, true, true, true, true, true],
             ),
             // One row out, every row read: only the preview question says no.
             (
                 "agg(..)",
                 sized(Some(1), false, false, false),
-                [true, true, true, false, true, true, true],
+                [true, true, true, false, true, true, true, false],
             ),
             (
                 "describe()",
                 sized(Some(10), false, false, false),
-                [false, true, true, false, true, true, true],
+                [false, true, true, false, true, true, true, false],
             ),
             (
                 "createDataFrame(pdf).agg(..)",
                 sized(Some(1), false, true, false),
-                [true, true, true, true, true, true, true],
+                [true, true, true, true, true, true, true, false],
             ),
             (
                 "limit(10)",
                 size(Some(10), false, false),
-                [false, true, true, true, true, true, true],
+                [false, true, true, true, true, true, true, true],
             ),
             (
                 "limit(n)",
                 size(Some(u64::MAX), false, false),
-                [false, true, true, true, true, true, true],
+                [false, true, true, true, true, true, true, true],
             ),
             (
                 "createDataFrame(pdf)",
                 size(None, true, false),
-                [false, true, true, true, true, true, true],
+                [false, true, true, true, true, true, true, false],
             ),
             (
                 "createDataFrame(pdf).limit(5)",
                 size(Some(5), true, false),
-                [false, true, true, true, true, true, true],
+                [false, true, true, true, true, true, true, true],
+            ),
+            // Aggregate-only SQL with a LIMIT: one row out, the whole table read.
+            (
+                "spark.sql('SELECT count(*) FROM t LIMIT 1')",
+                sized(Some(1), false, false, false),
+                [true, true, true, false, true, true, true, false],
+            ),
+            // A limit on one join side only: no bound, not a probe.
+            (
+                "small.limit(5).join(big)",
+                sized(None, false, false, false),
+                [false; 8],
             ),
             // RDDs: the same facts, the same answers.
             (
                 "sc.parallelize([a, b]).map(f)",
                 size(Some(2), true, false),
-                [false, true, true, true, true, true, true],
+                [false, true, true, true, true, true, true, true],
             ),
             (
                 "sc.textFile(p).filter(f)",
                 size(None, false, true),
-                [false, false, false, false, false, false, true],
+                [false, false, false, false, false, false, true, false],
             ),
             (
                 "createDataFrame(pdf).rdd",
                 size(None, true, false),
-                [false, true, true, true, true, true, true],
+                [false, true, true, true, true, true, true, false],
             ),
         ] {
             let got = [
@@ -187,6 +207,7 @@ mod tests {
                 s.cheap_shuffle(),
                 s.broadcastable(),
                 s.small_output(),
+                s.reads_few_rows(),
             ];
             assert_eq!(got, want, "{shape}");
         }

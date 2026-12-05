@@ -192,8 +192,8 @@ mod tests {
             let want: Vec<MessageMeta> = crate::rules::messages_of(&r.code)
                 .map(|m| MessageMeta {
                     id: m.id.to_string(),
-                    message: crate::rules::msg::display(m.text),
-                    help: m.help.map(crate::rules::msg::display),
+                    message: crate::rules::msg::display(&m.template()),
+                    help: m.help_template().as_deref().map(crate::rules::msg::display),
                 })
                 .collect();
             assert!(!want.is_empty(), "{} declares no message", r.code);

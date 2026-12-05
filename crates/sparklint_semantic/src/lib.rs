@@ -12,15 +12,20 @@
 //! The model is file-pure; cross-file knowledge enters only through a
 //! [`SummaryProvider`] (see [`index::ProjectIndex`]).
 
+pub mod aggregates;
 pub mod annotation;
 pub mod api;
 mod builder;
 pub mod call_run;
+pub mod chain;
 pub mod columns;
+pub mod condition;
 pub mod constant;
 pub mod evidence;
 pub mod facts;
+pub mod fold;
 mod frame_columns;
+pub mod handle;
 pub mod index;
 mod infer;
 pub mod library;
@@ -28,7 +33,10 @@ pub mod literal;
 pub mod loop_character;
 pub mod loop_exit;
 mod model;
+pub mod origin;
+pub mod pandas_api;
 pub mod pulled;
+pub mod reader;
 pub mod returns;
 pub mod size;
 mod spark_call;
@@ -48,8 +56,8 @@ pub use model::*;
 pub use size::Size;
 pub use spark_call::SparkCall;
 pub use sql::{
-    CatalogListing, NullComparison, RunningCollect, SetPair, SqlCond, SqlConjunct, SqlSite,
-    SqlSiteKind, SqlText,
+    CatalogListing, CatalogRead, NullComparison, RunningCollect, SetPair, SqlInsertScope, SqlSite,
+    SqlSiteKind, SqlText, SqlWrite, SqlWriteKind, Statement, StatementKind,
 };
 pub use types::{Confidence, Elem, Ty, TypeInfo};
 pub use values::{CONTAINER_MUTATORS, Hops, Item, Items, NAME_HOPS, Put, Reached, Store};
@@ -202,6 +210,20 @@ mod tests {
         assert_eq!(ty_last(src, "w").ty, Ty::DataFrameWriter);
         assert_eq!(ty(src, "df.x").ty, Ty::Column);
         assert_eq!(ty(src, "df.x > 1").ty, Ty::Column);
+    }
+
+    /// RDD steps take their facts from their transformation rows, as DataFrame steps do.
+    #[test]
+    fn rdd_steps_from_transform_rows() {
+        let src = "sc = spark.sparkContext\nsmall = sc.parallelize([1, 2])\nbig = sc.textFile('/p')\na = small.cache()\nb = small.persist().map(f)\nc = small.cogroup(big)\nd = small.filter(f)\ne = small.union(small)\nv = sc.wholeTextFiles('/p').values()\na\nb\nc\nd\ne\nv\n";
+        let a = ty_last(src, "a");
+        assert!(a.facts.cached && a.facts.local && a.bounded() == Some(2));
+        assert!(!ty_last(src, "b").facts.cached);
+        let c = ty_last(src, "c");
+        assert!(c.bounded().is_none() && !c.facts.local);
+        assert!(ty_last(src, "d").facts.reduced);
+        assert_eq!(ty_last(src, "e").bounded(), Some(4));
+        assert!(ty_last(src, "v").facts.raw_file_text());
     }
 
     #[test]

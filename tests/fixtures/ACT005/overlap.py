@@ -13,3 +13,8 @@ def per_day(events: DataFrame, days):
 def v2(df: DataFrame, parts):
     for p in parts:
         df.where(F.col("p") == p).writeTo("cat.db.t").append()  # expect: ACT005
+
+
+def repair_each(spark, tables):
+    for t in tables:
+        spark.sql(f"MSCK REPAIR TABLE {t}")  # expect: ACT005

@@ -3,10 +3,10 @@
 
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Operator, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use sparklint_semantic::Ty;
 use sparklint_semantic::call_run::run_of_ty;
 use sparklint_semantic::literal::{Escape, Reader, escapes, pieces};
-use sparklint_semantic::transform;
-use sparklint_semantic::{Confidence, Ty};
+use sparklint_semantic::transform::{self, Cols, Combine};
 
 use super::Rule;
 use super::describe;
@@ -254,9 +254,10 @@ pub fn discarded_transformation(ch: &mut Checker, value: &Expr) {
     if !matches!(out.ty, Ty::DataFrame | Ty::GroupedData) {
         return;
     }
-    // Heuristic receivers (a name that merely looks like a DataFrame) need a
-    // DataFrame-only method as evidence: pandas has drop/fillna/rename too.
-    if rt.confidence == Confidence::Likely && !sparklint_semantic::evidence::is_dataframe_only(m) {
+    // The Spark-call verdict: heuristic receivers (a name that merely looks like a
+    // DataFrame) need a DataFrame-only method as evidence: pandas has drop/fillna/rename
+    // too.
+    if !sparklint_semantic::evidence::reports_on(&rt, m) {
         return;
     }
     let call = describe::call(ch, value);
@@ -266,16 +267,17 @@ pub fn discarded_transformation(ch: &mut Checker, value: &Expr) {
 // ------------------------------------------------------------------ COR010
 
 pub fn union_by_position(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
-    if let Some(q) = ch.model.qualified_name(&c.func)
-        && q == "functools.reduce"
-        && let Some(f) = c.arguments.args.first()
-        && let Some(fq) = ch.model.qualified_name(f)
-        && matches!(
-            fq.as_str(),
-            "pyspark.sql.DataFrame.union" | "pyspark.sql.DataFrame.unionAll"
-        )
+    // `reduce(DataFrame.union, frames)`: the fold's one step is a DataFrame method
+    // that unions by position (the receiver's columns kept, not matched by name).
+    let model = ch.model;
+    if let Some(fold) = model.reduce_fold(c)
+        && let [step] = fold.steps.as_slice()
+        && step.call.is_none()
+        && step
+            .row
+            .is_some_and(|r| r.combine == Some(Combine::Union) && r.cols == Cols::Keep)
     {
-        ch.report(msg!(COR010_REDUCE, f.range()));
+        ch.report(msg!(COR010_REDUCE, step.expr.range()));
         return;
     }
     let Some(sc) = ch.model.spark_call_named(expr, &["union", "unionAll"]) else {

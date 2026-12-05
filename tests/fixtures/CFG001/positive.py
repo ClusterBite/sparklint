@@ -5,6 +5,8 @@ spark = SparkSession.builder.getOrCreate()
 
 spark.conf.set("spark.sql.adaptive.enabled", "false")  # expect: CFG001
 spark.conf.set("spark.sql.adaptive.enabled", False)  # expect: CFG001
+spark.conf.set("spark.databricks.optimizer.adaptive.enabled", "false")  # expect: CFG001 ~"spark.databricks.optimizer.adaptive.enabled=false"
+spark.sql("SET spark.databricks.optimizer.adaptive.enabled = false")  # expect: CFG001
 spark.conf.set("spark.sql.adaptive.coalescePartitions.enabled", "False")  # expect: CFG001
 spark.conf.set(key="spark.sql.adaptive.skewJoin.enabled", value="false")  # expect: CFG001
 spark.sql("SET spark.sql.adaptive.enabled = false")  # expect: CFG001

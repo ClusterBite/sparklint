@@ -3,15 +3,15 @@
 
 use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::{Ranged, TextRange};
+use sparklint_semantic::Ty;
 use sparklint_semantic::columns;
-use sparklint_semantic::transform::{self, Transform};
 use sparklint_semantic::udf_refs::UdfRefs;
-use sparklint_semantic::{Hops, Ty, call_arg};
 
 use super::Rule;
 use super::helpers::*;
 use super::io_settings::{AddressKind, IoSettings, SaveMode};
 use super::msg::Msg;
+use super::write_partitioning::{Count, DfStep, How, Pass, Reading, at_write, shared_at_write};
 use crate::checker::Checker;
 use crate::diagnostic::{Edit, Fix, Severity};
 use crate::msg;
@@ -80,133 +80,6 @@ const IOD006_JDBC: Msg = Msg::new(
 )
 .help("Build the per-iteration frames, union them (reduce(DataFrame.unionByName, frames)) and write once, so the rows go out in one job with one set of connections.");
 
-/// One DataFrame method call below the writer: (method, its transformation row, call,
-/// call expr, receiver, whether it is in the same expression as the write).
-#[derive(Clone)]
-struct DfStep<'e> {
-    method: &'e str,
-    row: Option<&'static Transform>,
-    call: &'e ast::ExprCall,
-    expr: &'e Expr,
-    recv: &'e Expr,
-    same_expr: bool,
-}
-
-impl DfStep<'_> {
-    /// The step as written (method + argument text): what two paths must share.
-    fn key<'s>(&self, ch: &Checker<'s>) -> (&str, &'s str) {
-        (self.method, ch.slice(self.call.arguments.range))
-    }
-}
-
-/// At most this many paths are followed below one write; past it a branch point ends
-/// every path there (fewer steps known, never a guessed one).
-const MAX_PATHS: usize = 32;
-
-/// DataFrame method calls from `df` downwards (closest to the write first), following
-/// names through every reaching binding (the values module's [`Hops`]): a name bound on
-/// several paths continues with the steps every path agrees on (same method and
-/// arguments, from the write side) and stops where they differ or a path holds no
-/// known value.
-fn df_steps<'e>(ch: &Checker<'e>, df: &'e Expr) -> Vec<DfStep<'e>> {
-    let mut paths = df_step_paths(ch, df);
-    let first = paths.swap_remove(0);
-    let agreed = first
-        .iter()
-        .enumerate()
-        .take_while(|(i, s)| {
-            paths
-                .iter()
-                .all(|p| p.get(*i).is_some_and(|o| o.key(ch) == s.key(ch)))
-        })
-        .count();
-    first.into_iter().take(agreed).collect()
-}
-
-/// Every way `df` can be built: one step list per path through the reaching bindings
-/// (closest to the write first, never empty: a path that ends at an unknown value is
-/// the steps up to it). Rules that ask "does EVERY path do X" read these; rules that
-/// need one shared step read [`df_steps`].
-fn df_step_paths<'e>(ch: &Checker<'e>, df: &'e Expr) -> Vec<Vec<DfStep<'e>>> {
-    steps_from(ch, df, Hops::DEFAULT, true)
-}
-
-fn steps_from<'e>(
-    ch: &Checker<'e>,
-    mut e: &'e Expr,
-    mut hops: Hops,
-    mut same: bool,
-) -> Vec<Vec<DfStep<'e>>> {
-    let mut out = Vec::new();
-    loop {
-        if let Some(sc) = ch.model.spark_call(e)
-            && sc.is_dataframe()
-        {
-            out.push(DfStep {
-                method: sc.method,
-                row: transform::of_call(&sc),
-                call: sc.call,
-                expr: e,
-                recv: sc.receiver,
-                same_expr: same,
-            });
-            e = sc.receiver;
-            continue;
-        }
-        let Some((reached, h)) = ch.model.hop(e, hops) else {
-            return vec![out];
-        };
-        let Some(values) = reached.iter().map(|r| r.value).collect::<Option<Vec<_>>>() else {
-            return vec![out];
-        };
-        same = false;
-        hops = h;
-        if let [v] = values[..] {
-            e = v;
-            continue;
-        }
-        let mut paths = Vec::new();
-        for v in values {
-            for tail in steps_from(ch, v, h, false) {
-                if paths.len() == MAX_PATHS {
-                    return vec![out];
-                }
-                let mut p = out.clone();
-                p.extend(tail);
-                paths.push(p);
-            }
-        }
-        return paths;
-    }
-}
-
-/// The partition count of `repartition(n[, cols])` / `coalesce(n)` (`numPartitions=` too),
-/// as a constant (`1`, a name whose every binding is `1`).
-fn partition_count(ch: &Checker, c: &ast::ExprCall) -> Option<i128> {
-    call_arg(c, 0, "numPartitions").and_then(|a| ch.model.const_int(a))
-}
-
-/// A `hint("coalesce" | "repartition", n, ..)` step: (lower-case hint name, count), the
-/// name and count read as constants.
-fn partition_hint<'e>(ch: &Checker, s: &DfStep<'e>) -> Option<(String, Option<i128>)> {
-    if s.method != "hint" {
-        return None;
-    }
-    let name = call_arg(s.call, 0, "name")
-        .and_then(|a| ch.model.const_str(a))?
-        .trim()
-        .to_ascii_lowercase();
-    if !matches!(
-        name.as_str(),
-        "coalesce" | "repartition" | "repartition_by_range" | "rebalance"
-    ) {
-        return None;
-    }
-    // `hint(name, *parameters)`: the count is the first parameter.
-    let n = call_arg(s.call, 1, "").and_then(|a| ch.model.const_int(a));
-    Some((name, n))
-}
-
 fn remove_step_fix(step: &DfStep, what: &str) -> Option<Fix> {
     step.same_expr.then(|| {
         Fix::unsafe_(
@@ -226,14 +99,14 @@ pub fn repartition_before_write(ch: &mut Checker, _call: &ast::ExprCall, expr: &
         return;
     };
     let Some(df) = w.df else { return };
-    let steps = df_steps(ch, df);
-    let Some(pos) = steps
-        .iter()
-        .take_while(|s| s.row.is_some_and(|r| r.cheap()) || s.method == "repartition")
-        .position(|s| s.method == "repartition")
-    else {
+    let r = shared_at_write(ch, df, Pass::Cheap);
+    let (Some(set), Some(pos)) = (r.set(), r.at) else {
         return;
     };
+    if set.how != How::Repartition || set.hint {
+        return;
+    }
+    let steps = &r.steps;
     let step = &steps[pos];
     // Driver-side data (`createDataFrame(pdf)`): the shuffle is cheap and only sets
     // the number of output files.
@@ -251,7 +124,7 @@ pub fn repartition_before_write(ch: &mut Checker, _call: &ast::ExprCall, expr: &
     }
     let c = step.call;
     // The count as IOD003 reads it (`repartition(N)`, `numPartitions=N`, constants).
-    if partition_count(ch, c).is_some_and(|n| n >= 100) {
+    if matches!(set.count, Count::Const(n) if n >= 100) {
         return; // raising parallelism, not reducing files
     }
     // Partitioning expressions after an optional count (`repartition(8, "date")`):
@@ -281,13 +154,6 @@ pub fn repartition_before_write(ch: &mut Checker, _call: &ast::ExprCall, expr: &
 
 // ------------------------------------------------------------------ IOD003
 
-/// A step after which a `coalesce(1)` / `repartition(1)` below it no longer sets the
-/// output partition count: a shuffle or a combine.
-fn repartitions(s: &DfStep) -> bool {
-    s.row
-        .is_some_and(|r| r.shuffle.is_some() || r.combine.is_some())
-}
-
 pub fn coalesce_one_before_write(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
     let Some(w) = IoSettings::write(ch, expr) else {
         return;
@@ -296,9 +162,9 @@ pub fn coalesce_one_before_write(ch: &mut Checker, _call: &ast::ExprCall, expr: 
     // Every way the frame is built must end in one partition (`if ..: out =
     // df.coalesce(1) else: out = df.coalesce(1).select(..)`); a path without the step
     // (`else: out = df`) or with an unknown count makes the write unknown.
-    let Some(hits) = df_step_paths(ch, df)
+    let Some(hits) = at_write(ch, df, Pass::Unshuffled)
         .iter()
-        .map(|p| one_partition_step(ch, p))
+        .map(one_partition_step)
         .collect::<Option<Vec<_>>>()
     else {
         return;
@@ -335,32 +201,22 @@ pub fn coalesce_one_before_write(ch: &mut Checker, _call: &ast::ExprCall, expr: 
 /// The step on one path that leaves the frame in one partition before the write:
 /// (step, the call as worded, whether it is the narrow `coalesce` form). `None` when a
 /// shuffle, a combine or another partition count comes first.
-fn one_partition_step<'e>(
-    ch: &Checker<'e>,
-    steps: &[DfStep<'e>],
-) -> Option<(DfStep<'e>, String, bool)> {
-    for s in steps {
-        if let Some((name, n)) = partition_hint(ch, s) {
-            // Every partitioning hint ends the search like the method forms do.
-            if n == Some(1) && matches!(name.as_str(), "coalesce" | "repartition") {
-                let what = format!("hint(\"{name}\", 1)");
-                return Some((s.clone(), what, name == "coalesce"));
-            }
-            return None;
-        }
-        if matches!(s.method, "coalesce" | "repartition") && partition_count(ch, s.call) == Some(1)
-        {
-            return Some((
-                s.clone(),
-                format!("{}(1)", s.method),
-                s.method == "coalesce",
-            ));
-        }
-        if repartitions(s) || s.method == "coalesce" {
-            return None;
-        }
+fn one_partition_step<'e>(r: &Reading<'e>) -> Option<(DfStep<'e>, String, bool)> {
+    let set = r.set()?;
+    let name = match set.how {
+        How::Coalesce => "coalesce",
+        How::Repartition => "repartition",
+        How::RepartitionByRange | How::Rebalance => return None,
+    };
+    if set.count != Count::Const(1) {
+        return None;
     }
-    None
+    let what = if set.hint {
+        format!("hint(\"{name}\", 1)")
+    } else {
+        format!("{}(1)", set.step.method)
+    };
+    Some((set.step.clone(), what, set.how == How::Coalesce))
 }
 
 // ------------------------------------------------------------------ IOD004

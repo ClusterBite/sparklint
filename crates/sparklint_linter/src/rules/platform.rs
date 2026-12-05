@@ -3,9 +3,10 @@
 
 use ruff_python_ast::{self as ast, Expr, ExprContext, OperatorPrecedence, Stmt};
 use ruff_text_size::{Ranged, TextRange};
+use sparklint_semantic::chain::{End, Tree, Walk};
 use sparklint_semantic::columns::ColumnRefs;
-use sparklint_semantic::pulled::{Holds, PathStep};
-use sparklint_semantic::{CatalogListing, Ty, str_literal};
+use sparklint_semantic::pulled::Holds;
+use sparklint_semantic::{CatalogListing, Ty, condition, str_literal};
 
 use super::Rule;
 use super::describe;
@@ -373,6 +374,53 @@ const NAME_COLUMNS: &[&str] = &["tableName", "databaseName", "namespace"];
 /// [`sparklint_semantic::pulled`]). Returns the listed kind and the range of the
 /// listing call.
 fn listing(ch: &Checker, e: &Expr) -> Option<(Listed, TextRange)> {
+    if let Some(found) = held_catalog_listing(ch, e) {
+        return Some(found);
+    }
+    // Every listed row pulled to the driver, directly or through `list(..)` /
+    // `sorted(..)` and names read only here (rows also used elsewhere are needed).
+    ch.model.pulled_rows(e).into_iter().find_map(|p| {
+        let pull = p.pull?;
+        let way = p.through_names_and_wraps() && ch.model.serves_only_here(&p);
+        (way && pull.recv == Ty::DataFrame && matches!(p.holds, Holds::RowList | Holds::RowIter))
+            .then(|| show_listing(ch, pull.frame))
+            .flatten()
+    })
+}
+
+/// `spark.catalog.listTables(db)` / `listDatabases()` without a pattern, written out or
+/// held in names (every reaching binding and if-expression arm) read only here (a
+/// listing also used elsewhere is needed anyway). The range is the first path's call.
+fn held_catalog_listing(ch: &Checker, e: &Expr) -> Option<(Listed, TextRange)> {
+    let tree = ch.model.chain(e, Walk::DEFAULT, &mut |_| None);
+    if !read_once(ch, &tree) {
+        return None;
+    }
+    let mut found: Option<(Listed, TextRange)> = None;
+    for p in tree.paths() {
+        let kind = catalog_listing(ch, p.root?)?;
+        match found {
+            Some((k, _)) if k != kind.0 => return None,
+            Some(_) => {}
+            None => found = Some(kind),
+        }
+    }
+    found
+}
+
+/// Every name crossed in `t` is read at exactly one place.
+fn read_once(ch: &Checker, t: &Tree) -> bool {
+    match &t.end {
+        End::Names(_, bs) => bs
+            .iter()
+            .all(|(b, t)| ch.model.binding_uses(*b).count() == 1 && read_once(ch, t)),
+        End::Arms(arms) => arms.iter().all(|t| read_once(ch, t)),
+        End::Root(_) | End::Unknown(_) => true,
+    }
+}
+
+/// One `listTables` / `listDatabases` call without a pattern.
+fn catalog_listing(ch: &Checker, e: &Expr) -> Option<(Listed, TextRange)> {
     if let Some(sc) = ch
         .model
         .spark_call_named(e, &["listTables", "listDatabases"])
@@ -393,39 +441,37 @@ fn listing(ch: &Checker, e: &Expr) -> Option<(Listed, TextRange)> {
         }
         return Some((kind, method_range(e)));
     }
-    // Every listed row pulled to the driver, directly or through `list(..)` /
-    // `sorted(..)` and names read only here (rows also used elsewhere are needed).
-    ch.model.pulled_rows(e).into_iter().find_map(|p| {
-        let pull = p.pull?;
-        let way = p.path.iter().all(|(step, _)| match step {
-            PathStep::Name(b) => ch.model.binding_uses(*b).count() == 1,
-            PathStep::Wrap => true,
-            _ => false,
-        });
-        (way && pull.recv == Ty::DataFrame && matches!(p.holds, Holds::RowList | Holds::RowIter))
-            .then(|| show_listing(ch, pull.frame))
-            .flatten()
-    })
+    None
 }
 
-/// `spark.sql("SHOW TABLES ...")` (no pattern), through `select(..)` calls.
-fn show_listing(ch: &Checker, mut e: &Expr) -> Option<(Listed, TextRange)> {
-    for _ in 0..8 {
-        let sc = ch.model.spark_call_named(e, &["select", "sql"])?;
-        if sc.method == "select" {
-            if !sc.is_dataframe() {
-                return None;
-            }
-            e = sc.receiver;
-            continue;
-        }
+/// `spark.sql("SHOW TABLES ...")` (no pattern), through `select(..)` calls, names
+/// (every reaching binding) and if-expression arms: every path must be the same kind of
+/// listing. The range is the first path's `spark.sql` call.
+fn show_listing(ch: &Checker, e: &Expr) -> Option<(Listed, TextRange)> {
+    let paths = ch
+        .model
+        .chain(e, Walk::DEFAULT, &mut |e| {
+            ch.model
+                .spark_call_named(e, &["select"])
+                .filter(|sc| sc.is_dataframe())
+                .map(|sc| sc.receiver)
+        })
+        .paths();
+    let mut found: Option<(Listed, TextRange)> = None;
+    for p in &paths {
+        let root = p.root?;
+        let sc = ch.model.spark_call_named(root, &["sql"])?;
         if !sc.class().is_session() {
             return None;
         }
-        let q = ch.model.sql_query(sc.call)?;
-        return q.catalog_listing().map(|k| (k, method_range(e)));
+        let kind = ch.model.sql_query(sc.call)?.catalog_listing()?;
+        match found {
+            Some((k, _)) if k != kind => return None,
+            Some(_) => {}
+            None => found = Some((kind, method_range(root))),
+        }
     }
-    None
+    found
 }
 
 /// `t.name`, `t.tableName`, `t["tableName"]`, optionally `.lower()`/`.upper()`/
@@ -604,31 +650,13 @@ pub fn show_tables_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let hit = if let Some(text) = &site.text {
         text.name_equality(NAME_COLUMNS)
     } else {
-        let mut found = false;
-        walk_exprs(cond, &mut |x| {
-            // `col("tableName") == x` / `col("tableName").eqNullSafe(x)`
-            let sides = match x {
-                Expr::Compare(cmp) => match cmp.as_single() {
-                    Some((l, ast::CmpOp::Eq, r)) => Some((l, r)),
-                    _ => None,
-                },
-                Expr::Call(c) => match (&*c.func, c.arguments.args.as_ref()) {
-                    (Expr::Attribute(a), [arg])
-                        if a.attr.as_str() == "eqNullSafe" && c.arguments.keywords.is_empty() =>
-                    {
-                        Some((&*a.value, arg))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some((l, r)) = sides
-                && names_column(ch, l) != names_column(ch, r)
-            {
-                found = true;
-            }
-        });
-        found
+        // `col("tableName") == x` / `col("tableName").eqNullSafe(x)` anywhere in the
+        // condition (through AND / OR / NOT and Column variables).
+        ch.model.condition(cond).comparisons().iter().any(|k| {
+            matches!(k.op, condition::Op::Eq | condition::Op::NullSafeEq)
+                && matches!(k.sides, condition::Sides::Py(l, r)
+                    if names_column(ch, l) != names_column(ch, r))
+        })
     };
     if hit {
         report_listing_lookup(ch, kind, method_range(expr));

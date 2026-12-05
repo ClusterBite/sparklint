@@ -7,12 +7,13 @@
 //! - [`of_use`]: what ONE use `x.attr` / `x.attr(..)` says (DataFrame, session,
 //!   pandas, or nothing). The call shape is part of it: `x.withColumn("a", "int")`
 //!   is another library's builder, not DataFrame evidence.
+//!   Pandas-only names come from the pandas method table ([`crate::pandas_api`]).
 //! - [`Evidence`]: the verdict over several uses. Mixed evidence (a pandas-only
 //!   attribute next to a Spark-only one) is no evidence at all.
 
 use ruff_python_ast::{self as ast, Expr};
 
-use crate::types::Ty;
+use crate::types::{Ty, TypeInfo};
 
 /// What one use of a value says about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +36,7 @@ pub fn of_use(attr: &str, call: Option<&ast::ExprCall>) -> Option<Use> {
         Some(Use::DataFrame)
     } else if SESSION_ONLY_ATTRS.contains(&attr) {
         Some(Use::Session)
-    } else if PANDAS_ONLY_ATTRS.contains(&attr) {
+    } else if crate::pandas_api::pandas_only(attr) {
         Some(Use::Pandas)
     } else {
         None
@@ -45,6 +46,16 @@ pub fn of_use(attr: &str, call: Option<&ast::ExprCall>) -> Option<Use> {
 /// Whether `m` exists only on Spark DataFrames (whatever the call looks like).
 pub fn is_dataframe_only(m: &str) -> bool {
     DATAFRAME_ONLY_METHODS.contains(&m)
+}
+
+/// The Spark-call verdict: whether a rule reports a call of `m` on a receiver typed
+/// `t` (already a Spark type): a Certain type, or a Likely one (name heuristics, usage
+/// evidence) when `m` exists only on Spark DataFrames, so the call itself is the
+/// evidence. ONE confidence policy for rules; whether a fix is safe is a separate
+/// question (ACT010 offers its delete fix only on Certain frames), and error-severity
+/// Column rules keep their Certain-only gate (correctness.rs `certain_column`).
+pub fn reports_on(t: &TypeInfo, m: &str) -> bool {
+    t.is_certain() || is_dataframe_only(m)
 }
 
 /// Evidence gathered over the uses of one value.
@@ -170,6 +181,9 @@ pub const DATAFRAME_ONLY_METHODS: &[&str] = &[
     "toDF",
     "alias",
     "colRegex",
+    // `DataFrame.approxQuantile` / `DataFrameStatFunctions.approxQuantile` (pandas has
+    // `quantile`, RDDs have neither).
+    "approxQuantile",
 ];
 
 /// Methods that only exist on a SparkSession (evidence for untyped parameters).
@@ -182,22 +196,6 @@ pub const SESSION_ONLY_ATTRS: &[&str] = &[
     "udf",
     "newSession",
     "getActiveSession",
-];
-
-/// Attributes of pandas (and pandas-on-Spark) frames that no Spark DataFrame,
-/// Column or session has: usage evidence against the `df` heuristic.
-pub const PANDAS_ONLY_ATTRS: &[&str] = &[
-    "iloc",
-    "loc",
-    "iat",
-    "shape",
-    "iterrows",
-    "itertuples",
-    "to_numpy",
-    "sort_values",
-    "reset_index",
-    "set_index",
-    "value_counts",
 ];
 
 #[cfg(test)]

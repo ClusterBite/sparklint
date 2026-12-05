@@ -222,12 +222,8 @@ impl ApiModel {
         ] {
             self.set("DeltaTable", m, t, false);
         }
-        // pandas-on-Spark
-        for (m, t) in [
-            ("to_spark", Ty::DataFrame),
-            ("to_pandas", Ty::PandasFrame),
-            ("to_numpy", Ty::Object),
-        ] {
+        // pandas-on-Spark: the pandas method table's Spark-typed results.
+        for (m, t) in crate::pandas_api::spark_typed() {
             self.set("PandasOnSparkFrame", m, t, false);
         }
     }

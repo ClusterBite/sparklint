@@ -273,7 +273,8 @@ fn spark_api_call(ch: &Checker, c: &ast::ExprCall) -> bool {
 
 /// Correctness rules are errors: only fire on operands that are Columns with
 /// `Certain` confidence (not on heuristically-typed values such as `x.empty` on a
-/// name that merely looks like a DataFrame).
+/// name that merely looks like a DataFrame). A deliberate, named exception to the
+/// Spark-call verdict (`evidence::reports_on`): error-severity rules keep Certain only.
 fn certain_column(ch: &Checker, e: &Expr) -> bool {
     let t = ch.model.ty_of(e);
     t.is_column() && t.is_certain()

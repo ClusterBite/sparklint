@@ -13,6 +13,7 @@ use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use sparklint_semantic::call_run::RunKind;
+use sparklint_semantic::transform::{Effect, FrameUse, frame_use};
 use sparklint_semantic::{BindingId, BindingKind, MODULE_SCOPE, SemanticModel, Ty};
 
 use super::Rule;
@@ -402,20 +403,6 @@ pub struct CacheCandidate {
     pub delete_range: Option<TextRange>,
 }
 
-const NON_CONSUMING: &[&str] = &[
-    "unpersist",
-    "is_cached",
-    "storageLevel",
-    "columns",
-    "schema",
-    "dtypes",
-    "printSchema",
-    "explain",
-    "cache",
-    "persist",
-    "isStreaming",
-];
-
 pub fn init_cache_candidates(ch: &mut Checker) {
     let model = ch.model;
     for (i, b) in model.bindings().iter().enumerate() {
@@ -468,16 +455,11 @@ pub fn cache_use(ch: &mut Checker, n: &ast::ExprName) {
     }
     let r = n.range;
     let weight = match ch.parent() {
-        Some(Node::Expr(Expr::Attribute(a))) if a.value.range() == r => {
-            let attr = a.attr.as_str();
-            if NON_CONSUMING.contains(&attr) {
-                0
-            } else if attr.contains("TempView") || attr == "registerTempTable" {
-                2
-            } else {
-                1
-            }
-        }
+        Some(Node::Expr(Expr::Attribute(a))) if a.value.range() == r => match frame_use(&a.attr) {
+            u if u.reads_no_rows() => 0,
+            FrameUse::Effect(Effect::View) => 2,
+            _ => 1,
+        },
         Some(Node::Stmt(Stmt::Return(_))) => 2,
         Some(Node::Expr(Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Lambda(_))) => 2,
         Some(Node::Stmt(Stmt::Assign(_) | Stmt::AnnAssign(_))) => 2,

@@ -8,7 +8,9 @@
 //! tokenizes it once — comments dropped, string literals and quoted identifiers
 //! masked — and answers the questions rules ask: statement keyword, `SET k = v`,
 //! `OPTIONS (..)` / `TBLPROPERTIES (..)` key/value lists, keywords and function calls
-//! outside strings, a trailing `LIMIT n`, single-row queries, and the plan-shape
+//! outside strings, a trailing `LIMIT n`, the query's row steps for the oracle's
+//! facts ([`steps`]: `WHERE` / aggregate / select list / set operator / `LIMIT` as the
+//! DataFrame steps they plan to), and the plan-shape
 //! probes (`NOT IN (SELECT ..)`, `CUBE`/`ROLLUP` width, `ORDER BY rand()`, `SELECT *`,
 //! join-condition equalities). It is a tokenizer, not a SQL parser: clause questions
 //! (select list, `FROM`, `GROUP BY` items, `ORDER BY`, window specifications) and
@@ -23,17 +25,26 @@
 //! shapes themselves.
 
 mod clauses;
+mod items;
 mod sites;
+mod statement;
+mod steps;
 
 use std::cell::OnceCell;
 use std::ops::Range;
 
 use ruff_python_ast::{self as ast, Expr};
 
+use crate::aggregates::PerGroup;
+use crate::condition;
 use crate::infer::call_arg;
 use crate::model::SemanticModel;
 use clauses::{ClauseKind, Clauses, Pred, PredKind, Window};
 pub use sites::{SqlSite, SqlSiteKind};
+pub use statement::{
+    CatalogRead, SqlInsertScope, SqlWrite, SqlWriteKind, Statement, StatementKind,
+};
+pub use steps::QueryRows;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -69,6 +80,8 @@ pub struct SqlText {
     hint_spans: Vec<(usize, usize)>,
     /// Query blocks, clauses and window specifications, parsed on first use.
     clauses: OnceCell<Clauses>,
+    /// The statement's head, read on first use ([`Self::statement`]).
+    statement: OnceCell<Statement>,
 }
 
 /// `SET key = value`.
@@ -78,27 +91,6 @@ pub struct SetPair {
     pub key: String,
     /// Unquoted value text; `None` when it is not constant (an f-string hole).
     pub value: Option<String>,
-}
-
-/// What a SQL boolean condition says about join keys (PRF004).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SqlCond {
-    /// Has an equality (any `=`, also against a literal).
-    Equi,
-    /// Only range / LIKE / BETWEEN predicates.
-    NonEqui,
-    Unknown,
-}
-
-/// One top-level conjunct of a SQL join condition (PRF032).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SqlConjunct {
-    /// A column-to-column equality: a usable join key.
-    Equi,
-    /// A disjunction holding such an equality: no key from it.
-    OrWithEq,
-    /// Anything else (range predicate, literal filter).
-    Other,
 }
 
 impl SqlText {
@@ -220,6 +212,7 @@ impl SqlText {
             toks,
             hint_spans,
             clauses: OnceCell::new(),
+            statement: OnceCell::new(),
         }
     }
 
@@ -227,14 +220,6 @@ impl SqlText {
     fn clauses(&self) -> &Clauses {
         self.clauses
             .get_or_init(|| Clauses::parse(&self.toks, &self.code))
-    }
-
-    /// Code view of tokens `r` (`""` for an empty range).
-    fn code_of(&self, r: &Range<usize>) -> &str {
-        match (self.toks.get(r.start), self.toks.get(r.end.wrapping_sub(1))) {
-            (Some(a), Some(b)) if !r.is_empty() => &self.code[a.start..b.end],
-            _ => "",
-        }
     }
 
     /// Token `i` upper-cased when it is a word.
@@ -276,9 +261,14 @@ impl SqlText {
     /// Whitespace-separated words of [`Self::code`] (trailing `;` dropped); a quoted
     /// string or identifier stays inside its word (`` `my db`.t `` is one word).
     pub fn words(&self) -> Vec<&str> {
+        self.words_from(0)
+    }
+
+    /// [`Self::words`] from statement token `start` on.
+    fn words_from(&self, start: usize) -> Vec<&str> {
         let mut out = Vec::new();
         let mut span: Option<(usize, usize)> = None;
-        for t in self.statement_toks() {
+        for t in self.statement_toks().iter().skip(start) {
             match span {
                 Some((s, e)) if e == t.start => span = Some((s, t.end)),
                 _ => {
@@ -335,6 +325,10 @@ impl SqlText {
 
     /// `SET key = value` (Spark config); `None` for `SET`, `SET -v`, `SET key`,
     /// `SET VAR x = ..` and keys that are not constant.
+    ///
+    /// The value is what Spark stores: a backquoted value loses its backticks, but a
+    /// `'..'` / `"..."` string keeps its quotes (Spark's parser takes the raw text after
+    /// `=`, so `SET spark.sql.adaptive.enabled = 'false'` is rejected as not a boolean).
     pub fn set_pair(&self) -> Option<SetPair> {
         if self.keyword() != Some("SET") {
             return None;
@@ -345,7 +339,12 @@ impl SqlText {
         if key.is_empty() || key.contains(char::is_whitespace) || key.contains(['{', '}']) {
             return None;
         }
-        let value = match self.text_of(&ts[eq + 1..]) {
+        let value_toks = &ts[eq + 1..];
+        let value = match value_toks {
+            [t] if t.kind == Kind::Str => Some(self.raw[t.start..t.end].to_string()),
+            _ => self.text_of(value_toks),
+        };
+        let value = match value {
             Some(v) if v.contains("{}") => None,
             Some(v) => Some(v),
             None => Some(String::new()),
@@ -479,103 +478,18 @@ impl SqlText {
             })
     }
 
-    /// Whether the query is one row only because it aggregates the rows it reads: a
-    /// [`Self::single_row`] `SELECT … FROM` (`SELECT count(*) FROM t`, also with a
-    /// trailing `LIMIT`). Not `DESCRIBE DETAIL`, an `EXPLAIN` or a `SELECT` without
-    /// `FROM`, which read no table rows.
-    pub fn aggregates_table(&self) -> bool {
-        self.word_at(0) == Some("SELECT") && self.has_keyword("FROM") && self.single_row()
-    }
-
-    /// Whether the query provably returns at most one row: `DESCRIBE DETAIL`, an
-    /// `EXPLAIN` (one row of plan text), a `SELECT` without `FROM`, or a `SELECT` of only aggregates with no `GROUP BY`
-    /// (`SELECT max(d) FROM t`).
-    pub fn single_row(&self) -> bool {
-        if self.words().starts_with(&["DESCRIBE", "DETAIL"]) || self.explain() {
-            return true;
-        }
-        // A `SELECT` statement: `SELECT` and a space, then something.
-        let [select, next, ..] = self.statement_toks() else {
-            return false;
-        };
-        if self.word_at(0) != Some("SELECT") || next.start == select.end {
-            return false;
-        }
-        let c = self.clauses();
-        if c.queries
-            .iter()
-            .any(|q| q.clause(ClauseKind::GroupBy).is_some())
-            || self
-                .words()
-                .iter()
-                .any(|w| matches!(*w, "UNION" | "JOIN" | "LATERAL" | "EXPLODE"))
-        {
-            return false;
-        }
-        let top = c
-            .queries
-            .first()
-            .filter(|q| q.select == Some(0) && q.clause(ClauseKind::From).is_some());
-        let Some(list) = top.and_then(|q| q.clause(ClauseKind::Select)) else {
-            return !self.has_keyword("FROM") && !self.has_keyword("WHERE");
-        };
-        // A window aggregate (`max(x) OVER (..)`) is one value per row.
-        !self.has_keyword("OVER")
-            && list
-                .items
-                .iter()
-                .all(|it| is_aggregate_item(self.code_of(it)))
-    }
-
-    /// Whether a `SELECT` (or `WITH .. SELECT`) query reduces its rows at its outermost
-    /// level, like `filter` / `groupBy().agg()` / `distinct()` / `sample()` on a
-    /// DataFrame: its one top-level block has a `WHERE`, `GROUP BY`, `HAVING` or
-    /// `QUALIFY` clause, selects `DISTINCT`, or samples with `TABLESAMPLE` in its
-    /// `FROM`. A top-level set operator (`UNION`, ...) or a reduction only inside a
-    /// subquery or CTE is not (a union clears the DataFrame fact too).
-    pub fn reduces_rows(&self) -> bool {
-        if !matches!(self.word_at(0), Some("SELECT" | "WITH")) {
-            return false;
-        }
-        let c = self.clauses();
-        let mut top = c
-            .queries
-            .iter()
-            .filter(|q| q.scope.is_none() && q.select.is_some());
-        let (Some(q), None) = (top.next(), top.next()) else {
-            return false;
-        };
-        let Some(select) = q.select else {
-            return false;
-        };
-        [
-            ClauseKind::Where,
-            ClauseKind::GroupBy,
-            ClauseKind::Having,
-            ClauseKind::Qualify,
-        ]
-        .into_iter()
-        .any(|k| q.clause(k).is_some())
-            || self.word_at(select + 1) == Some("DISTINCT")
-            || q.clause(ClauseKind::From).is_some_and(|f| {
-                f.body
-                    .clone()
-                    .any(|i| self.word_at(i) == Some("TABLESAMPLE"))
-            })
-    }
-
-    /// Whether the text, read as ONE select-list expression (a `selectExpr` argument),
-    /// is a global aggregate: `min(d) AS lo`, `count(*)`, `variance(a - b)`. A window
-    /// aggregate (`OVER`) or a list of several expressions is not.
+    /// Whether the text, read as a select list (a `selectExpr` argument), is a global
+    /// aggregate: `min(d) AS lo`, `count(*)`, `round(avg(x), 2)`, `min(a), max(b)`
+    /// ([`Self::select_list_per_group`]). A window aggregate (`OVER`) or a list with a
+    /// plain column is not.
     pub fn aggregate_expression(&self) -> bool {
-        let items = &self.clauses().items;
-        !self.has_keyword("OVER") && items.len() == 1 && is_aggregate_item(self.code_of(&items[0]))
+        self.select_list_per_group() == PerGroup::Aggregate
     }
 
     /// Whether the statement is `EXPLAIN [EXTENDED|CODEGEN|COST|FORMATTED] <query>`:
     /// Spark only plans the inner query and returns its plan as one row of text.
     pub fn explain(&self) -> bool {
-        self.words().first() == Some(&"EXPLAIN")
+        self.statement().kind == StatementKind::Explain
     }
 
     /// Whether the statement is a catalog metadata command whose result is sized by
@@ -584,27 +498,18 @@ impl SqlText {
     /// `SHOW PARTITIONS` and `DESCRIBE HISTORY` grow with the data / commit count and
     /// are not metadata here.
     pub fn catalog_metadata(&self) -> bool {
-        let w = self.words();
-        match w.as_slice() {
-            ["SHOW", second, ..] => *second != "PARTITIONS",
-            ["DESCRIBE" | "DESC", second, ..] => !matches!(*second, "HISTORY" | "QUERY"),
-            _ => false,
-        }
+        matches!(
+            self.statement().kind,
+            StatementKind::Catalog(CatalogRead::Metadata { .. })
+        )
     }
 
     /// A full catalog listing: `SHOW TABLES [IN|FROM name]` or `SHOW SCHEMAS|DATABASES
     /// [IN|FROM name]` with nothing after it. A `LIKE` / pattern makes the metastore
     /// filter (not a full listing); other `SHOW` statements list something else.
     pub fn catalog_listing(&self) -> Option<CatalogListing> {
-        let words = self.words();
-        let kind = match words.as_slice() {
-            ["SHOW", "TABLES", ..] => CatalogListing::Tables,
-            ["SHOW", "SCHEMAS" | "DATABASES", ..] => CatalogListing::Schemas,
-            _ => return None,
-        };
-        match &words[2..] {
-            [] => Some(kind),
-            ["IN" | "FROM", _] => Some(kind),
+        match self.statement().kind {
+            StatementKind::Catalog(CatalogRead::Metadata { listing }) => listing,
             _ => None,
         }
     }
@@ -927,14 +832,7 @@ impl SqlText {
     /// `ALTER TABLE t RECOVER PARTITIONS`. `REPAIR TABLE t SYNC METADATA` (Unity
     /// Catalog metadata sync for Delta/Iceberg) lists no partitions.
     pub fn repairs_partitions(&self) -> bool {
-        let w = self.words();
-        match w.as_slice() {
-            ["MSCK", "REPAIR", "TABLE", _, rest @ ..] | ["REPAIR", "TABLE", _, rest @ ..] => {
-                !matches!(rest, ["SYNC", "METADATA", ..])
-            }
-            ["ALTER", "TABLE", _, "RECOVER", "PARTITIONS", ..] => true,
-            _ => false,
-        }
+        matches!(self.statement().verb, "REPAIR TABLE" | "RECOVER PARTITIONS")
     }
 
     /// Number of columns in the widest `ZORDER BY (a, b, ...)` list (Delta `OPTIMIZE`);
@@ -1070,103 +968,67 @@ impl SqlText {
         joins || distinct || window || clause
     }
 
-    /// Classify a SQL boolean condition (`F.expr("a.k = b.k")`), read as one
-    /// AND / OR / NOT tree of comparisons: `Equi` when some `=` / `==` / `<=>`
-    /// compares two non-literal sides (also inside an OR or NOT); an equality
-    /// against a literal (`c.region = 'eu'`) is a filter, not a key. `NonEqui` when
-    /// the comparisons are `<`, `>`, `<=`, `>=`, `!=` / `<>`, `BETWEEN` or `LIKE`.
-    /// Comparisons inside a call's arguments are not the condition's.
-    pub fn cond(&self) -> SqlCond {
-        let cmps = self.clauses().whole.comparisons();
-        if cmps.iter().any(|c| c.key_equality()) {
-            SqlCond::Equi
-        } else if cmps.iter().any(|c| c.non_equi()) {
-            SqlCond::NonEqui
-        } else {
-            SqlCond::Unknown
-        }
+    /// The whole text as one condition tree of [`crate::condition`] (the Column
+    /// condition shape): AND / OR / NOT over comparisons, every node pointing at `at`
+    /// (the `F.expr(..)` call that holds the text, if any).
+    pub(crate) fn condition<'e>(&self, at: Option<&'e Expr>) -> condition::Cond<'e> {
+        self.cond_node(&self.clauses().whole, at)
     }
 
-    /// Top-level conjuncts of a SQL join condition. OR binds looser than AND, so a
-    /// top-level OR makes the whole text one disjunction; equalities against a
-    /// literal (`c.region = 'eu'`) are filters, not keys.
-    pub fn conjuncts(&self) -> Vec<SqlConjunct> {
-        let mut out = Vec::new();
-        self.push_conjuncts(&self.clauses().whole, &mut out);
-        out
+    fn cond_node<'e>(&self, p: &Pred, at: Option<&'e Expr>) -> condition::Cond<'e> {
+        use condition::{Cmp, Cond, Op, Shape, Sides};
+        let all = |xs: &[Pred]| xs.iter().map(|x| self.cond_node(x, at)).collect();
+        let shape = match &p.kind {
+            PredKind::Or(xs) => Shape::Or(all(xs)),
+            PredKind::And(xs) => Shape::And(all(xs)),
+            PredKind::Not(x) => Shape::Not(Box::new(self.cond_node(x, at))),
+            PredKind::Atom(None) => Shape::SqlAtom,
+            PredKind::Atom(Some(c)) => {
+                let quoted = self.toks[p.range.clone()]
+                    .iter()
+                    .any(|t| matches!(t.kind, Kind::Str | Kind::Ident));
+                let side = |r: &Range<usize>| -> String {
+                    self.toks[r.clone()].iter().map(|t| self.upper(t)).collect()
+                };
+                Shape::Cmp(Cmp {
+                    op: match c.kind {
+                        clauses::CmpOp::Eq => Op::Eq,
+                        clauses::CmpOp::NullSafeEq => Op::NullSafeEq,
+                        clauses::CmpOp::Ne => Op::Ne,
+                        clauses::CmpOp::Lt => Op::Lt,
+                        clauses::CmpOp::Le => Op::Le,
+                        clauses::CmpOp::Gt => Op::Gt,
+                        clauses::CmpOp::Ge => Op::Ge,
+                        clauses::CmpOp::Between => Op::Between,
+                        clauses::CmpOp::Like => Op::Like,
+                        clauses::CmpOp::In => Op::In,
+                        clauses::CmpOp::Is => Op::Is,
+                        clauses::CmpOp::Other => Op::Other,
+                    },
+                    left_literal: c.left_literal,
+                    right_literal: c.right_literal,
+                    missing_side: c.left.is_empty() || c.right.is_empty(),
+                    opaque: false,
+                    sides: Sides::Sql((!quoted).then(|| (side(&c.left), side(&c.right)))),
+                })
+            }
+        };
+        Cond::new(at, true, shape)
     }
 
-    fn push_conjuncts(&self, p: &Pred, out: &mut Vec<SqlConjunct>) {
-        match &p.kind {
-            PredKind::Or(branches) => out.push(if self.common_or_key(branches) {
-                SqlConjunct::Equi
-            } else if self.has_key_equality(p) {
-                SqlConjunct::OrWithEq
-            } else {
-                SqlConjunct::Other
-            }),
-            PredKind::And(xs) => xs.iter().for_each(|x| self.push_conjuncts(x, out)),
-            _ => out.push(if self.has_key_equality(p) {
-                SqlConjunct::Equi
-            } else {
-                SqlConjunct::Other
-            }),
-        }
+    /// Whether a SQL join condition (`F.expr("a.k = b.k")`) has a usable equi-key:
+    /// [`condition::Cond::join_cond`] over the text's condition tree, the same answer
+    /// a Python Column condition gets. An equality inside an OR or under NOT is no
+    /// key; an equality against a literal (`c.region = 'eu'`) is a filter.
+    pub fn cond(&self) -> condition::JoinCond {
+        self.condition(None).join_cond()
     }
 
-    /// Some atom of `p` is an equality of two non-literal sides.
-    fn has_key_equality(&self, p: &Pred) -> bool {
-        p.comparisons().iter().any(|c| c.key_equality())
-    }
-
-    /// A key equality `x = y` / `x <=> y` as one comparable key: spaces dropped,
-    /// sides sorted (Catalyst compares `a = b` and `b = a` as the same expression).
-    /// `None` for anything else, and for atoms holding quoted text (two different
-    /// backticked names look alike in the masked code).
-    fn eq_key(&self, p: &Pred) -> Option<String> {
-        let PredKind::Atom(Some(c)) = &p.kind else {
-            return None;
-        };
-        if !c.key_equality()
-            || self.toks[p.range.clone()]
-                .iter()
-                .any(|t| matches!(t.kind, Kind::Str | Kind::Ident))
-        {
-            return None;
-        }
-        let side = |r: &Range<usize>| -> String {
-            self.toks[r.clone()].iter().map(|t| self.upper(t)).collect()
-        };
-        let (l, r) = (side(&c.left), side(&c.right));
-        let op = if c.kind == clauses::CmpOp::NullSafeEq {
-            "<=>"
-        } else {
-            "="
-        };
-        let (a, b) = if l <= r { (l, r) } else { (r, l) };
-        Some(format!("{a}{op}{b}"))
-    }
-
-    /// A key equality ANDed into every branch of a disjunction: Catalyst's
-    /// BooleanSimplification factors `(k AND a) OR (k AND b)` into `k AND (a OR b)`,
-    /// so such an OR still gives the join a key.
-    fn common_or_key(&self, branches: &[Pred]) -> bool {
-        let keys = |b: &Pred| -> Vec<String> {
-            b.conjuncts()
-                .iter()
-                .filter_map(|x| self.eq_key(x))
-                .collect()
-        };
-        let mut it = branches.iter();
-        let Some(first) = it.next() else {
-            return false;
-        };
-        let mut common = keys(first);
-        for b in it {
-            let k = keys(b);
-            common.retain(|x| k.contains(x));
-        }
-        !common.is_empty()
+    /// Top-level conjuncts of a SQL join condition ([`condition::Cond::join_keys`]).
+    /// OR binds looser than AND, so a top-level OR makes the whole text one
+    /// disjunction.
+    pub fn conjuncts(&self) -> Vec<condition::Conjunct> {
+        self.condition(None).join_keys()
     }
 }
 
@@ -1510,54 +1372,6 @@ fn is_word_at(up: &str, i: usize, w: &str) -> bool {
         && b.get(i + w.len()).is_none_or(|c| !ident(*c))
 }
 
-/// SQL aggregate functions: one value per group.
-const SQL_AGGREGATES: &[&str] = &[
-    "COUNT",
-    "MAX",
-    "MIN",
-    "SUM",
-    "AVG",
-    "MEAN",
-    "ANY_VALUE",
-    "FIRST",
-    "LAST",
-    "COUNT_IF",
-    "BOOL_AND",
-    "BOOL_OR",
-    "EVERY",
-    "MAX_BY",
-    "MIN_BY",
-    "APPROX_COUNT_DISTINCT",
-    "COLLECT_SET",
-    "COLLECT_LIST",
-    "ARRAY_AGG",
-    "PERCENTILE",
-    "PERCENTILE_APPROX",
-    "APPROX_PERCENTILE",
-    "MEDIAN",
-    "MODE",
-    "STDDEV",
-    "STDDEV_SAMP",
-    "STDDEV_POP",
-    "VARIANCE",
-    "VAR_SAMP",
-    "VAR_POP",
-    "CORR",
-    "COVAR_POP",
-    "COVAR_SAMP",
-    "SKEWNESS",
-    "KURTOSIS",
-];
-
-/// Whether one select-list item of the upper-cased code view starts with an aggregate
-/// call (`MAX(x)`, `COUNT(DISTINCT k) AS n`).
-fn is_aggregate_item(it: &str) -> bool {
-    let it = it.trim().trim_start_matches("DISTINCT ").trim();
-    SQL_AGGREGATES
-        .iter()
-        .any(|a| is_word_at(it, 0, a) && it[a.len()..].trim_start().starts_with('('))
-}
-
 fn split_top_commas(s: &str) -> Vec<&str> {
     let mut items = Vec::new();
     let (mut d, mut start) = (0i32, 0usize);
@@ -1739,8 +1553,12 @@ mod tests {
             s("set spark.sql.autoBroadcastJoinThreshold=-1;"),
             some("spark.sql.autoBroadcastJoinThreshold", "-1")
         );
-        assert_eq!(s("SET k = 'x'"), some("k", "x"));
-        assert_eq!(s("SET `k.x` = \"10m\" -- why\n"), some("k.x", "10m"));
+        // Spark keeps string quotes in the value (a typed key then rejects it); only a
+        // backquoted value is unquoted.
+        assert_eq!(s("SET k = 'x'"), some("k", "'x'"));
+        assert_eq!(s("SET `k.x` = \"10m\" -- why\n"), some("k.x", "\"10m\""));
+        assert_eq!(s("SET k = `10m`;"), some("k", "10m"));
+        assert_eq!(s("SET k = ' x '"), some("k", "' x '"));
         assert_eq!(s("/* c */ SET k=v"), some("k", "v"));
         assert_eq!(s("SET k = {}"), Some(("k".into(), None)));
         assert_eq!(s("SELECT 1"), None);
@@ -1820,72 +1638,6 @@ mod tests {
         assert!(!r("(select ' limit 1 ' from t) q"));
         assert!(!r("(select top from t) q"));
         assert!(!r("select * from orders"));
-    }
-
-    #[test]
-    fn single_row_queries() {
-        let s = |x: &str| q(x).single_row();
-        assert!(s("SELECT max(usage_date) FROM cat.sch.t"));
-        assert!(s("select count(*) as n, max(x) from t where y > 1"));
-        assert!(s("SELECT current_catalog()"));
-        assert!(s("DESCRIBE DETAIL `a`.`b`"));
-        assert!(s("-- latest\nSELECT max(d) FROM t"));
-        assert!(!s("SELECT max(x) FROM t GROUP BY k"));
-        assert!(!s("SELECT k, max(x) FROM t"));
-        assert!(!s("SELECT * FROM t"));
-        assert!(!s(
-            "SELECT count(*) FROM a JOIN b ON a.k = b.k GROUP BY a.k"
-        ));
-        assert!(!s("DESCRIBE HISTORY t"));
-        assert!(!s("SELECT maximum(x) FROM t"));
-        assert!(s("SELECT var_samp(x), stddev_pop(y) FROM t"));
-        assert!(!s("SELECT max(x) OVER (PARTITION BY k) FROM t"));
-        assert!(s("explain cost select * from view"));
-        assert!(s("EXPLAIN FORMATTED SELECT * FROM big ORDER BY rand()"));
-    }
-
-    #[test]
-    fn reduces_rows_queries() {
-        let r = |x: &str| q(x).reduces_rows();
-        assert!(r("SELECT * FROM t WHERE x = 1"));
-        assert!(r("select a, count(*) from t group by a"));
-        assert!(r("SELECT a, sum(x) FROM t GROUP BY a HAVING sum(x) > 3"));
-        assert!(r("SELECT DISTINCT a FROM t"));
-        assert!(r("SELECT * FROM t TABLESAMPLE (10 PERCENT)"));
-        assert!(r(
-            "SELECT *, row_number() OVER (ORDER BY d) rn FROM t QUALIFY rn = 1"
-        ));
-        assert!(r("SELECT * FROM a JOIN b ON a.k = b.k WHERE a.d = '{}'"));
-        assert!(r("WITH x AS (SELECT * FROM t) SELECT * FROM x WHERE y > 1"));
-        assert!(r("-- note\nSELECT * FROM t WHERE x = 1;"));
-        assert!(!r("SELECT * FROM t"));
-        assert!(!r("SELECT * FROM (SELECT * FROM t WHERE x = 1) s"));
-        assert!(!r(
-            "WITH x AS (SELECT * FROM t WHERE y > 1) SELECT * FROM x"
-        ));
-        assert!(!r("SELECT * FROM t WHERE x = 1 UNION ALL SELECT * FROM u"));
-        assert!(!r(
-            "SELECT a FROM t WHERE x IN (SELECT k FROM u) UNION SELECT b FROM v"
-        ));
-        assert!(!r(
-            "SELECT count(*) FILTER (WHERE x > 1), max(d) OVER (PARTITION BY k) FROM t"
-        ));
-        assert!(!r("SELECT 'WHERE' AS w FROM t -- where x"));
-        assert!(!r("INSERT INTO t SELECT * FROM u WHERE x = 1"));
-        assert!(!r("DELETE FROM t WHERE x = 1"));
-        assert!(!r("SHOW TABLES"));
-    }
-
-    #[test]
-    fn aggregates_table_queries() {
-        let a = |x: &str| q(x).aggregates_table();
-        assert!(a("SELECT max(usage_date) FROM cat.sch.t"));
-        assert!(a("select count(*) as n from t where y > 1 limit 1"));
-        assert!(!a("SELECT current_catalog()"));
-        assert!(!a("DESCRIBE DETAIL `a`.`b`"));
-        assert!(!a("EXPLAIN SELECT count(*) FROM t"));
-        assert!(!a("SELECT * FROM t LIMIT 10"));
-        assert!(!a("SELECT max(x) FROM t GROUP BY k"));
     }
 
     #[test]
@@ -2382,9 +2134,14 @@ mod tests {
     /// for NULL comparisons: cond / conjuncts read a condition fragment.
     #[test]
     fn predicate_table() {
-        use SqlCond::{Equi, NonEqui, Unknown};
-        use SqlConjunct::{Equi as E, OrWithEq as Or, Other as O};
-        type Case<'a> = (&'a str, Option<SqlCond>, Option<&'a [SqlConjunct]>, usize);
+        use condition::Conjunct::{Equi as E, OrWithEq as Or, Other as O};
+        use condition::JoinCond::{Equi, NonEqui, Unknown};
+        type Case<'a> = (
+            &'a str,
+            Option<condition::JoinCond>,
+            Option<&'a [condition::Conjunct]>,
+            usize,
+        );
         let cases: &[Case] = &[
             ("a.ts BETWEEN b.lo AND b.hi", Some(NonEqui), Some(&[O]), 0),
             (
@@ -2395,11 +2152,11 @@ mod tests {
             ),
             (
                 "(a.k = b.k OR (a.j = b.j AND a.x > 1)) AND c = 'x'",
-                Some(Equi),
+                Some(NonEqui),
                 Some(&[Or, O]),
                 0,
             ),
-            ("NOT (a.k = b.k)", Some(Equi), Some(&[E]), 0),
+            ("NOT (a.k = b.k)", Some(NonEqui), Some(&[O]), 0),
             ("a.k == b.k", Some(Equi), Some(&[E]), 0),
             (
                 "a.k = 1 AND b.k = -2.5 AND c = TRUE",
@@ -2448,26 +2205,45 @@ mod tests {
 
     #[test]
     fn join_conditions() {
-        assert_eq!(q("a.k = b.k").cond(), SqlCond::Equi);
-        assert_eq!(q("a.k <=> b.k").cond(), SqlCond::Equi);
-        assert_eq!(q("a.ts BETWEEN b.lo AND b.hi").cond(), SqlCond::NonEqui);
-        assert_eq!(q("a.ts >= b.lo").cond(), SqlCond::NonEqui);
-        assert_eq!(q("a.name LIKE b.pat").cond(), SqlCond::NonEqui);
-        assert_eq!(q("a.ts < b.ts AND a.note != '='").cond(), SqlCond::NonEqui);
-        assert_eq!(q("f(a, b)").cond(), SqlCond::Unknown);
+        assert_eq!(q("a.k = b.k").cond(), condition::JoinCond::Equi);
+        assert_eq!(q("a.k <=> b.k").cond(), condition::JoinCond::Equi);
+        assert_eq!(
+            q("a.ts BETWEEN b.lo AND b.hi").cond(),
+            condition::JoinCond::NonEqui
+        );
+        assert_eq!(q("a.ts >= b.lo").cond(), condition::JoinCond::NonEqui);
+        assert_eq!(q("a.name LIKE b.pat").cond(), condition::JoinCond::NonEqui);
+        assert_eq!(
+            q("a.ts < b.ts AND a.note != '='").cond(),
+            condition::JoinCond::NonEqui
+        );
+        assert_eq!(q("f(a, b)").cond(), condition::JoinCond::Unknown);
         // literal equalities are filters, not keys
         assert_eq!(
             q("ts BETWEEN start AND end AND kind = 'x'").cond(),
-            SqlCond::NonEqui
+            condition::JoinCond::NonEqui
         );
-        assert_eq!(q("ts > start AND kind = \"x\"").cond(), SqlCond::NonEqui);
-        assert_eq!(q("kind = 'x' AND n = 1").cond(), SqlCond::Unknown);
-        assert_eq!(q("a.k = b.k AND kind = 'x'").cond(), SqlCond::Equi);
-        assert_eq!(q("a.k = b.k OR a.j = b.j").cond(), SqlCond::Equi);
-        assert_eq!(q("a.id != b.id").cond(), SqlCond::NonEqui);
-        assert_eq!(q("a.id <> b.id").cond(), SqlCond::NonEqui);
-        assert_eq!(q("a.k <=> NULL").cond(), SqlCond::Unknown);
-        use SqlConjunct::*;
+        assert_eq!(
+            q("ts > start AND kind = \"x\"").cond(),
+            condition::JoinCond::NonEqui
+        );
+        assert_eq!(
+            q("kind = 'x' AND n = 1").cond(),
+            condition::JoinCond::Unknown
+        );
+        assert_eq!(
+            q("a.k = b.k AND kind = 'x'").cond(),
+            condition::JoinCond::Equi
+        );
+        // An equality inside an OR is no key: Spark plans a nested-loop join.
+        assert_eq!(
+            q("a.k = b.k OR a.j = b.j").cond(),
+            condition::JoinCond::NonEqui
+        );
+        assert_eq!(q("a.id != b.id").cond(), condition::JoinCond::NonEqui);
+        assert_eq!(q("a.id <> b.id").cond(), condition::JoinCond::NonEqui);
+        assert_eq!(q("a.k <=> NULL").cond(), condition::JoinCond::Unknown);
+        use condition::Conjunct::*;
         let c = |s: &str| q(s).conjuncts();
         assert_eq!(c("a.k = b.k"), vec![Equi]);
         assert_eq!(c("a.k = b.k OR a.j = b.j"), vec![OrWithEq]);

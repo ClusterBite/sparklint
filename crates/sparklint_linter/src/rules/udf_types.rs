@@ -1,9 +1,10 @@
 //! UDF002 udf-in-filter, UDF006 udf-missing-return-type, UDF013 udf-whole-row-struct,
 //! UDF014 udf-in-join-condition.
 
-use ruff_python_ast::{self as ast, Expr, Operator, Stmt};
+use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use sparklint_semantic::columns;
+use sparklint_semantic::condition::Conjunct;
 use sparklint_semantic::returns::{Kind, Kinds};
 use sparklint_semantic::udf_refs::{UdfCall, UdfRef, UdfRefs};
 use sparklint_semantic::{Hops, SqlSiteKind, SqlText, Ty, call_arg};
@@ -12,8 +13,8 @@ use super::Rule;
 use super::describe::short;
 use super::helpers::*;
 use super::msg::Msg;
-use super::plan_facts::{Conj, conjuncts, small_side};
-use super::udf_target::{Factory, Shape, UdfFn, UdfTarget, decorated_udf, udf_target};
+use super::plan_facts::small_side;
+use super::udf_target::{Factory, PandasKind, Shape, UdfFn, UdfTarget, decorated_udf, udf_target};
 use crate::checker::{Checker, Node};
 use crate::diagnostic::Severity;
 use crate::msg;
@@ -103,7 +104,7 @@ enum Piece {
     /// Contains a UDF call: (UDF name, DataFrame names its arguments reference).
     Udf(String, Vec<String>),
     /// No UDF: how it constrains the join keys (PRF032's classification).
-    Key(Conj),
+    Key(Conjunct),
 }
 
 /// The first UDF called inside `e` (a Python/pandas UDF value, or SQL text calling a
@@ -121,33 +122,21 @@ fn udf_inside(ch: &Checker, e: &Expr) -> Option<(String, Vec<String>)> {
     Some((udf_name(ch, r), frames))
 }
 
-fn pieces(ch: &Checker, e: &Expr, hops: Hops, out: &mut Vec<Piece>) {
-    match e {
-        Expr::List(ast::ExprList { elts, .. }) | Expr::Tuple(ast::ExprTuple { elts, .. }) => {
-            for x in elts {
-                pieces(ch, x, hops, out);
-            }
+/// The pieces of a join / filter condition: one per top-level conjunct of its
+/// condition tree (`model.condition`).
+fn pieces(ch: &Checker, e: &Expr, out: &mut Vec<Piece>) {
+    let cond = ch.model.condition(e);
+    for n in cond.conjuncts() {
+        let k = n.conjunct();
+        // An equality is a usable key even when one side is a UDF of one frame.
+        if k == Conjunct::Equi {
+            out.push(Piece::Key(k));
+            continue;
         }
-        Expr::BinOp(b) if b.op == Operator::BitAnd => {
-            pieces(ch, &b.left, hops, out);
-            pieces(ch, &b.right, hops, out);
-        }
-        Expr::Name(_) if ch.model.ty_of(e).is_column() => match ch.model.hop_one(e, hops) {
-            Some((v, h)) => pieces(ch, v, h, out),
-            None => out.push(Piece::Key(Conj::Unknown)),
-        },
-        other => {
-            let mut ks = Vec::new();
-            conjuncts(ch, other, Hops::DEFAULT, &mut ks);
-            // An equality is a usable key even when one side is a UDF of one frame.
-            if ks.contains(&Conj::Equi) {
-                return out.push(Piece::Key(Conj::Equi));
-            }
-            match udf_inside(ch, other) {
-                Some((name, frames)) => out.push(Piece::Udf(name, frames)),
-                None => out.extend(ks.into_iter().map(Piece::Key)),
-            }
-        }
+        out.push(match n.expr.and_then(|x| udf_inside(ch, x)) {
+            Some((name, frames)) => Piece::Udf(name, frames),
+            None => Piece::Key(k),
+        });
     }
 }
 
@@ -156,7 +145,7 @@ fn pieces(ch: &Checker, e: &Expr, hops: Hops, out: &mut Vec<Piece>) {
 fn udf_without_key(ps: &[Piece], both: bool) -> Option<&str> {
     if ps
         .iter()
-        .any(|p| matches!(p, Piece::Key(Conj::Equi | Conj::Unknown)))
+        .any(|p| matches!(p, Piece::Key(Conjunct::Equi | Conjunct::Unknown)))
     {
         return None;
     }
@@ -181,7 +170,7 @@ pub fn udf_in_join(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
         let Some(on) = sc.arg(1, "on") else {
             return;
         };
-        pieces(ch, on, Hops::DEFAULT, &mut ps);
+        pieces(ch, on, &mut ps);
         (small_side(ch, c, sc.receiver_ty), "a join condition")
     } else {
         // `a.crossJoin(b).where(udf(a.x, b.y))` / `a.join(b).filter(...)`: the filter
@@ -198,7 +187,7 @@ pub fn udf_in_join(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
         let Some(pred) = sc.arg(0, "condition") else {
             return;
         };
-        pieces(ch, pred, Hops::DEFAULT, &mut ps);
+        pieces(ch, pred, &mut ps);
         (
             small_side(ch, jc.call, jc.receiver_ty),
             "a filter over a cross join",
@@ -370,20 +359,32 @@ fn whole_row_arg(ch: &Checker, e: &Expr) -> Option<&'static str> {
     }
 }
 
-/// A name bound (on any reaching path) to `pandas_udf(f, schema, functionType=...)` whose
-/// function type is not SCALAR / SCALAR_ITER: grouped-map and grouped-agg UDFs take the whole
-/// frame by design.
+/// A pandas UDF Spark calls once per group, or whose function type can't be read
+/// ([`UdfTarget::pandas_kind`]).
+fn grouped_target(ch: &Checker, t: Option<UdfTarget>) -> bool {
+    t.is_some_and(|t| {
+        t.pandas_kinds(ch)
+            .iter()
+            .any(|k| k.per_group() || *k == PandasKind::Unknown)
+    })
+}
+
+/// The callee is (on any reaching path) a grouped pandas UDF: an inline `pandas_udf(..)`
+/// call, a name bound to one, or a `@pandas_udf` def. Grouped-map and grouped-agg UDFs take
+/// the whole frame by design.
 fn non_scalar_pandas_udf(ch: &Checker, func: &Expr) -> bool {
+    if grouped_target(ch, udf_target(ch, func)) {
+        return true;
+    }
     let Some((reached, _)) = ch.model.hop(func, Hops::DEFAULT) else {
         return false;
     };
-    reached.iter().any(|r| {
-        let Some(Expr::Call(v)) = r.value else {
-            return false;
-        };
-        call_arg(v, 2, "functionType").is_some_and(|ft| {
-            !matches!(ft, Expr::Attribute(a) if matches!(a.attr.as_str(), "SCALAR" | "SCALAR_ITER"))
-        })
+    reached.iter().any(|r| match r.value {
+        Some(v) => grouped_target(ch, udf_target(ch, v)),
+        None => ch
+            .fn_defs
+            .get(&ch.model.binding(r.binding).range.start())
+            .is_some_and(|f| grouped_target(ch, decorated_udf(ch, f, Factory::PandasUdf))),
     })
 }
 

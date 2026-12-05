@@ -15,6 +15,8 @@ use std::fmt::{Display, Write};
 
 use ruff_text_size::TextRange;
 
+use sparklint_source::spark_settings::{self as catalogue, Meaning};
+
 use crate::diagnostic::Diagnostic;
 
 /// Named arguments for a template (`&[("call", &call)]`; [`msg!`](crate::msg!) builds it).
@@ -31,6 +33,34 @@ pub struct Msg {
     pub text: &'static str,
     /// Help template (the `help:` line under the finding).
     pub help: Option<&'static str>,
+    /// The setting whose settings-catalogue row fills `{key}` (its name) and
+    /// `{default}` (Spark's default, shown as [`Show`] says) in the message and help,
+    /// also in the spec dump ([`Msg::setting`]).
+    pub setting: Option<(Meaning, Show)>,
+}
+
+/// How a bound setting's default value is shown in a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Show {
+    /// As Spark writes it (`10000`, `1g`, `200`).
+    Text,
+    /// A size, exactly (`128 MB`).
+    Bytes,
+    /// A duration in seconds (`300 s`).
+    Seconds,
+}
+
+impl Show {
+    /// Spark's default of `m` (the catalogue's) as this shows it.
+    pub fn default_of(self, m: Meaning) -> Option<String> {
+        use sparklint_source::spark_conf::{TimeUnit, bytes, time_as};
+        let d = catalogue::default_of(m)?;
+        Some(match self {
+            Show::Text => d.to_string(),
+            Show::Bytes => super::conf::human_bytes(i128::from(bytes(d)?)),
+            Show::Seconds => format!("{} s", time_as(d, TimeUnit::Seconds)?),
+        })
+    }
 }
 
 impl Msg {
@@ -40,6 +70,7 @@ impl Msg {
             id,
             text,
             help: None,
+            setting: None,
         }
     }
 
@@ -48,14 +79,58 @@ impl Msg {
         self
     }
 
+    /// Fill `{key}` and `{default}` from setting `m`'s catalogue row (unless the
+    /// report passes them itself): the key name and default are written once, in the
+    /// catalogue, and the docs show them filled in.
+    pub const fn setting(mut self, m: Meaning, show: Show) -> Self {
+        self.setting = Some((m, show));
+        self
+    }
+
+    /// The values the bound setting fills in.
+    fn fills(&self) -> Vec<(&'static str, String)> {
+        let Some((m, show)) = self.setting else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(k) = catalogue::name_of(m) {
+            out.push(("key", k.to_string()));
+        }
+        if let Some(d) = show.default_of(m) {
+            out.push(("default", d));
+        }
+        out
+    }
+
+    fn render(&self, template: &str, args: Args<'_>) -> String {
+        let fills = self.fills();
+        if fills.is_empty() {
+            return render(template, args);
+        }
+        let mut all: Vec<(&'static str, &dyn Display)> = args.to_vec();
+        all.extend(fills.iter().map(|(n, v)| (*n, v as &dyn Display)));
+        render(template, &all)
+    }
+
     /// The message with `args` filled in.
     pub fn text(&self, args: Args<'_>) -> String {
-        render(self.text, args)
+        self.render(self.text, args)
     }
 
     /// The help line with `args` filled in.
     pub fn help_text(&self, args: Args<'_>) -> Option<String> {
-        self.help.map(|h| render(h, args))
+        self.help.map(|h| self.render(h, args))
+    }
+
+    /// The message template with the bound setting's values filled in (other
+    /// placeholders kept).
+    pub fn template(&self) -> String {
+        fill(self.text, &self.fills())
+    }
+
+    /// The help template with the bound setting's values filled in.
+    pub fn help_template(&self) -> Option<String> {
+        self.help.map(|h| fill(h, &self.fills()))
     }
 
     /// A diagnostic of this variant at `range` (the rule's default severity).
@@ -68,7 +143,7 @@ impl Msg {
 
     /// Whether `message` is this variant's template with some argument values.
     pub fn matches(&self, message: &str) -> bool {
-        match parse(self.text) {
+        match parse(&self.template()) {
             Ok(parts) => matches_parts(&parts, message),
             Err(_) => false,
         }
@@ -150,8 +225,8 @@ pub fn dump<'a>(msgs: impl Iterator<Item = &'a Msg>) -> String {
     for m in msgs {
         by_code.entry(m.code).or_default().push(serde_json::json!({
             "id": m.id,
-            "message": display(m.text),
-            "help": m.help.map(display),
+            "message": display(&m.template()),
+            "help": m.help_template().as_deref().map(display),
         }));
     }
     let mut out = serde_json::to_string_pretty(&by_code).expect("message dump");
@@ -162,6 +237,31 @@ pub fn dump<'a>(msgs: impl Iterator<Item = &'a Msg>) -> String {
 /// A template as the docs show it: literal braces unescaped, placeholders kept.
 pub fn display(template: &str) -> String {
     template.replace("{{", "{").replace("}}", "}")
+}
+
+/// `template` with the placeholders named in `fills` replaced by their values (escaped),
+/// every other placeholder and escape kept.
+fn fill(template: &str, fills: &[(&'static str, String)]) -> String {
+    if fills.is_empty() {
+        return template.to_string();
+    }
+    let Ok(parts) = parse(template) else {
+        return template.to_string();
+    };
+    let esc = |s: &str| s.replace('{', "{{").replace('}', "}}");
+    let mut out = String::with_capacity(template.len() + 16);
+    for p in parts {
+        match p {
+            Part::Lit(s) => out.push_str(&esc(&s)),
+            Part::Arg(name) => match fills.iter().find(|(n, _)| *n == name) {
+                Some((_, v)) => out.push_str(&esc(v)),
+                None => {
+                    let _ = write!(out, "{{{name}}}");
+                }
+            },
+        }
+    }
+    out
 }
 
 fn render(template: &str, args: Args<'_>) -> String {
@@ -265,6 +365,44 @@ mod tests {
         assert!(M.matches(" triggers a job (kind: )."));
         let plain = Msg::new("X", "x", "Plain.");
         assert!(plain.matches("Plain.") && !plain.matches("Plain. "));
+    }
+
+    #[test]
+    fn setting_fills_key_and_default() {
+        const S: Msg = Msg::new("X", "x", "{key}={n} (default {default}), {{lit}}.")
+            .help("Keep {default}.")
+            .setting(Meaning::ShufflePartitions, Show::Text);
+        let d = crate::msg!(S, TextRange::default(), n = 8);
+        assert_eq!(
+            d.message,
+            "spark.sql.shuffle.partitions=8 (default 200), {lit}."
+        );
+        assert_eq!(d.help.as_deref(), Some("Keep 200."));
+        assert_eq!(
+            S.template(),
+            "spark.sql.shuffle.partitions={n} (default 200), {{lit}}."
+        );
+        assert_eq!(
+            display(&S.template()),
+            "spark.sql.shuffle.partitions={n} (default 200), {lit}."
+        );
+        assert!(S.matches("spark.sql.shuffle.partitions=8 (default 200), {lit}."));
+        assert!(!S.matches("spark.sql.shuffle.partitions=8 (default 100), {lit}."));
+        // An argument the report passes wins over the row.
+        let d = crate::msg!(S, TextRange::default(), n = 8, key = "k");
+        assert!(d.message.starts_with("k=8"));
+        assert_eq!(
+            Show::Bytes
+                .default_of(Meaning::MaxPartitionBytes)
+                .as_deref(),
+            Some("128 MB")
+        );
+        assert_eq!(
+            Show::Seconds
+                .default_of(Meaning::BroadcastTimeout)
+                .as_deref(),
+            Some("300 s")
+        );
     }
 
     #[test]

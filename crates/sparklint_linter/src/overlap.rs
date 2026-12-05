@@ -35,6 +35,8 @@ pub const PRECEDENCE: &[(&str, &str)] = &[
     ("IOD003", "PRF010"),
     // write-in-loop > action-in-loop (site: the write call)
     ("IOD006", "ACT005"),
+    // repair-table-in-job > action-in-loop (site: the `spark.sql("MSCK REPAIR ..")` call)
+    ("IOD018", "ACT005"),
     // running-collect-list-window > global-window (site: the .over() call)
     ("PRF031", "PRF005"),
     // json-schema-inference-via-rdd > read-schema-inference (site: the .json() call)
@@ -42,6 +44,9 @@ pub const PRECEDENCE: &[(&str, &str)] = &[
     // udf-in-join-condition > or-join-condition / udf-in-filter (site: the join / filter call)
     ("UDF014", "PRF032"),
     ("UDF014", "UDF002"),
+    // or-join-condition > non-equi-join (site: the join call): an OR of equalities
+    // has no key either, PRF032 names why
+    ("PRF032", "PRF004"),
 ];
 
 /// Whether `code` loses to some other rule in [`PRECEDENCE`].

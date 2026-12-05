@@ -13,3 +13,9 @@ c.show()
 d = spark.sql("WITH u AS (SELECT a, b FROM t) SELECT * FROM u")
 d.write.saveAsTable("z")
 e = spark.sql("SELECT * FROM (SELECT a FROM t) s").collect()
+
+# Grouped aggregates after rollup / cube keep only the keys and the aggregates
+f = spark.sql("SELECT * FROM t")
+f.rollup("a").sum().collect()
+g = spark.sql("SELECT * FROM t")
+g.cube("a").max().write.saveAsTable("w")

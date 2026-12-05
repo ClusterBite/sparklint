@@ -12,3 +12,10 @@ header = spark.read.option("header", True).csv("/x.csv").columns
 types = spark.read.csv("/x.csv", header=True, inferSchema=True).dtypes
 spark.read.json("/sample").printSchema()
 merged = spark.read.option("mergeSchema", "true").parquet("/p").schema
+
+# The plan / streaming flag / cache status are metadata too: no job reads the rows.
+spark.read.json("/sample").explain()
+spark.read.json("/sample").explain(True)
+is_stream = spark.read.json("/sample").isStreaming
+level = spark.read.option("inferSchema", True).csv("/x.csv").storageLevel
+cached = spark.read.json("/sample").is_cached

@@ -14,5 +14,5 @@ display(orders.groupBy("region").count(), streamName="x")  # expect: ACT010 ~'di
 orders.printSchema()  # expect: ACT010[info] ~"orders.printSchema() left in pipeline code prints to the driver log: it runs no job" !~"triggers extra jobs"
 orders.explain("formatted")  # expect: ACT010[info] ~"runs no job"
 # Debug streaming sinks: their own wording and help.
-q = events.writeStream.format("console").start()  # expect: ACT010 ~'events.writeStream.format("console") is a debug sink' help~"Delta table"
+q = events.writeStream.format("console").start()  # expect: ACT010 ~'events.writeStream.format("console").start() is a debug sink' help~"Delta table"
 m = events.writeStream.format("memory").queryName("m").start()  # expect: ACT010 ~"kept in driver memory" !~"triggers extra jobs"

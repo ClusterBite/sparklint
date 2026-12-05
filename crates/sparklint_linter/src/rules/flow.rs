@@ -12,7 +12,7 @@
 use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
-use sparklint_semantic::call_run::{RunKind, run_of_ty};
+use sparklint_semantic::call_run::{Recv, RunKind, run_of, run_of_ty};
 use sparklint_semantic::transform;
 use sparklint_semantic::{BindingId, BindingKind, BranchStep, Ty};
 
@@ -149,15 +149,10 @@ fn classify(ch: &Checker, start: TextRange) -> Sink {
                 if let Expr::Attribute(a) = &*c.func {
                     let m = a.attr.as_str();
                     let rt = ch.model.ty_of(&a.value);
-                    if matches!(
-                        m,
-                        "select" | "selectExpr" | "agg" | "groupBy" | "groupby" | "count"
-                    ) && matches!(rt.ty, Ty::DataFrame | Ty::GroupedData)
-                        && run_of_ty(rt.ty, m).is_none()
-                    {
+                    let row = transform::row(rt.ty, m);
+                    if row.is_some_and(|r| r.prunes_columns()) {
                         projected = true;
                     }
-                    let row = transform::row(rt.ty, m);
                     match row {
                         Some(r) if r.effect == Some(transform::Effect::Unpersist) => {
                             return Sink::Unpersist;
@@ -195,7 +190,13 @@ fn classify(ch: &Checker, start: TextRange) -> Sink {
                     i += 1;
                     continue;
                 }
-                if ch.model.qualified_name(&c.func).as_deref() == Some("databricks.display") {
+                // A function call_run reads as a display (`display(df)`).
+                if ch
+                    .model
+                    .qualified_name(&c.func)
+                    .and_then(|q| run_of(Recv::Function, &q))
+                    .is_some_and(|r| r.kind == RunKind::Display)
+                {
                     return Sink::Action {
                         kind: RunKind::Display,
                         method: "display".into(),
@@ -362,6 +363,12 @@ mod tests {
                 &["write:saveAsTable"],
             ),
             ("x.select('a').collect()\n", &["collect:collect+proj"]),
+            ("x.rollup('a').sum().collect()\n", &["collect:collect+proj"]),
+            (
+                "x.groupBy('a').count().collect()\n",
+                &["collect:collect+proj"],
+            ),
+            ("x.filter('a > 1').collect()\n", &["collect:collect"]),
             (
                 "x.take(5)\nx.limit(5).collect()\n",
                 &["collect:take+rows", "collect:collect+rows"],

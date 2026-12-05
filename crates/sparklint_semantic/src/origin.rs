@@ -1,0 +1,443 @@
+//! Where data comes from: ONE table from an origin call (a session or context
+//! method, a pandas-on-Spark function or class, another library's builder) to how its
+//! rows are known ([`Rows`]), and the starting facts that follow from it.
+//!
+//! The oracle's origin arms and the project extractor's local-source and rebuild
+//! decisions read this table. A new origin is one [`ORIGINS`] row + a `table` test case.
+
+use ruff_python_ast::{self as ast, Expr};
+
+use crate::facts::{Facts, Local};
+use crate::infer::call_arg;
+use crate::model::SemanticModel;
+use crate::sql::SqlText;
+use crate::types::Ty;
+use crate::values::Hops;
+
+/// The largest `range(..)` with a row bound.
+const SMALL_RANGE: i64 = 10_000;
+
+/// Who makes the data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maker {
+    /// A `SparkSession` / `SQLContext` method.
+    Session,
+    /// A `SparkContext` method.
+    Context,
+    /// A `pyspark.pandas` function or class (the name after `pyspark.pandas.`; a
+    /// trailing `*` matches a prefix).
+    PandasOnSpark,
+    /// A method of another library's class ([`crate::library`]) that returns a
+    /// DataFrame.
+    Library,
+}
+
+/// How the rows of an origin are known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rows {
+    /// Driver-side data in argument `pos` / keyword `kw`: as many rows as it holds
+    /// ([`SemanticModel::item_count`]; a dict's items are columns, not rows), local
+    /// when the count is known or the data is driver data by type
+    /// ([`Local::of_data`]). `lazy_range`: a builtin `range(..)` argument is sliced
+    /// lazily per partition (`sc.parallelize(range(n))`), so it is not driver data.
+    Data {
+        pos: usize,
+        kw: &'static str,
+        lazy_range: bool,
+    },
+    /// `range(n)` / `range(start, end[, step])`: a constant span is a row bound.
+    Range,
+    /// SQL text in argument `pos` / keyword `kw`.
+    Sql { pos: usize, kw: &'static str },
+    /// Read by Spark (a table or file read, a concat, a query not read here): no
+    /// starting facts.
+    Read,
+    /// A builder whose keyword `kw` set to `True` makes a streaming frame
+    /// (`spec.build(withStreaming=True)`).
+    StreamingFlag(&'static str),
+}
+
+/// One origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OriginRow {
+    pub maker: Maker,
+    pub name: &'static str,
+    pub rows: Rows,
+    /// Builds a Spark frame from driver-side data (`createDataFrame(rows)`,
+    /// `ps.from_pandas(pdf)`): a place where collected rows can come back.
+    pub rebuild: bool,
+}
+
+const fn row(maker: Maker, name: &'static str, rows: Rows, rebuild: bool) -> OriginRow {
+    OriginRow {
+        maker,
+        name,
+        rows,
+        rebuild,
+    }
+}
+
+const fn data(pos: usize, kw: &'static str) -> Rows {
+    Rows::Data {
+        pos,
+        kw,
+        lazy_range: false,
+    }
+}
+
+use Maker::{Context, Library, PandasOnSpark, Session};
+
+/// Every origin.
+pub const ORIGINS: &[OriginRow] = &[
+    row(Session, "createDataFrame", data(0, "data"), true),
+    row(Session, "range", Rows::Range, false),
+    row(
+        Session,
+        "sql",
+        Rows::Sql {
+            pos: 0,
+            kw: "sqlQuery",
+        },
+        false,
+    ),
+    row(
+        Context,
+        "parallelize",
+        Rows::Data {
+            pos: 0,
+            kw: "c",
+            lazy_range: true,
+        },
+        false,
+    ),
+    row(Context, "range", Rows::Range, false),
+    row(PandasOnSpark, "DataFrame", data(0, "data"), true),
+    row(PandasOnSpark, "Series", data(0, "data"), true),
+    row(PandasOnSpark, "from_pandas", data(0, "pobj"), true),
+    row(PandasOnSpark, "range", Rows::Range, false),
+    row(
+        PandasOnSpark,
+        "sql",
+        Rows::Sql {
+            pos: 0,
+            kw: "query",
+        },
+        false,
+    ),
+    row(PandasOnSpark, "concat", Rows::Read, false),
+    row(PandasOnSpark, "read_*", Rows::Read, false),
+    row(
+        Library,
+        "build",
+        Rows::StreamingFlag("withStreaming"),
+        false,
+    ),
+];
+
+impl OriginRow {
+    fn named(&self, n: &str) -> bool {
+        match self.name.strip_suffix('*') {
+            Some(prefix) => n.starts_with(prefix),
+            None => self.name == n,
+        }
+    }
+
+    /// The method / function / class name (`read_*` for the reader family).
+    pub fn label(&self) -> &'static str {
+        self.name
+    }
+
+    /// Where its driver-side data comes from: argument (position, keyword).
+    pub fn data_arg(&self) -> Option<(usize, &'static str)> {
+        match self.rows {
+            Rows::Data { pos, kw, .. } => Some((pos, kw)),
+            _ => None,
+        }
+    }
+
+    /// Makes its rows from the call's own arguments (driver data, a range) rather
+    /// than reading them: whether they fit the driver is the value's size verdict.
+    pub fn makes_rows(&self) -> bool {
+        matches!(self.rows, Rows::Data { .. } | Rows::Range)
+    }
+}
+
+/// The origin `maker.name(..)` makes, if it is one.
+pub fn origin(maker: Maker, name: &str) -> Option<&'static OriginRow> {
+    ORIGINS.iter().find(|o| o.maker == maker && o.named(name))
+}
+
+/// The pandas-on-Spark origin a qualified name calls (`pyspark.pandas.range`; the
+/// model's qualified names are canonical, so `pyspark.pandas.frame.DataFrame` arrives
+/// as `pyspark.pandas.DataFrame`).
+pub fn pandas_on_spark(q: &str) -> Option<&'static OriginRow> {
+    origin(PandasOnSpark, q.strip_prefix("pyspark.pandas.")?)
+}
+
+impl<'a> SemanticModel<'a> {
+    /// The origin the call `e` makes: a session / context method on a typed receiver,
+    /// or a pandas-on-Spark function or class.
+    pub fn origin(&self, e: &Expr) -> Option<&'static OriginRow> {
+        let Expr::Call(c) = e else { return None };
+        if let Some(sc) = self.spark_call(e) {
+            let maker = match sc.class() {
+                Ty::SparkSession | Ty::SqlContext => Session,
+                Ty::SparkContext => Context,
+                _ => return None,
+            };
+            if let Some(o) = origin(maker, sc.method) {
+                return Some(o);
+            }
+        }
+        pandas_on_spark(&self.qualified_name(&c.func)?)
+    }
+
+    /// The facts the origin `o`, called as `c`, gives its result, starting from `base`
+    /// (what the result had before: the API model's answer).
+    pub(crate) fn origin_facts(&self, o: &OriginRow, c: &ast::ExprCall, base: Facts) -> Facts {
+        let mut f = base;
+        match o.rows {
+            Rows::Data {
+                pos,
+                kw,
+                lazy_range,
+            } => {
+                let Some(data) = call_arg(c, pos, kw) else {
+                    return f;
+                };
+                let d = self.ty_of(data).ty;
+                // As many rows as the data holds (names, spreads, later stores); a
+                // dict's items are the columns.
+                f.bounded = match d {
+                    Ty::Dict => None,
+                    _ => self.item_count(data, Hops::DEFAULT).at_most(),
+                };
+                f.row_limited = f.bounded.is_some();
+                f.local = f.bounded.is_some()
+                    || (Local::of_data(d) && !(lazy_range && self.builtin_range(data)));
+            }
+            Rows::Range => {
+                if let Some(n) = self.range_rows(c) {
+                    f.bounded = Some(n);
+                    f.row_limited = true;
+                }
+            }
+            Rows::Sql { pos, kw } => {
+                let q = call_arg(c, pos, kw)
+                    .and_then(|q| self.resolve_text(q))
+                    .map(|t| SqlText::new(&t));
+                // The query's steps, folded like DataFrame steps.
+                if let Some(q) = q {
+                    f = q.row_steps().facts(f);
+                }
+            }
+            Rows::StreamingFlag(kw) => {
+                f.streaming = c
+                    .arguments
+                    .find_keyword(kw)
+                    .is_some_and(|k| matches!(&k.value, Expr::BooleanLiteral(b) if b.value));
+            }
+            Rows::Read => {}
+        }
+        f
+    }
+
+    /// `range(..)` on some path (the builtin).
+    fn builtin_range(&self, e: &Expr) -> bool {
+        self.known_values(e, Hops::DEFAULT).0.iter().any(|(v, _)| {
+            matches!(v, Expr::Call(c)
+                if self.qualified_name(&c.func).as_deref() == Some("builtins.range"))
+        })
+    }
+
+    /// Row count of `range(..)` (`range(n)`, `range(start, end[, step])`, also as
+    /// `start=` / `end=` / `step=` keywords) when it is a constant of at most
+    /// [`SMALL_RANGE`] rows. A step that is not a positive constant keeps
+    /// `end - start` (an upper bound for any step).
+    fn range_rows(&self, c: &ast::ExprCall) -> Option<u64> {
+        let start = call_arg(c, 0, "start").and_then(|a| self.const_int(a));
+        let end = call_arg(c, 1, "end");
+        let span = match (start, end) {
+            (Some(s), Some(e)) => self.const_int(e)?.checked_sub(s)?,
+            // `range(n)`: rows 0..n.
+            (Some(n), None) => n,
+            _ => return None,
+        };
+        let rows = match call_arg(c, 2, "step").and_then(|a| self.const_int(a)) {
+            Some(step) if step > 0 && span > 0 => (span - 1) / step + 1,
+            _ => span,
+        };
+        (0..=i128::from(SMALL_RANGE))
+            .contains(&rows)
+            .then_some(rows as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NoSummaries, SemanticOptions, build_model};
+    use ruff_python_ast::visitor::{self, Visitor};
+    use ruff_text_size::{Ranged, TextSize};
+
+    const HEAD: &str = "from pyspark.sql import SparkSession\nimport pyspark.pandas as ps\n\
+        import pyspark.pandas.frame as psf\nimport pandas as pd\nimport dbldatagen as dg\n\
+        spark = SparkSession.builder.getOrCreate()\nsc = spark.sparkContext\n\
+        spec = dg.DataGenerator(spark)\nrows = [(1,), (2,)]\npdf = pd.DataFrame()\n";
+
+    struct Find<'s> {
+        src: &'s str,
+        needle: &'s str,
+        found: Option<&'s Expr>,
+    }
+    impl<'s> Visitor<'s> for Find<'s> {
+        fn visit_expr(&mut self, e: &'s Expr) {
+            if self.found.is_none() && &self.src[e.range()] == self.needle {
+                self.found = Some(e);
+            }
+            visitor::walk_expr(self, e);
+        }
+    }
+
+    /// (origin name, bounded, row_limited, local, reduced, streaming) of `call`.
+    type Answer = (Option<&'static str>, Option<u64>, bool, bool, bool, bool);
+
+    fn answer(call: &str) -> Answer {
+        let src = format!("{HEAD}x = {call}\n");
+        let m = ruff_python_parser::parse_module(&src)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &m,
+            TextSize::of(src.as_str()),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let mut f = Find {
+            src: &src,
+            needle: call,
+            found: None,
+        };
+        for s in &m.body {
+            f.visit_stmt(s);
+        }
+        let e = f.found.expect("call found");
+        let t = model.ty_of(e).facts;
+        (
+            model.origin(e).map(|o| o.name),
+            t.bounded,
+            t.row_limited,
+            t.local,
+            t.reduced,
+            t.streaming,
+        )
+    }
+
+    const T: bool = true;
+    const F: bool = false;
+
+    #[test]
+    fn table() {
+        let cases: &[(&str, Answer)] = &[
+            ("spark.range(5)", (Some("range"), Some(5), T, F, F, F)),
+            (
+                "spark.range(0, 10, 2)",
+                (Some("range"), Some(5), T, F, F, F),
+            ),
+            ("spark.range(10**10)", (Some("range"), None, F, F, F, F)),
+            ("ps.range(5)", (Some("range"), Some(5), T, F, F, F)),
+            ("sc.range(5)", (Some("range"), Some(5), T, F, F, F)),
+            ("sc.range(1, end=4)", (Some("range"), Some(3), T, F, F, F)),
+            (
+                "spark.createDataFrame(rows)",
+                (Some("createDataFrame"), Some(2), T, T, F, F),
+            ),
+            (
+                "spark.createDataFrame(pdf)",
+                (Some("createDataFrame"), None, F, T, F, F),
+            ),
+            (
+                "spark.createDataFrame(data=x)",
+                (Some("createDataFrame"), None, F, F, F, F),
+            ),
+            (
+                "sc.parallelize(rows)",
+                (Some("parallelize"), Some(2), T, T, F, F),
+            ),
+            (
+                "sc.parallelize(pdf)",
+                (Some("parallelize"), None, F, T, F, F),
+            ),
+            (
+                "sc.parallelize(range(10))",
+                (Some("parallelize"), None, F, F, F, F),
+            ),
+            (
+                "spark.createDataFrame(range(3))",
+                (Some("createDataFrame"), None, F, T, F, F),
+            ),
+            (
+                "ps.DataFrame({'a': [1, 2]})",
+                (Some("DataFrame"), None, F, T, F, F),
+            ),
+            (
+                "ps.DataFrame([[1, 2], [3, 4]])",
+                (Some("DataFrame"), Some(2), T, T, F, F),
+            ),
+            ("ps.Series([1, 2])", (Some("Series"), Some(2), T, T, F, F)),
+            (
+                "ps.from_pandas(pdf)",
+                (Some("from_pandas"), None, F, T, F, F),
+            ),
+            (
+                "psf.DataFrame({'a': [1, 2]})",
+                (Some("DataFrame"), None, F, T, F, F),
+            ),
+            (
+                "spark.sql('SELECT * FROM t LIMIT 5')",
+                (Some("sql"), Some(5), T, F, F, F),
+            ),
+            (
+                "spark.sql('SELECT count(*) FROM t')",
+                (Some("sql"), Some(1), F, F, F, F),
+            ),
+            ("spark.sql('SHOW TABLES')", (Some("sql"), None, F, T, F, F)),
+            (
+                "spark.sql('SELECT * FROM t WHERE a > 1')",
+                (Some("sql"), None, F, F, T, F),
+            ),
+            (
+                "ps.sql('SELECT * FROM t LIMIT 5')",
+                (Some("sql"), Some(5), T, F, F, F),
+            ),
+            (
+                "ps.sql(query='SHOW TABLES')",
+                (Some("sql"), None, F, T, F, F),
+            ),
+            ("ps.read_table('t')", (Some("read_*"), None, F, F, F, F)),
+            ("spark.table('t')", (None, None, F, F, F, F)),
+            ("spec.build(withStreaming=True)", (None, None, F, F, F, T)),
+            ("spec.build()", (None, None, F, F, F, F)),
+        ];
+        for (call, want) in cases {
+            assert_eq!(answer(call), *want, "{call}");
+        }
+    }
+
+    #[test]
+    fn rows() {
+        assert!(pandas_on_spark("pyspark.pandas.DataFrame").is_some_and(|o| o.rebuild));
+        assert!(pandas_on_spark("pyspark.pandas.read_csv").is_some_and(|o| o.label() == "read_*"));
+        assert!(origin(Session, "table").is_none());
+        assert!(origin(Library, "build").is_some());
+        let rebuilds: Vec<_> = ORIGINS
+            .iter()
+            .filter(|o| o.rebuild)
+            .map(|o| o.name)
+            .collect();
+        assert_eq!(
+            rebuilds,
+            ["createDataFrame", "DataFrame", "Series", "from_pandas"]
+        );
+    }
+}

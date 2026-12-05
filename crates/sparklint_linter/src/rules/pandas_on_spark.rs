@@ -17,7 +17,10 @@ pub const RULES: &[Rule] = &[
     // The Spark-conf form (`spark.conf.set`, builder `config`, `SparkConf`, SQL `SET`)
     // is a config-value row; `set_option` / `option_context` / `ps.options` are hooks.
     Rule::new("PDS005")
-        .conf(&Conf::new(&[OPS_ON_DIFF_CONF], ops_on_diff_conf))
+        .conf(&Conf::new(
+            &[sparklint_source::spark_settings::Meaning::OpsOnDiffFrames],
+            ops_on_diff_conf,
+        ))
         .stmt(pds005_stmt)
         .call(ops_on_diff_frames_call)
         .msgs(&[PDS005]),
@@ -44,7 +47,6 @@ fn pds005_stmt(ch: &mut Checker, stmt: &Stmt) {
 const OPS_ON_DIFF: &str = "compute.ops_on_diff_frames";
 /// pandas-on-Spark stores its options in the Spark conf under this prefix
 /// (`pyspark/pandas/config.py`: `_key_format = "pandas_on_Spark.{}".format`).
-const OPS_ON_DIFF_CONF: &str = "pandas_on_Spark.compute.ops_on_diff_frames";
 const OPS_ON_DIFF_ATTR: &str = "pyspark.pandas.options.compute.ops_on_diff_frames";
 
 const PDS005: Msg = Msg::new(

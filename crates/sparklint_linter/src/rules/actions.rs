@@ -4,8 +4,10 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, CmpOp, Expr, ExprContext, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 use sparklint_semantic::call_run::{Recv, Returns, RunKind, run_of_ty};
-use sparklint_semantic::pulled::{PathStep, Pulled};
-use sparklint_semantic::{BindingKind, Const, SparkCall, Ty, int_literal};
+use sparklint_semantic::evidence::reports_on;
+use sparklint_semantic::handle::Kind;
+use sparklint_semantic::pulled::PathStep;
+use sparklint_semantic::{BindingKind, Const, SparkCall, Ty};
 
 use super::CountVar;
 use super::Rule;
@@ -92,31 +94,15 @@ const ACT001: Msg = Msg::new(
     "Spark action: {call} triggers a job (kind: {kind}).",
 );
 
-const DDL_KEYWORDS: &[&str] = &[
-    "CREATE", "INSERT", "MERGE", "DELETE", "UPDATE", "DROP", "ALTER", "OPTIMIZE", "VACUUM",
-    "TRUNCATE", "COPY", "REFRESH", "CACHE", "ANALYZE", "REPLACE", "MSCK",
-];
-
-pub fn spark_action(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
-    if let Some(sc) = ch.model.spark_call(expr)
-        && sc.class().is_session()
-        && sc.method == "sql"
-    {
-        if ch
-            .model
-            .sql_query(c)
-            .is_some_and(|q| q.keyword().is_some_and(|w| DDL_KEYWORDS.contains(&w)))
-        {
-            let call = describe::call(ch, expr);
-            ch.report(msg!(ACT001, method_range(expr), call, kind = "eager-sql"));
-        }
-        return;
-    }
+pub fn spark_action(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let Some(run) = ch.model.call_run(expr) else {
         return;
     };
-    // A Delta table operation changes (or maintains) the table: worded as a write.
     let kind = match run.kind() {
+        // A `spark.sql(..)` statement that runs at once (a write, table maintenance, a
+        // catalog change), `WITH .. INSERT` included.
+        _ if run.recv == Recv::Sql => "eager-sql",
+        // A Delta table operation changes (or maintains) the table: worded as a write.
         RunKind::DeltaOp => "write",
         k => k.as_str(),
     };
@@ -206,7 +192,10 @@ fn body_has_action(ch: &Checker, body: &[Stmt]) -> bool {
                 .ch
                 .model
                 .call_run(e)
-                .is_some_and(|r| r.recv != Recv::Ty(Ty::PandasOnSparkFrame))
+                // A catalog change (`DROP TABLE`) runs no job.
+                .is_some_and(|r| {
+                    r.recv != Recv::Ty(Ty::PandasOnSparkFrame) && r.kind() != RunKind::Command
+                })
             {
                 self.found = true;
                 return;
@@ -231,7 +220,7 @@ fn row_iteration_source(ch: &Checker, iter: &Expr) -> Option<(String, TextRange)
         .model
         .pulled_rows(iter)
         .into_iter()
-        .find(|p| p.holds.rows() && !p.fits_driver() && !first_rows_only(p))?;
+        .find(|p| p.holds.rows() && !p.fits_driver())?;
     // `enumerate(x)` / `zip(x, ..)` / `list(x)` / `sorted(x)` iterate `x`.
     let i = hit.path.iter().position(|(s, _)| *s != PathStep::Wrap);
     let iterated = i.map_or(hit.at, |i| hit.path[i].1);
@@ -244,19 +233,15 @@ fn row_iteration_source(ch: &Checker, iter: &Expr) -> Option<(String, TextRange)
     let desc = match i.map(|i| hit.path[i].0) {
         // `pdf.iterrows()` / `.to_dict("records")` / `table.to_pylist()`.
         Some(PathStep::FrameRows) => describe::call(ch, iterated),
+        // `psdf.iterrows()` / `psdf.to_dict("records")`: the pull is the row method.
+        None if hit.pull.is_some_and(|p| p.recv == Ty::PandasOnSparkFrame) => {
+            describe::call(ch, iterated)
+        }
         Some(PathStep::Name(_)) => name_source(ch, iterated),
         _ if hit.pull.is_some() => format!("for row in {}", describe::call(ch, iterated)),
         _ => name_source(ch, iterated),
     };
     Some((desc, site))
-}
-
-/// `rows[:3]`: a few of the pulled rows, whatever the pull cost.
-fn first_rows_only(p: &Pulled) -> bool {
-    p.path.iter().any(|(s, e)| {
-        *s == PathStep::Slice
-            && matches!(e, Expr::Subscript(sub) if matches!(&*sub.slice, Expr::Slice(sl) if sl.upper.is_some()))
-    })
 }
 
 /// How the rows behind a name were pulled: `rows from df.collect()` when every binding
@@ -272,9 +257,10 @@ fn name_source(ch: &Checker, name: &Expr) -> String {
             .binding(*b)
             .value
             .filter(|v| {
-                ch.model
-                    .pull_call(v)
-                    .is_some_and(|p| matches!(p.run.returns, Returns::Rows | Returns::RowIter))
+                ch.model.pull_call(v).is_some_and(|p| {
+                    matches!(p.run.returns, Returns::Rows | Returns::RowIter)
+                        || p.recv == Ty::PandasOnSparkFrame
+                })
             })
             .map(|v| format!("rows from {}", describe::call(ch, v)));
         match (desc, &found) {
@@ -357,18 +343,31 @@ fn flip(op: CmpOp) -> CmpOp {
     }
 }
 
-/// If `cmp` compares `subject` (by range) against an integer literal as an
-/// emptiness check, return whether it tests "is empty".
-fn compare_emptiness(cmp: &ast::ExprCompare, subject: TextRange) -> Option<bool> {
+/// The 0 or 1 a count is compared with: a number literal or a name holding one
+/// on every path (`ZERO = 0`), int or float (`0.0` compares the same).
+fn zero_or_one(ch: &Checker, e: &Expr) -> Option<i64> {
+    let n = ch.model.constant(e)?.as_num()?;
+    if n == 0.0 {
+        Some(0)
+    } else if n == 1.0 {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// If `cmp` compares `subject` (by range) against 0 or 1 as an emptiness check,
+/// return whether it tests "is empty".
+fn compare_emptiness(ch: &Checker, cmp: &ast::ExprCompare, subject: TextRange) -> Option<bool> {
     if cmp.ops.len() != 1 || cmp.operands.len() != 2 {
         return None;
     }
     let (l, r) = (&cmp.operands[0], &cmp.operands[1]);
     let op = cmp.ops[0];
     if l.range() == subject {
-        emptiness_of(op, int_literal(r)?)
+        emptiness_of(op, zero_or_one(ch, r)?)
     } else if r.range() == subject {
-        emptiness_of(flip(op), int_literal(l)?)
+        emptiness_of(flip(op), zero_or_one(ch, l)?)
     } else {
         None
     }
@@ -416,7 +415,7 @@ pub fn count_compare(ch: &mut Checker, c: &ast::ExprCompare, expr: &Expr) {
         let Some(recv) = df_count_call(ch, operand) else {
             continue;
         };
-        let Some(empty) = compare_emptiness(c, operand.range()) else {
+        let Some(empty) = compare_emptiness(ch, c, operand.range()) else {
             continue;
         };
         let fix = is_empty_fix(ch, recv, empty, expr.range());
@@ -466,15 +465,22 @@ pub fn rdd_is_empty(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     if m != "isEmpty" || !has_no_args(c) {
         return;
     }
-    let Expr::Attribute(a) = recv else { return };
-    if a.attr.as_str() != "rdd" || !ch.model.is_dataframe(&a.value) {
+    // The frame under the RDD handle (written out, held in a name, on every path): a
+    // frame that fits the driver costs nothing either way (ACT011 agrees; DBX002 still
+    // reports the `.rdd` access).
+    let Some(under) = ch.model.handle(recv, &[Kind::Rdd]) else {
+        return;
+    };
+    if under.any_fits_driver() {
         return;
     }
-    let base = paren_src(ch, &a.value);
-    let (call, receiver) = (describe::call(ch, expr), describe::receiver(ch, &a.value));
+    let frame = under.first().frame;
+    let base = paren_src(ch, frame);
+    let (call, receiver) = (describe::call(ch, expr), describe::receiver(ch, frame));
     let text = format!("{base}.isEmpty()");
     let mut d = msg!(ACT006_RDD, expr.range(), call, receiver);
-    if ch.settings.spark_version >= (3, 3) {
+    // The fix rewrites only this expression: not once a name or branch was crossed.
+    if ch.settings.spark_version >= (3, 3) && !under.held() {
         d = d.with_fix(Fix::safe(
             format!("Replace with `{text}`"),
             vec![Edit::replace(expr.range(), text)],
@@ -540,7 +546,7 @@ pub fn count_var_use(ch: &mut Checker, n: &ast::ExprName, expr: &Expr) {
     }
     // Compared with 0 / 1, tested or converted to bool: an emptiness check.
     let emptiness = match ch.parent() {
-        Some(Node::Expr(Expr::Compare(c))) => compare_emptiness(c, expr.range()).is_some(),
+        Some(Node::Expr(Expr::Compare(c))) => compare_emptiness(ch, c, expr.range()).is_some(),
         _ => ch.truth_use(expr).is_some(),
     };
     let logging = !emptiness && inside_logging_sink(ch, expr);
@@ -731,10 +737,14 @@ const ACT010_SINK: Msg = Msg::new(
 .help("Write the stream to a durable sink such as a Delta table; for a benchmark use the `noop` format.");
 
 pub fn debug_action_expr(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
+    use sparklint_semantic::reader::SinkKind;
     let mut always_info = false;
+    let mut sink = false;
     let mut variant = &ACT010;
     let what: String;
     // The unsafe fix deletes the statement: only offered when the DataFrame is proven.
+    // A named exception to the Spark-call verdict (`evidence::reports_on`): this is fix
+    // safety, not whether to report.
     let certain;
     if matches!(&*c.func, Expr::Attribute(_)) {
         let Some(sc) = ch.model.spark_call(expr) else {
@@ -747,7 +757,9 @@ pub fn debug_action_expr(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
             // aggregate that reads the whole frame) is a deliberate small look, the
             // same answer as the global `display(x)` below.
             "show" | "display" if rt.is_dataframe() => {
-                if rt.size().cheap_preview() {
+                // Not on a SQL statement's own result (`spark.sql("OPTIMIZE t").show()`):
+                // call_run says that shows rows computed already.
+                if rt.size().cheap_preview() || ch.model.call_run(expr).is_none() {
                     return;
                 }
                 what = describe::call(ch, expr);
@@ -757,35 +769,37 @@ pub fn debug_action_expr(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
                 variant = &ACT010_PLAN;
                 what = describe::call(ch, expr);
             }
-            "format" if rt.ty == Ty::DataStreamWriter => {
-                let Some(fmt) = sc.str_arg(ch.model, 0, "source") else {
-                    return;
-                };
-                if !matches!(fmt, "console" | "memory") {
+            // A streaming query started on a debug sink, once per chain: the format the
+            // query ends up with (the last `.format()`, or `start(.., format=..)` /
+            // `toTable(.., format=..)`), any case.
+            "start" | "toTable" if rt.ty == Ty::DataStreamWriter => {
+                let chain = sparklint_semantic::reader::Chain::read(ch.model, &sc);
+                if !chain.is_some_and(|w| w.sink_kind() == SinkKind::Debug) {
                     return;
                 }
                 variant = &ACT010_SINK;
+                sink = true;
                 what = describe::call(ch, expr);
             }
             _ => return,
         }
     } else {
-        let Some(q) = ch.model.qualified_name(&c.func) else {
-            return;
-        };
-        // `display(x)` runs a Spark job only for a Spark DataFrame: not for
-        // `display(dbutils.fs.ls(..))`, a pandas frame, a figure or `display(df.head(5))`,
-        // and a cheap preview (`df.limit(10)`, driver-built data, catalog metadata; not
+        // `display(x)` runs a Spark job only for a Spark DataFrame (call_run): not for
+        // `display(dbutils.fs.ls(..))`, a pandas frame, a figure, `display(df.head(5))`
+        // or a SQL statement's own result (`display(spark.sql("OPTIMIZE t"))`), and a
+        // cheap preview (`df.limit(10)`, driver-built data, catalog metadata; not
         // `df.agg(..)`, which reads every row) is a deliberate small look.
         // `displayHTML(..)` renders a string and never runs a job.
-        if q != "databricks.display" {
-            return;
-        }
-        let Some(arg) = c.arguments.args.first() else {
+        let Some(arg) = ch
+            .model
+            .call_run(expr)
+            .filter(|r| r.recv == Recv::Function && r.kind() == RunKind::Display)
+            .and_then(|r| r.on)
+        else {
             return;
         };
         let t = ch.model.ty_of(arg);
-        if !t.is_dataframe() || t.size().cheap_preview() {
+        if t.size().cheap_preview() {
             return;
         }
         certain = t.is_certain();
@@ -797,7 +811,9 @@ pub fn debug_action_expr(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
         Severity::Warning
     };
     let mut d = msg!(variant, method_range(expr), call = what).with_severity(severity);
+    // No fix for a debug sink (as documented): the query needs another sink, not deleting.
     if certain
+        && !sink
         && let Some(Node::Stmt(stmt @ Stmt::Expr(se))) = ch.parent()
         && se.value.range() == expr.range()
     {
@@ -816,19 +832,32 @@ pub fn approx_quantile_exact(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
         return;
     };
     let (recv, rt) = (sc.receiver, sc.receiver_ty);
+    // The frame the quantiles are computed over: the receiver, or the DataFrame under
+    // the `df.stat` handle (written out or held in a name).
+    let frame = (rt.ty == Ty::StatFunctions)
+        .then(|| ch.model.handle(recv, &[Kind::Stat]))
+        .flatten()
+        .map(|u| u.first().info);
+    // The Spark-call verdict (approxQuantile exists only on DataFrames and their stat
+    // handle, so a Likely receiver is enough).
     let spark = match rt.ty {
-        Ty::DataFrame => rt.is_certain(),
-        // `df.stat` on a Certain DataFrame (or a Certain stat handle).
+        Ty::DataFrame => reports_on(&rt, sc.method),
         Ty::StatFunctions => {
-            rt.is_certain()
-                || matches!(recv, Expr::Attribute(a) if {
-                    let t = ch.model.ty_of(&a.value);
-                    t.ty == Ty::DataFrame && t.is_certain()
-                })
+            reports_on(&rt, sc.method)
+                || frame.is_some_and(|t| t.ty == Ty::DataFrame && reports_on(&t, sc.method))
         }
         _ => false,
     };
     if !spark || c.arguments.keywords.iter().any(|k| k.arg.is_none()) {
+        return;
+    }
+    // Exact quantiles of a frame that fits the driver (driver-built data, `limit(n)`,
+    // a one-row aggregate) are a cheap pass.
+    let small = match frame {
+        Some(t) if t.ty == Ty::DataFrame => t.size().fits_driver(),
+        _ => sc.size().fits_driver(),
+    };
+    if small {
         return;
     }
     let Some(err) = sc.arg(2, "relativeError") else {

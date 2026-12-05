@@ -5,6 +5,7 @@
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use sparklint_semantic::reader::SinkKind;
 use sparklint_semantic::{SqlText, Ty};
 
 use super::Rule;
@@ -37,7 +38,7 @@ pub const RULES: &[Rule] = &[
         .msgs(&[STM010_EARLIEST, STM010_TIMESTAMP, STM010_LATEST]),
     Rule::new("STM011")
         .conf(&Conf::new(
-            &["spark.sql.streaming.stateStore.providerClass"],
+            &[sparklint_source::spark_settings::Meaning::StateStoreProvider],
             heap_state_store_explicit,
         ))
         .msgs(&[STM011]),
@@ -188,35 +189,6 @@ pub(crate) fn jdbc_pushdown_disabled(ch: &mut Checker, _c: &ast::ExprCall, expr:
 
 // ------------------------------------------------------------------ CFG003
 
-const STATIC_PREFIXES: &[&str] = &[
-    "spark.executor.",
-    "spark.driver.",
-    "spark.dynamicallocation.",
-    "spark.jars",
-    "spark.submit.",
-    "spark.memory.",
-    "spark.databricks.cluster.",
-    "spark.yarn.",
-    "spark.kubernetes.",
-];
-
-const STATIC_KEYS: &[&str] = &[
-    "spark.serializer",
-    "spark.master",
-    "spark.task.cpus",
-    "spark.sql.extensions",
-    "spark.sql.catalogimplementation",
-    "spark.default.parallelism",
-    "spark.local.dir",
-    "spark.sql.warehouse.dir",
-    "spark.cores.max",
-];
-
-fn is_static_conf(key: &str) -> bool {
-    let k = key.trim().to_ascii_lowercase();
-    STATIC_KEYS.contains(&k.as_str()) || STATIC_PREFIXES.iter().any(|p| k.starts_with(p))
-}
-
 /// What a notebook file says about its Spark session already running.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionEvidence {
@@ -301,7 +273,7 @@ fn is_databricks_path(s: &str) -> bool {
 /// evidence in the file: the platform globals used without a definition, an
 /// earlier `getOrCreate()`, or an earlier `display(..)` in a notebook that also names
 /// Databricks storage paths (IPython's own `display` alone proves nothing).
-fn session_already_running(ch: &mut Checker, at: TextRange) -> bool {
+pub(crate) fn session_already_running(ch: &mut Checker, at: TextRange) -> bool {
     if ch.source.is_databricks() || !ch.source.is_notebook() {
         return true;
     }
@@ -320,22 +292,16 @@ fn session_already_running(ch: &mut Checker, at: TextRange) -> bool {
 
 pub fn static_conf_at_runtime(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     for w in super::conf::writes(ch, c, expr) {
-        if !is_static_conf(&w.key) {
+        // The one effect decision (settings catalogue owner + how it is written +
+        // session already running), shared with the config-value rules.
+        if super::conf::takes_effect(ch, &w) {
             continue;
         }
         let key = &w.name;
-        if !w.via.is_runtime() && !(ch.is_notebook() && session_already_running(ch, w.at)) {
-            continue;
-        }
         let d = match w.via {
-            v if v.is_runtime() => msg!(CFG003_RUNTIME, w.at, key),
-            Via::Builder if ch.is_notebook() => {
-                msg!(CFG003_BUILDER, w.at, key).with_severity(Severity::Warning)
-            }
-            Via::SparkConf if ch.is_notebook() => {
-                msg!(CFG003_SPARK_CONF, w.at, key).with_severity(Severity::Warning)
-            }
-            _ => continue,
+            Via::RuntimeConf | Via::Sql => msg!(CFG003_RUNTIME, w.at, key),
+            Via::Builder => msg!(CFG003_BUILDER, w.at, key).with_severity(Severity::Warning),
+            Via::SparkConf => msg!(CFG003_SPARK_CONF, w.at, key).with_severity(Severity::Warning),
         };
         ch.report(d);
     }
@@ -351,8 +317,14 @@ pub fn stream_missing_checkpoint(ch: &mut Checker, _c: &ast::ExprCall, expr: &Ex
         return;
     }
     let m = sc.method;
-    if super::conf::file_sets(ch, "spark.sql.streaming.checkpointlocation") {
-        return; // a session-level default is configured in this file
+    if super::conf::in_force(
+        ch,
+        sparklint_source::spark_settings::Meaning::StreamingCheckpointLocation,
+        expr.range(),
+    )
+    .is_set()
+    {
+        return; // a session-level default is in force when the query starts
     }
     let Some(io) = IoSettings::of(ch, &sc) else {
         return;
@@ -360,8 +332,8 @@ pub fn stream_missing_checkpoint(ch: &mut Checker, _c: &ast::ExprCall, expr: &Ex
     if !io.complete() || io.has("checkpointlocation") {
         return;
     }
-    if matches!(io.format(), Some("console" | "memory" | "noop")) {
-        return; // debug sinks (ACT010)
+    if io.sink_kind() != SinkKind::Stored {
+        return; // debug (ACT010) and benchmark sinks store nothing to recover
     }
     ch.report(msg!(STM001, method_range(expr), method = m));
 }
