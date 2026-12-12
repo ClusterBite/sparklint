@@ -49,6 +49,7 @@ pub fn build_model<'a>(
     }
     prior.class_attrs = pass1.class_attrs.clone();
     prior.arg_evidence = pass1.arg_evidence.clone();
+    prior.callbacks = pass1.callbacks.clone();
     prior.pandas_used = pandas_used;
     prior.stored_counts = Some(pass1.stored_counts());
     drop(pass1);
@@ -729,6 +730,18 @@ impl<'a> Walker<'a> {
             .map(|p| p.parameter.name.as_str())
             .collect();
         let evidence = param_evidence(&f.body, &param_names);
+        // A def handed to Spark (named in a callback slot, or a decorated handler such
+        // as `@dp.foreach_batch_sink`) gets what Spark passes it.
+        let mut calls = self.callback_calls(Some(fscope), f.range.start());
+        if let Some(row) = self.m.callback_decorator(f) {
+            calls.push(crate::callback::Called::of_row(row));
+        }
+        let passed = crate::callback::Called::join_params(
+            &calls,
+            param_names
+                .len()
+                .saturating_sub(usize::from(is_plain_method)),
+        );
         let arg_evidence = self
             .m
             .prior
@@ -747,6 +760,13 @@ impl<'a> Walker<'a> {
                 .unwrap_or(TypeInfo::UNKNOWN);
             if ti.is_unknown() && i == 0 && is_plain_method {
                 ti = TypeInfo::certain(Ty::Instance(parent));
+            }
+            if ti.is_unknown()
+                && let Some(t) = i
+                    .checked_sub(usize::from(is_plain_method))
+                    .and_then(|ai| passed.get(ai))
+            {
+                ti = *t;
             }
             if ti.is_unknown()
                 && let Some(d) = &p.default
@@ -1316,8 +1336,108 @@ impl<'a> Walker<'a> {
         self.scope = saved;
     }
 
+    /// A call of a plain name: keep the call site when a same-file `def` reaches the
+    /// name ([`SemanticModel::calls_of`]) and feed the argument types to the
+    /// callee's argument evidence.
     fn record_call_evidence(&mut self, c: &'a ast::ExprCall) {
         let Expr::Name(n) = &*c.func else { return };
+        let tys: Vec<TypeInfo> = c.arguments.args.iter().map(|a| self.m.ty_of(a)).collect();
+        if self
+            .m
+            .reaching(n)
+            .iter()
+            .any(|b| self.m.bindings[*b as usize].kind == BindingKind::FunctionDef)
+        {
+            self.m.calls.insert(
+                n.range.start(),
+                CallSite {
+                    call: c.range(),
+                    name: n.range,
+                    args: tys.clone(),
+                },
+            );
+        }
+        self.record_arg_evidence(n, tys);
+    }
+
+    /// A function handed to Spark in a callback slot ([`crate::callback`]): record how
+    /// Spark calls it, for an inline lambda (typed when it is visited next), a name
+    /// bound to a lambda and a same-file def (typed from the next pass).
+    fn record_callback(&mut self, c: &'a ast::ExprCall) {
+        use crate::callback::Passes;
+        let Some(site) = self.m.callback_where(c, |r| {
+            !matches!(r.passes, Passes::Unknown | Passes::Batches)
+        }) else {
+            return;
+        };
+        let Some(func) = site.func else { return };
+        let called = self.m.called(&site);
+        match func {
+            Expr::Lambda(l) => self
+                .m
+                .callbacks
+                .lambdas
+                .entry(l.range.start())
+                .or_default()
+                .push(called),
+            Expr::Name(n) => {
+                let mut defs = Vec::new();
+                let mut lambdas = Vec::new();
+                // The arguments are visited after this call: look the name up.
+                for b in self.lookup(n.id.as_str()) {
+                    let b = &self.m.bindings[b as usize];
+                    if let (BindingKind::FunctionDef, Some(s)) = (b.kind, b.def_scope) {
+                        defs.push(s);
+                    } else if let Some(Expr::Lambda(l)) = b.value {
+                        lambdas.push(l.range.start());
+                    }
+                }
+                for s in defs {
+                    self.m
+                        .callbacks
+                        .defs
+                        .entry(s)
+                        .or_default()
+                        .push(called.clone());
+                }
+                for at in lambdas {
+                    self.m
+                        .callbacks
+                        .lambdas
+                        .entry(at)
+                        .or_default()
+                        .push(called.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// How Spark calls back the def of scope `def` / the lambda at `at`. A def takes
+    /// the previous pass's sites (all of them; its body is walked before later
+    /// calls), else this pass's so far; an inline lambda this pass's (its call was
+    /// just visited), else the previous pass's (a name bound to a lambda).
+    fn callback_calls(&self, def: Option<ScopeId>, at: TextSize) -> Vec<crate::callback::Called> {
+        let (cur, prior) = match def {
+            Some(s) => (
+                self.m.callbacks.defs.get(&s),
+                self.m.prior.callbacks.defs.get(&s),
+            ),
+            None => (
+                self.m.callbacks.lambdas.get(&at),
+                self.m.prior.callbacks.lambdas.get(&at),
+            ),
+        };
+        let first = if def.is_some() {
+            prior.or(cur)
+        } else {
+            cur.or(prior)
+        };
+        first.cloned().unwrap_or_default()
+    }
+
+    /// `tys` are the argument types of one call of the function or class `n` names.
+    fn record_arg_evidence(&mut self, n: &ast::ExprName, tys: Vec<TypeInfo>) {
         let [b] = self.m.reaching(n) else { return };
         let b = &self.m.bindings[*b as usize];
         let Some(def_scope) = b.def_scope else { return };
@@ -1335,7 +1455,6 @@ impl<'a> Walker<'a> {
             }
             _ => return,
         };
-        let tys: Vec<TypeInfo> = c.arguments.args.iter().map(|a| self.m.ty_of(a)).collect();
         let e = self.m.arg_evidence.entry(fscope).or_default();
         for (i, t) in tys.into_iter().enumerate() {
             if i >= e.len() {
@@ -1399,6 +1518,7 @@ impl<'a> Visitor<'a> for Walker<'a> {
                 }
                 self.visit_expr(&c.func);
                 self.pending_attr = None;
+                self.record_callback(c);
                 for a in &c.arguments.args {
                     self.visit_expr(a);
                 }
@@ -1420,7 +1540,14 @@ impl<'a> Visitor<'a> for Walker<'a> {
                 let saved = self.scope;
                 self.scope = lscope;
                 if let Some(p) = &l.parameters {
-                    for p in p.iter_non_variadic_params() {
+                    // A lambda handed to Spark gets what Spark passes it.
+                    let params = p.iter_non_variadic_params().count();
+                    let passed = crate::callback::Called::join_params(
+                        &self.callback_calls(None, l.range.start()),
+                        params,
+                    );
+                    for (i, p) in p.iter_non_variadic_params().enumerate() {
+                        let ti = passed.get(i).copied().unwrap_or(TypeInfo::UNKNOWN);
                         self.add_binding(
                             p.parameter.name.as_str(),
                             BindingKind::Param,
@@ -1428,7 +1555,7 @@ impl<'a> Visitor<'a> for Walker<'a> {
                             p.range,
                             None,
                             None,
-                            TypeInfo::UNKNOWN,
+                            ti,
                             None,
                         );
                     }

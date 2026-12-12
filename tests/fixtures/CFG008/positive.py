@@ -5,7 +5,7 @@ spark = SparkSession.builder.getOrCreate()
 
 spark.conf.set("spark.sql.parquet.filterPushdown", "false")  # expect: CFG008
 spark.conf.set("spark.sql.parquet.filterPushdown", False)  # expect: CFG008
-spark.conf.set("spark.sql.orc.filterPushdown", "FALSE")  # expect: CFG008
+spark.conf.set("spark.sql.orc.filterPushdown", "FALSE")  # expect: CFG008 later~"set back"
 spark.sql("SET spark.sql.parquet.filterPushdown = false")  # expect: CFG008
 
 KEY = "spark.sql.parquet.filterPushdown"
@@ -13,7 +13,7 @@ spark.conf.set(KEY, "false")  # expect: CFG008
 
 session = (
     SparkSession.builder.appName("job")
-    .config("spark.sql.orc.filterPushdown", "false")  # expect: CFG008
+    .config("spark.sql.orc.filterPushdown", "false")  # expect: CFG008 later~"set back"
     .getOrCreate()
 )
 session2 = SparkSession.builder.config(map={"spark.sql.parquet.filterPushdown": False}).getOrCreate()  # expect: CFG008
@@ -55,7 +55,7 @@ def load(spark: SparkSession):
 
 
 # Set back later in the file: still reported (as info).
-spark.conf.set("spark.sql.orc.filterPushdown", "false")  # expect: CFG008
+spark.conf.set("spark.sql.orc.filterPushdown", "false")  # expect: CFG008 later~"set back"
 spark.read.orc("/data/x").where("a > 1").count()
 spark.conf.unset("spark.sql.orc.filterPushdown")
 

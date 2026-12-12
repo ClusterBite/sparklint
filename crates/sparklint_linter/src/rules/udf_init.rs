@@ -10,8 +10,9 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
+use sparklint_semantic::Hops;
+use sparklint_semantic::callback::{Makes, Passes, Runs};
 use sparklint_semantic::columns::mentions_name;
-use sparklint_semantic::{Hops, Ty};
 
 use super::Rule;
 use super::helpers::*;
@@ -561,37 +562,20 @@ pub fn pandas_udf_call(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
         }
         return;
     }
-    let Some(sc) = ch.model.spark_call_named(
-        expr,
-        &["mapInPandas", "mapInArrow", "applyInPandas", "applyInArrow"],
-    ) else {
+    // `df.mapInPandas(fn, ...)` / `grouped.applyInPandas(fn, ...)`: how Spark calls the
+    // function comes from its callback row.
+    let Some(site) = ch.model.callback(expr) else {
         return;
     };
-    let m = sc.method;
-    let (mode, kind) = match m {
-        "mapInPandas" | "mapInArrow" if sc.is_dataframe() => (
-            Mode::InsideLoopOverFirstParam,
-            Kind::IterLoop(if m == "mapInPandas" {
-                "mapInPandas"
-            } else {
-                "mapInArrow"
-            }),
-        ),
-        "applyInPandas" | "applyInArrow"
-            if matches!(sc.class(), Ty::GroupedData | Ty::PandasCogroupedOps) =>
-        {
-            (
-                Mode::Anywhere,
-                Kind::PerGroup(if m == "applyInPandas" {
-                    "applyInPandas"
-                } else {
-                    "applyInArrow"
-                }),
-            )
+    let row = site.row;
+    let (mode, kind) = match (row.runs, row.passes, row.makes) {
+        (Runs::PerPartition, Passes::Batches, Makes::Call) => {
+            (Mode::InsideLoopOverFirstParam, Kind::IterLoop(row.shown))
         }
+        (Runs::PerGroup, _, Makes::Call) => (Mode::Anywhere, Kind::PerGroup(row.shown)),
         _ => return,
     };
-    let Some(arg) = sc.arg(0, "func") else {
+    let Some(arg) = site.func else {
         return;
     };
     for w in wrapped_fns(ch, arg).fns {
@@ -725,34 +709,23 @@ pub fn row_sink_call(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
         }
         return;
     }
-    let Some(sc) = ch.model.spark_call(expr) else {
+    // `df.foreach(fn)`, `rdd.map(fn)`, `writeStream.foreach(fn_or_writer)`: a callback row
+    // that runs the function per row.
+    let Some(site) = ch.model.callback(expr) else {
         return;
     };
-    let (m, recv_ty) = (sc.method, sc.class());
-    match m {
-        "foreach" if recv_ty == Ty::DataStreamWriter => {
-            let Some(arg) = sc.arg(0, "f") else {
-                return;
-            };
-            if let Some(class) = writer_class(ch, arg) {
-                foreach_writer_class(ch, class);
-            } else {
-                row_target(ch, arg, "writeStream.foreach");
-            }
-        }
-        "foreach" if sc.is_dataframe() => {
-            if let Some(arg) = sc.arg(0, "f") {
-                row_target(ch, arg, "DataFrame.foreach");
-            }
-        }
-        "map" | "flatMap" | "filter" | "foreach" | "mapValues" | "flatMapValues"
-            if recv_ty == Ty::Rdd =>
-        {
-            if let Some(arg) = sc.arg(0, "f") {
-                let sink = format!("RDD.{m}");
-                row_target(ch, arg, &sink);
-            }
-        }
-        _ => {}
+    let row = site.row;
+    if row.runs != Runs::PerRow || row.makes != Makes::Call {
+        return;
+    }
+    let Some(arg) = site.func else {
+        return;
+    };
+    if row.object.is_some()
+        && let Some(class) = writer_class(ch, arg)
+    {
+        foreach_writer_class(ch, class);
+    } else {
+        row_target(ch, arg, row.shown);
     }
 }

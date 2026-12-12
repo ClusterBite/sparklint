@@ -16,3 +16,5 @@ c = spark.table("c")
 other_cols = a.union(b.select(c.columns))  # expect: COR010
 reselected = a.select("x", "y").union(a)  # expect: COR010
 picked = a.union(b.select(a.columns[:2]))  # expect: COR010
+added = a.withColumn("p", F.lit(0)).union(a.withColumn("q", F.lit(0)))  # expect: COR010
+other_frame = a.drop("t").union(b.drop("t"))  # expect: COR010

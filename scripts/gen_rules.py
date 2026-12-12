@@ -12,6 +12,11 @@ declarations in Rust, dumped to spec/rule_messages.json by a test
 (`UPDATE_SPEC=1 cargo test -p sparklint_linter --lib spec_rule_messages`); its catalog
 entry keeps only prose and must not repeat them (`- **Msg:**` / `- **Help:**`). A
 planned rule's message is read from its catalog `- **Msg:**` item.
+
+The note a config-value finding ends with when a later write in the file sets the
+value back (or replaces it before the session starts) is declared once in Rust
+(`Later::note` in diagnostic.rs), dumped by the same test to spec/later_notes.json,
+and listed once here as the top-level `later_notes` (with the rules that can carry it).
 """
 import json
 import pathlib
@@ -23,6 +28,7 @@ CATALOG = ROOT / "docs" / "RULES_CATALOG.md"
 MESSAGES = [
     ROOT / "spec" / "rule_messages.json",
 ]
+LATER_NOTES = ROOT / "spec" / "later_notes.json"
 
 SEV = {"E": "error", "W": "warning", "I": "info"}
 FAMILIES = {
@@ -130,7 +136,14 @@ def main() -> None:
     errors += [f"{code}: has message variants but no catalog rule" for code in sorted(set(declared) - set(rules))]
     if errors:
         sys.exit("gen_rules.py:\n  " + "\n  ".join(errors))
-    out = {"rules": [rules[k] for k in sorted(rules)]}
+    later = json.loads(LATER_NOTES.read_text(encoding="utf-8"))
+    out = {
+        "rules": [rules[k] for k in sorted(rules)],
+        "later_notes": {
+            "notes": later["notes"],
+            "rules": [c for c in later["rules"] if c in rules],
+        },
+    }
     json.dump(out, sys.stdout, indent=1, ensure_ascii=False)
     sys.stdout.write("\n")
     print(f"{len(rules)} rules", file=sys.stderr)

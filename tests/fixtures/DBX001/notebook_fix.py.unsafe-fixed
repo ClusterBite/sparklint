@@ -1,0 +1,4 @@
+# Databricks notebook source
+v = spark.version  # expect: DBX001
+name = spark.conf.get("spark.app.name")  # expect: DBX001
+cores = sc.defaultParallelism  # expect: DBX001

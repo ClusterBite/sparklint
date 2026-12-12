@@ -5,7 +5,7 @@
 //! `except: time.sleep(..)`) and first-match searches (`for t in tables: if
 //! ok(t): return spark.table(t).count()`) only complete their work once: rules
 //! that count "one job / commit per iteration" ask
-//! [`crate::SemanticModel::repeating_loops_at`] instead of `loops_at`.
+//! [`crate::SemanticModel::runs`] (the one break policy, see [`crate::runs`]).
 //!
 //! A region is a run of statements `s[i..j]` of one block ending right before a
 //! `break` / `return` at index `j`. It starts after the last statement that may

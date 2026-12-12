@@ -4,10 +4,10 @@
 //! Each [`SqlSite`] carries the text ([`SqlText`]), the f-string interpolations it was
 //! built from (`holes`) and the range of the argument.
 //!
-//! Every site reads its text the same way ([`SemanticModel::sql_text`]): a string
-//! literal or f-string (interpolations become `{}`), or a name whose every reaching
-//! binding holds the same such text (followed up to [`CONST_DEPTH`] hops, the
-//! `const_str` rule). The argument is the keyword (`str=`, `condition=`, `sqlQuery=`)
+//! Every site reads its text the same way ([`SemanticModel::sql_text`], a view of
+//! [`SemanticModel::template`]): literals, f-strings, `+`, `%`, `.format(..)` and names
+//! whose every reaching binding holds the same template, unknown parts written `{}`.
+//! The argument is the keyword (`str=`, `condition=`, `sqlQuery=`)
 //! or the first positional one; `selectExpr` items are every positional argument, list
 //! literals and `*[..]` flattened. `spark.sql("EXPLAIN ..")` is no site: it only plans.
 
@@ -15,8 +15,7 @@ use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::SqlText;
-use crate::constant::CONST_DEPTH;
-use crate::infer::{call_arg, static_text};
+use crate::infer::call_arg;
 use crate::model::SemanticModel;
 
 /// What a SQL site holds.
@@ -68,35 +67,30 @@ fn items(c: &ast::ExprCall) -> Vec<&Expr> {
 }
 
 impl<'a> SemanticModel<'a> {
-    /// The SQL text of `e`, with the f-string holes it came from: a string literal or
-    /// f-string, or a name whose every reaching binding holds the same text.
+    /// The SQL text of `e` with every hole written `{}`, and the hole expressions (f-string
+    /// fields and their format specs, `%` / `.format` arguments, `+` operands whose text
+    /// is unknown): every reaching path must hold the same template, and a path must be
+    /// built from a written literal (a bare parameter is no SQL text).
     pub fn sql_text<'e>(&self, e: &'e Expr) -> Option<(String, Vec<&'e Expr>)>
     where
         'a: 'e,
     {
-        self.sql_text_at(e, 0)
-    }
-
-    fn sql_text_at<'e>(&self, e: &'e Expr, depth: u32) -> Option<(String, Vec<&'e Expr>)>
-    where
-        'a: 'e,
-    {
-        if depth > CONST_DEPTH {
-            return None;
-        }
-        if let Some(t) = static_text(e) {
-            return Some((t, crate::literal::holes(e)));
-        }
-        let mut acc: Option<(String, Vec<&'e Expr>)> = None;
-        for v in self.const_bindings(e)? {
-            let (t, h) = self.sql_text_at(v, depth + 1)?;
-            match &mut acc {
-                Some((a, _)) if *a != t => return None,
-                Some((_, ah)) => ah.extend(h),
-                None => acc = Some((t, h)),
+        let r = self.template(e);
+        let mut text: Option<String> = None;
+        let mut holes = Vec::new();
+        for p in &r.paths {
+            if !p.literal {
+                return None;
             }
+            let t = p.shown();
+            match &text {
+                Some(a) if *a != t => return None,
+                Some(_) => {}
+                None => text = Some(t),
+            }
+            holes.extend(p.holes());
         }
-        acc
+        text.map(|t| (t, holes))
     }
 
     /// The SQL texts call `e` passes to Spark, in argument order: `F.expr(str)`

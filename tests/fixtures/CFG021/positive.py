@@ -14,7 +14,7 @@ spark.conf.set(  # expect: CFG021
     "org.apache.spark.sql.catalyst.optimizer.CollapseProject,"
     "org.apache.spark.sql.catalyst.optimizer.ReorderJoin",
 )
-spark.conf.set("SPARK.SQL.OPTIMIZER.EXCLUDEDRULES", "ConstantFolding")  # expect: CFG021
+spark.conf.set("SPARK.SQL.OPTIMIZER.EXCLUDEDRULES", PUSHDOWN)  # expect: CFG021
 
 # The adaptive (AQE) optimizer's list.
 spark.conf.set(  # expect: CFG021

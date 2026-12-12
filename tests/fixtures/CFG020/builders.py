@@ -11,3 +11,10 @@ DeltaTable.create(spark).tableName("t12").property("delta.dataSkippingStatsColum
 # Not reported.
 df.writeTo("n7").tableProperty("delta.dataSkippingNumIndexedCols", "8").create()
 DeltaTable.create(spark).tableName("n8").property("delta.dataSkippingStatsColumns", "ts,id").execute()
+# A column list in the same chain wins over the count (Delta indexes exactly the listed columns).
+(
+    df.writeTo("n9")
+    .tableProperty("delta.dataSkippingStatsColumns", "ts,id")
+    .tableProperty("delta.dataSkippingNumIndexedCols", "0")
+    .create()
+)

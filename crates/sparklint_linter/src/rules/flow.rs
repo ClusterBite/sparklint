@@ -108,7 +108,7 @@ pub fn on_name(ch: &mut Checker, n: &ast::ExprName) {
     for b in reaching {
         let binding = ch.model.binding(b);
         let start = binding.stmt_range.start();
-        let repeat = ch.model.in_loop_not_containing(n.range.start(), start);
+        let repeat = ch.model.runs_since(n.range.start(), start).repeats();
         let other_scope =
             ch.model.function_scope_at(n.range.start()) != ch.model.function_scope_at(start);
         ch.state.flow.uses.entry(b).or_default().push(UseRecord {

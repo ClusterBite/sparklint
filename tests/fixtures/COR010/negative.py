@@ -38,3 +38,8 @@ aligned = a.union(extra.select(a.columns))
 aligned_star = a.union(extra.select(*a.columns))
 chained = a.union(extra.select(a.columns)).union(b.select(a.columns))
 reversed_side = extra.select(b.columns).union(b)
+
+
+# The same columns added, dropped or renamed by name on the same frame.
+fold0 = a.withColumn("fold", F.lit(0)).union(a.withColumn("fold", F.lit(1)))
+trimmed = a.drop("t").union(a.filter("x > 1").drop("t"))

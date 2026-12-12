@@ -5,7 +5,7 @@
 //! model.ty_of(expr)            // -> TypeInfo { ty, confidence, facts }
 //! model.qualified_name(expr)   // -> Some("pyspark.sql.functions.col")
 //! model.spark_call(expr)       // -> Some(SparkCall { "pyspark.sql.DataFrame.count", confidence, bounded, .. })
-//! model.in_loop(&node)         // lexically inside a loop of the same function
+//! model.runs(at).repeats()     // a loop of the same function repeats it (runs.rs)
 //! model.reaching(name) / model.binding_uses(id)   // def-use
 //! model.value_of(e, Hops::DEFAULT) / items_of(e, ..) // what a name / iterable holds
 //! ```
@@ -17,10 +17,14 @@ pub mod annotation;
 pub mod api;
 mod builder;
 pub mod call_run;
+pub mod callback;
 pub mod chain;
+pub mod column_bool;
 pub mod columns;
+pub mod comparison;
 pub mod condition;
 pub mod constant;
+pub mod dropped;
 pub mod evidence;
 pub mod facts;
 pub mod fold;
@@ -32,25 +36,33 @@ pub mod library;
 pub mod literal;
 pub mod loop_character;
 pub mod loop_exit;
+pub mod membership;
 mod model;
+pub mod null_value;
 pub mod origin;
 pub mod pandas_api;
+pub mod positional;
 pub mod pulled;
 pub mod reader;
 pub mod returns;
+pub mod runs;
 pub mod size;
 mod spark_call;
 pub mod sql;
+pub mod template;
 pub mod transform;
 pub mod types;
 pub mod udf_refs;
 pub mod values;
 
 pub use builder::build_model;
-pub use constant::{Const, Overflow, int_literal, str_literal};
+pub use constant::{Const, Overflow, TextLiteral, int_literal, str_literal};
 pub use facts::{Columns, Facts, Partitioning, Step};
 pub use index::{ProjectIndex, module_name_for_path};
-pub use infer::{call_arg, is_dataframe_name, is_logger_name, is_session_name};
+pub use infer::{
+    NOTEBOOK_GLOBALS, NotebookGlobal, call_arg, is_dataframe_name, is_logger_name, is_session_name,
+    notebook_global,
+};
 pub use library::Lib;
 pub use model::*;
 pub use size::Size;
@@ -670,8 +682,8 @@ mod tests {
             &NoSummaries,
         );
         let off = TextSize::from(src.find("df.withColumn").unwrap() as u32);
-        assert!(model.loop_depth(off) == 1);
-        assert!(model.loop_depth(TextSize::from(0)) == 0);
+        assert!(model.runs(off).loops.len() == 1);
+        assert!(!model.runs(TextSize::from(0)).repeats());
         // the receiver `df` inside the loop is reached by both the pre-loop and the
         // loop-carried binding
         let use_site = model.uses.get(&off).unwrap();

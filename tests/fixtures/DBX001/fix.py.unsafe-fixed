@@ -5,3 +5,6 @@ spark = SparkSession.builder.getOrCreate()
 
 app = spark.conf.get("spark.app.id")  # expect: DBX001
 x = 1
+version = spark.version  # expect: DBX001
+name = spark.conf.get("spark.app.name")  # expect: DBX001
+cores = spark.sparkContext.defaultParallelism  # expect: DBX001

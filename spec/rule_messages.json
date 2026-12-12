@@ -351,24 +351,24 @@
     {
       "help": "Find the join that times out: shrink or filter its broadcast side, drop a forced broadcast hint, or refresh table statistics (ANALYZE TABLE) so Spark stops broadcasting it; keep the default timeout.",
       "id": "never-times-out",
-      "message": "spark.sql.broadcastTimeout={value} (default 300 s): a negative value means a broadcast never times out, so an oversized or stuck broadcast holds the whole cluster until someone kills the job."
+      "message": "spark.sql.broadcastTimeout={value} (default 5 min): a negative value means a broadcast never times out, so an oversized or stuck broadcast holds the whole cluster until someone kills the job."
     },
     {
       "help": "Find the join that times out: shrink or filter its broadcast side, drop a forced broadcast hint, or refresh table statistics (ANALYZE TABLE) so Spark stops broadcasting it; keep the default timeout.",
       "id": "raised",
-      "message": "spark.sql.broadcastTimeout raised to {timeout} (default 300 s): a broadcast that needs longer is usually far bigger than estimated or built by a slow query, and the longer wait keeps the cluster busy on it (AQE broadcast stages ignore this setting since Spark 3.2)."
+      "message": "spark.sql.broadcastTimeout raised to {timeout} (default 5 min): a broadcast that needs longer is usually far bigger than estimated or built by a slow query, and the longer wait keeps the cluster busy on it (AQE broadcast stages ignore this setting since Spark 3.2)."
     }
   ],
   "CFG017": [
     {
-      "help": "Keep a limit (the default 1g, or a few GB sized below the driver memory) and bring less data to the driver: aggregate or limit in Spark, write the result to a table, or iterate with toLocalIterator().",
+      "help": "Keep a limit (the default 1 GB, or a few GB sized below the driver memory) and bring less data to the driver: aggregate or limit in Spark, write the result to a table, or iterate with toLocalIterator().",
       "id": "unlimited",
-      "message": "spark.driver.maxResultSize={value} removes the driver's result limit (default 1g): an oversized collect(), toPandas() or broadcast then crashes the driver with an out-of-memory error, losing the session while the cluster sits idle, instead of failing that one job cleanly."
+      "message": "spark.driver.maxResultSize={value} removes the driver's result limit (default 1 GB): an oversized collect(), toPandas() or broadcast then crashes the driver with an out-of-memory error, losing the session while the cluster sits idle, instead of failing that one job cleanly."
     },
     {
-      "help": "Keep a limit (the default 1g, or a few GB sized below the driver memory) and bring less data to the driver: aggregate or limit in Spark, write the result to a table, or iterate with toLocalIterator().",
+      "help": "Keep a limit (the default 1 GB, or a few GB sized below the driver memory) and bring less data to the driver: aggregate or limit in Spark, write the result to a table, or iterate with toLocalIterator().",
       "id": "huge",
-      "message": "spark.driver.maxResultSize raised to {size} (default 1g): results this large are serialised and held on the driver, which usually runs out of memory or stalls in garbage collection before the limit is reached."
+      "message": "spark.driver.maxResultSize raised to {size} (default 1 GB): results this large are serialised and held on the driver, which usually runs out of memory or stalls in garbage collection before the limit is reached."
     }
   ],
   "CFG018": [
@@ -422,6 +422,11 @@
       "help": "Remove it once the optimizer issue it worked around is fixed; otherwise scope it (set it back right after the affected query) and say why in a comment or noqa.",
       "id": "rules-excluded",
       "message": "{key} turns off Catalyst optimizer rules ({rules}) for {scope} of this session: lost optimizations such as filter pushdown, column pruning or join reordering make queries read and shuffle more. Unknown rule names are silently ignored, so a name copied from another Spark version does nothing."
+    },
+    {
+      "help": "Remove it. If a rule really must be off, give its full class name and set it back right after the affected query.",
+      "id": "rules-not-excluded",
+      "message": "{key} names only rules Spark does not exclude ({rules}): it matches full class names such as org.apache.spark.sql.catalyst.optimizer.ColumnPruning and always keeps the rules a query needs to run correctly, so this setting changes nothing."
     }
   ],
   "CFG022": [
@@ -434,6 +439,11 @@
       "help": "Remove it and let Databricks autotune file sizes; for a MERGE-heavy table set delta.tuneFileSizesForRewrites = true instead of a fixed small size.",
       "id": "table-property",
       "message": "Table property delta.targetFileSize = {size} is below 16 MB: OPTIMIZE, auto compaction and optimized writes then aim for files that small instead of autotuning (256 MB to 1 GB by table size), so every read opens many more files and the Delta log grows with every write."
+    },
+    {
+      "help": "Remove it and keep the default target size; to tune file sizes per table use the delta.targetFileSize table property (16 MB or more) or delta.tuneFileSizesForRewrites = true.",
+      "id": "compaction",
+      "message": "{key} = {size} makes Delta compaction write files below 16 MB (default {default}): OPTIMIZE or auto compaction then rewrites small files into other small files, so reads still open many files and every compaction run rewrites data for little gain."
     }
   ],
   "COR001": [
@@ -466,6 +476,26 @@
       "help": null,
       "id": "sql-ne-null",
       "message": "`{op} NULL` in SQL text is always NULL (a filter drops every row) — use IS NOT NULL."
+    },
+    {
+      "help": "Drop None from the list and add `| col.isNull()` to keep the NULL rows.",
+      "id": "isin-none",
+      "message": "None in isin() never matches a NULL value (the test is NULL, not true) — test .isNull() separately."
+    },
+    {
+      "help": "`~col.isin(\"a\", None)` is NULL for every row; write `~col.isin(\"a\") & col.isNotNull()` (or `| col.isNull()` to keep the NULL rows).",
+      "id": "not-isin-none",
+      "message": "~isin() with None in the list is never true (a filter drops every row) — drop None from the list."
+    },
+    {
+      "help": "NULL in an IN list compares with `=`, which is NULL for every row: drop it and add `OR x IS NULL`.",
+      "id": "sql-in-null",
+      "message": "`IN (.., NULL)` in SQL text never matches a NULL value — use `OR x IS NULL`."
+    },
+    {
+      "help": "`x NOT IN (1, NULL)` is NULL for every row; write `x NOT IN (1) AND x IS NOT NULL` (or `OR x IS NULL`).",
+      "id": "sql-not-in-null",
+      "message": "`NOT IN (.., NULL)` in SQL text is never true (a filter drops every row) — drop NULL from the list."
     }
   ],
   "COR002": [
@@ -483,6 +513,11 @@
       "help": "Combine Column conditions with & (and), | (or) and ~ (not), each comparison in parentheses.",
       "id": "not",
       "message": "'not' on a Column — use ~ (with parentheses); Python cannot convert a Column to bool."
+    },
+    {
+      "help": "Write each comparison in parentheses joined by & (`(1 < col) & (col < 5)`), or use col.between(low, high) when both ends are inclusive.",
+      "id": "chained-comparison",
+      "message": "Chained comparison on a Column — Python joins the comparisons with 'and' and cannot convert a Column to bool."
     }
   ],
   "COR003": [
@@ -497,6 +532,16 @@
       "help": "df = df.<transformation>(...)",
       "id": "discarded",
       "message": "Result of {call} is discarded — DataFrames are immutable; assign it."
+    },
+    {
+      "help": "df = spark.sql(\"SELECT ..\"), then df.write.saveAsTable(\"t\") / display(df); a bare query statement runs nothing.",
+      "id": "discarded-source",
+      "message": "Result of {call} is discarded — it only defines a DataFrame, which nothing uses; assign it or run an action on it."
+    },
+    {
+      "help": "rdd = rdd.<transformation>(...)",
+      "id": "discarded-rdd",
+      "message": "Result of {call} is discarded — RDDs are immutable and lazy; assign it."
     },
     {
       "help": "Finish the chain in the same statement, e.g. df.write.mode(\"overwrite\").saveAsTable(\"t\"), or remove it.",

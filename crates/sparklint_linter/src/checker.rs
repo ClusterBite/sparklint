@@ -105,7 +105,7 @@ impl<'a> Checker<'a> {
                 .clone()
             }),
         };
-        crate::fix_text::FixText::new(&self.source.text, tokens)
+        crate::fix_text::FixText::new(&self.source.text, tokens).with_model(self.model)
     }
 
     pub fn run(mut self) -> Vec<Diagnostic> {
@@ -134,24 +134,6 @@ impl<'a> Checker<'a> {
 
     pub fn is_notebook(&self) -> bool {
         self.model.is_notebook()
-    }
-
-    /// Whether `stmt` is the last top-level statement of its notebook cell. A
-    /// notebook displays the value of an expression statement in that position, so it
-    /// is used, not discarded. Always `false` outside notebooks.
-    pub fn is_cell_final(&self, stmt: &Stmt) -> bool {
-        if self.source.cells.is_empty() {
-            return false;
-        }
-        let body = &self.module.body;
-        let Ok(i) = body.binary_search_by_key(&stmt.start(), |s| s.start()) else {
-            return false;
-        };
-        if body[i].range() != stmt.range() {
-            return false;
-        }
-        let cell = |s: &Stmt| self.source.cell_index_at(s.start());
-        body.get(i + 1).is_none_or(|next| cell(next) != cell(stmt))
     }
 
     /// Source text of a range.

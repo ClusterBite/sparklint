@@ -62,9 +62,7 @@ fn pds005(ch: &mut Checker, range: ruff_text_size::TextRange) {
 
 /// `pandas_on_Spark.compute.ops_on_diff_frames` set to true through the Spark conf.
 fn ops_on_diff_conf(s: &Setting) -> Option<Finding> {
-    s.value
-        .eq_ignore_ascii_case("true")
-        .then(|| finding!(PDS005))
+    s.value.is_true().then(|| finding!(PDS005))
 }
 
 fn is_true(ch: &Checker, e: &Expr) -> bool {

@@ -282,7 +282,12 @@ pub fn write_in_loop(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
     let Some(w) = IoSettings::write(ch, expr) else {
         return;
     };
-    let Some(inner) = ch.model.repeating_loop_at(expr.start()) else {
+    let Some(inner) = ch
+        .model
+        .runs(expr.start())
+        .innermost()
+        .map(|l| ch.model.loop_character(l))
+    else {
         return;
     };
     // `mode("append")`, `mode="append"`, `insertInto` without overwrite,

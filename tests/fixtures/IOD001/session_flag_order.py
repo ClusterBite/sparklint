@@ -19,3 +19,8 @@ spark.sql("SET spark.sql.streaming.schemaInference = true")
 d = spark.readStream.json("/d")  # expect: IOD001[warning] ~"infers its schema"
 spark.conf.unset(KEY)
 e = spark.readStream.json("/e")  # expect: IOD001[error] ~"fails at runtime"
+
+# A quoted SQL SET value keeps its quotes: Spark rejects 'true' for the boolean flag,
+# so the statement fails and the flag stays off.
+spark.sql("SET spark.sql.streaming.schemaInference = 'true'")
+g = spark.readStream.json("/g")  # expect: IOD001[error] ~"fails at runtime"

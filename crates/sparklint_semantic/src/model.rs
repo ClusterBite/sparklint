@@ -110,6 +110,18 @@ pub struct Binding<'a> {
     pub def_scope: Option<ScopeId>,
 }
 
+/// One direct call `f(..)` of a function defined in this file
+/// ([`SemanticModel::calls_of`]).
+#[derive(Debug, Clone)]
+pub struct CallSite {
+    /// The whole call.
+    pub call: TextRange,
+    /// The callee name (`f`).
+    pub name: TextRange,
+    /// Types of the positional arguments, as the walk saw them at the call.
+    pub args: Vec<TypeInfo>,
+}
+
 /// One read of a name.
 #[derive(Debug, Clone)]
 pub struct UseSite {
@@ -197,12 +209,22 @@ impl FunctionSummary {
     }
 }
 
+/// Functions handed to Spark ([`crate::callback`]): how each is called back, by def
+/// scope and by lambda offset.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Callbacks {
+    pub defs: FxHashMap<ScopeId, Vec<crate::callback::Called>>,
+    pub lambdas: FxHashMap<TextSize, Vec<crate::callback::Called>>,
+}
+
 /// Knowledge carried from the first inference pass into the second.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Prior {
     pub func_returns: FxHashMap<ScopeId, TypeInfo>,
     pub class_attrs: FxHashMap<(ScopeId, String), TypeInfo>,
     pub arg_evidence: FxHashMap<ScopeId, Vec<TypeInfo>>,
+    /// How Spark calls back each def / lambda handed to it ([`crate::callback`]).
+    pub callbacks: Callbacks,
     /// Bindings (by target range) with a pandas-only use (`x.iloc`, `x.shape`), and
     /// whether that is their only evidence (no DataFrame-only use): usage evidence
     /// against the DataFrame heuristics (see [`crate::evidence`]).
@@ -231,6 +253,9 @@ pub struct SemanticModel<'a> {
     /// Every `x.partitionBy(..)` call, by range: the calls the window keys fact
     /// ([`crate::facts::PartitionKeys::Call`]) names (see [`crate::transform`]).
     pub(crate) partition_calls: FxHashMap<TextRange, &'a ruff_python_ast::ExprCall>,
+    /// Every direct call of a name some same-file `def` reaches, by the callee
+    /// name's offset (see [`Self::calls_of`]).
+    pub(crate) calls: FxHashMap<TextSize, CallSite>,
     /// Normalised def parameter and return annotations, by annotation range (names and
     /// strings resolved in the scope the def is evaluated in).
     pub(crate) annotations: FxHashMap<TextRange, crate::annotation::Annotation>,
@@ -245,6 +270,7 @@ pub struct SemanticModel<'a> {
     pub(crate) class_attrs: FxHashMap<(ScopeId, String), TypeInfo>,
     pub(crate) class_methods: FxHashMap<(ScopeId, String), ScopeId>,
     pub(crate) arg_evidence: FxHashMap<ScopeId, Vec<TypeInfo>>,
+    pub(crate) callbacks: Callbacks,
     pub(crate) prior: Prior,
     pub(crate) external: &'a dyn SummaryProvider,
     /// `from pyspark.sql.functions import *` seen.
@@ -269,6 +295,7 @@ impl<'a> SemanticModel<'a> {
             loops: Vec::new(),
             loop_nodes: FxHashMap::default(),
             partition_calls: FxHashMap::default(),
+            calls: FxHashMap::default(),
             annotations: FxHashMap::default(),
             item_stores: FxHashSet::default(),
             stores: FxHashMap::default(),
@@ -278,6 +305,7 @@ impl<'a> SemanticModel<'a> {
             class_attrs: FxHashMap::default(),
             class_methods: FxHashMap::default(),
             arg_evidence: FxHashMap::default(),
+            callbacks: Callbacks::default(),
             prior: Prior::default(),
             external,
             star_functions: false,
@@ -369,6 +397,15 @@ impl<'a> SemanticModel<'a> {
             .filter_map(|o| self.uses.get(o))
     }
 
+    /// Where the function bound by `def` (a `FunctionDef` binding) is called in this
+    /// file: every direct call `f(..)` whose name it reaches, in source order, with
+    /// the argument types. Calls through other names (`g = f; g()`), attributes or
+    /// other files are not listed.
+    pub fn calls_of(&self, def: BindingId) -> impl Iterator<Item = &CallSite> {
+        self.binding_uses(def)
+            .filter_map(|u| self.calls.get(&u.range.start()))
+    }
+
     /// The binding created by a `Name` *store* target at `range`.
     pub fn binding_at(&self, target: TextRange) -> Option<BindingId> {
         self.bindings
@@ -411,76 +448,6 @@ impl<'a> SemanticModel<'a> {
                 },
             }
         }
-    }
-
-    /// Loops (within the same function) whose body contains `offset`, outermost first.
-    pub fn loops_at(&self, offset: TextSize) -> Vec<&LoopInfo> {
-        let fs = self.function_scope_at(offset);
-        let mut v: Vec<&LoopInfo> = self
-            .loops
-            .iter()
-            .filter(|l| l.func_scope == fs && l.contains_in_body(offset))
-            .collect();
-        v.sort_by_key(|l| (l.range.start(), std::cmp::Reverse(l.range.end())));
-        v.dedup_by_key(|l| l.range);
-        v
-    }
-
-    /// Loops (within the same function) that repeat the code at `offset`, outermost
-    /// first: [`Self::loops_at`] minus each loop the code leaves right after running
-    /// (a `break` drops that loop, a `return` every loop; retry and first-match
-    /// loops). For rules counting work per iteration.
-    pub fn repeating_loops_at(&self, offset: TextSize) -> Vec<&LoopInfo> {
-        use crate::loop_exit::LoopExit;
-        let mut v = self.loops_at(offset);
-        let mut i = v.len();
-        while i > 0 {
-            i -= 1;
-            match v[i]
-                .once
-                .iter()
-                .find(|(r, _)| r.contains(offset))
-                .map(|(_, e)| *e)
-            {
-                Some(LoopExit::Return) => return Vec::new(),
-                Some(LoopExit::Break) => {
-                    v.remove(i);
-                }
-                None => {}
-            }
-        }
-        v
-    }
-
-    /// Whether the node runs once per iteration of some enclosing loop (same
-    /// function): [`Self::repeating_loops_at`] is non-empty, so a retry or
-    /// first-match loop that leaves right after the node does not count. For loop
-    /// notes and loop severities.
-    pub fn in_repeating_loop<T: Ranged>(&self, node: &T) -> bool {
-        !self.repeating_loops_at(node.start()).is_empty()
-    }
-
-    /// Innermost enclosing loop of the node (same function).
-    pub fn enclosing_loop<T: Ranged>(&self, node: &T) -> Option<&LoopInfo> {
-        self.loops_at(node.start()).into_iter().last()
-    }
-
-    /// Whether the node is lexically inside a loop body of its own function.
-    pub fn in_loop<T: Ranged>(&self, node: &T) -> bool {
-        !self.loops_at(node.start()).is_empty()
-    }
-
-    /// Loop depth at an offset (same function).
-    pub fn loop_depth(&self, offset: TextSize) -> usize {
-        self.loops_at(offset).len()
-    }
-
-    /// Whether `offset` is inside a loop that does not also contain `outer`
-    /// (i.e. code at `offset` runs repeatedly relative to `outer`).
-    pub fn in_loop_not_containing(&self, offset: TextSize, outer: TextSize) -> bool {
-        self.loops_at(offset)
-            .iter()
-            .any(|l| !l.contains_in_body(outer) && !l.range.contains(outer))
     }
 
     pub fn branches(&self) -> &[BranchInfo] {
@@ -564,5 +531,90 @@ impl<'a> SemanticModel<'a> {
                 (!r.is_unknown()).then_some((p, r))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NoSummaries, SemanticOptions, build_model};
+
+    /// `(source, def name, calls_of it as source text, first argument type of each)`.
+    const CALLS: &[(&str, &str, &[&str], &[Ty])] = &[
+        // a plain call, in a loop, in a comprehension, in a lambda
+        (
+            "def f(x):\n    pass\nf(1)\nfor t in ts:\n    f(t)\n[f(t) for t in ts]\ng = lambda: f(2)\n",
+            "f",
+            &["f(1)", "f(t)", "f(t)", "f(2)"],
+            &[Ty::Int, Ty::Unknown, Ty::Unknown, Ty::Int],
+        ),
+        // argument types at the call
+        (
+            "from pyspark.sql import SparkSession\nspark = SparkSession.builder.getOrCreate()\ndef f(df):\n    pass\nf(spark.read.table('t'))\n",
+            "f",
+            &["f(spark.read.table('t'))"],
+            &[Ty::DataFrame],
+        ),
+        // a recursive call is a call site (counting skips it)
+        (
+            "def f(n):\n    f(n - 1)\nf(3)\n",
+            "f",
+            &["f(n - 1)", "f(3)"],
+            &[Ty::Unknown, Ty::Int],
+        ),
+        // not calls of f: another name, an attribute, a rebinding, a mere reference
+        (
+            "def f():\n    pass\ng = f\ng()\nobj.f()\nmap(f, xs)\n",
+            "f",
+            &[],
+            &[],
+        ),
+        ("def f():\n    pass\nf = 1\nf()\n", "f", &[], &[]),
+        // a call either def may reach is a call of both
+        (
+            "if c:\n    def f():\n        pass\nelse:\n    def f():\n        pass\nf()\n",
+            "f",
+            &["f()"],
+            &[],
+        ),
+        // a decorator factory call
+        (
+            "def deco(n):\n    pass\n@deco(3)\ndef h():\n    pass\n",
+            "deco",
+            &["deco(3)"],
+            &[Ty::Int],
+        ),
+    ];
+
+    #[test]
+    fn calls_of() {
+        for (src, def, want, args) in CALLS {
+            let m = ruff_python_parser::parse_module(src)
+                .expect("valid test source")
+                .into_syntax();
+            let model = build_model(
+                &m,
+                TextSize::of(*src),
+                SemanticOptions::default(),
+                &NoSummaries,
+            );
+            let mut got: Vec<&str> = Vec::new();
+            let mut tys: Vec<Ty> = Vec::new();
+            for (i, b) in model.bindings().iter().enumerate() {
+                if b.kind != BindingKind::FunctionDef || b.name != *def {
+                    continue;
+                }
+                for c in model.calls_of(i as BindingId) {
+                    let text = &src[c.call];
+                    assert_eq!(&src[c.name], *def, "name: {src}");
+                    got.push(text);
+                    tys.extend(c.args.first().map(|t| t.ty));
+                }
+                // the first def's calls (both defs reach the same call)
+                break;
+            }
+            assert_eq!(got, *want, "calls: {src}");
+            assert_eq!(tys, *args, "arg types: {src}");
+        }
     }
 }

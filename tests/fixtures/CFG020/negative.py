@@ -35,3 +35,9 @@ spark.sql("ALTER TABLE blobs SET TBLPROPERTIES ('delta.dataSkippingNumIndexedCol
 # A table property written as a session setting configures nothing (no table, no default).
 spark.conf.set("delta.dataSkippingNumIndexedCols", "0")
 spark.conf.set("delta.dataSkippingStatsColumns", "")
+
+# A non-empty column list in the same statement takes precedence over the count.
+spark.sql("ALTER TABLE t SET TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = '0', 'delta.dataSkippingStatsColumns' = 'a,b')")
+spark.sql("ALTER TABLE t SET TBLPROPERTIES ('delta.dataSkippingStatsColumns' = 'ts', 'delta.dataSkippingNumIndexedCols' = '-1')")
+# A session default column list that names columns.
+spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingStatsColumns", "ts,customer_id")

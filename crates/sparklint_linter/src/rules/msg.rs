@@ -15,7 +15,7 @@ use std::fmt::{Display, Write};
 
 use ruff_text_size::TextRange;
 
-use sparklint_source::spark_settings::{self as catalogue, Meaning};
+use sparklint_source::spark_settings::{self as catalogue, Limit, Meaning};
 
 use crate::diagnostic::Diagnostic;
 
@@ -34,32 +34,31 @@ pub struct Msg {
     /// Help template (the `help:` line under the finding).
     pub help: Option<&'static str>,
     /// The setting whose settings-catalogue row fills `{key}` (its name) and
-    /// `{default}` (Spark's default, shown as [`Show`] says) in the message and help,
-    /// also in the spec dump ([`Msg::setting`]).
-    pub setting: Option<(Meaning, Show)>,
+    /// `{default}` (Spark's default, shown the way the row's kind shows every value of
+    /// the setting: `catalogue::default_shown`) in the message and help, also in the
+    /// spec dump ([`Msg::setting`]).
+    pub setting: Option<Meaning>,
+    /// Named values the message states, filled in like the bound setting's
+    /// ([`Msg::shows`]).
+    pub shows: &'static [(&'static str, Shown)],
 }
 
-/// How a bound setting's default value is shown in a message.
+/// A value a message states by name: a threshold the rule compares with, or the
+/// default of a setting other than the bound one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Show {
-    /// As Spark writes it (`10000`, `1g`, `200`).
-    Text,
-    /// A size, exactly (`128 MB`).
-    Bytes,
-    /// A duration in seconds (`300 s`).
-    Seconds,
+pub enum Shown {
+    /// A threshold, shown in its kind's unit ([`Limit::shown`]).
+    Limit(Limit),
+    /// Spark's default of a setting ([`catalogue::default_shown`]).
+    Default(Meaning),
 }
 
-impl Show {
-    /// Spark's default of `m` (the catalogue's) as this shows it.
-    pub fn default_of(self, m: Meaning) -> Option<String> {
-        use sparklint_source::spark_conf::{TimeUnit, bytes, time_as};
-        let d = catalogue::default_of(m)?;
-        Some(match self {
-            Show::Text => d.to_string(),
-            Show::Bytes => super::conf::human_bytes(i128::from(bytes(d)?)),
-            Show::Seconds => format!("{} s", time_as(d, TimeUnit::Seconds)?),
-        })
+impl Shown {
+    fn text(self) -> Option<String> {
+        match self {
+            Shown::Limit(l) => Some(l.shown()),
+            Shown::Default(m) => catalogue::default_shown(m),
+        }
     }
 }
 
@@ -71,6 +70,7 @@ impl Msg {
             text,
             help: None,
             setting: None,
+            shows: &[],
         }
     }
 
@@ -82,23 +82,31 @@ impl Msg {
     /// Fill `{key}` and `{default}` from setting `m`'s catalogue row (unless the
     /// report passes them itself): the key name and default are written once, in the
     /// catalogue, and the docs show them filled in.
-    pub const fn setting(mut self, m: Meaning, show: Show) -> Self {
-        self.setting = Some((m, show));
+    pub const fn setting(mut self, m: Meaning) -> Self {
+        self.setting = Some(m);
         self
     }
 
-    /// The values the bound setting fills in.
+    /// Fill the placeholders named in `shows` with their values (unless the report
+    /// passes them itself): a threshold is named once, where the rule compares with it,
+    /// and the message and docs state the same number.
+    pub const fn shows(mut self, shows: &'static [(&'static str, Shown)]) -> Self {
+        self.shows = shows;
+        self
+    }
+
+    /// The values the bound setting and the named values fill in.
     fn fills(&self) -> Vec<(&'static str, String)> {
-        let Some((m, show)) = self.setting else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
-        if let Some(k) = catalogue::name_of(m) {
-            out.push(("key", k.to_string()));
+        if let Some(m) = self.setting {
+            if let Some(k) = catalogue::name_of(m) {
+                out.push(("key", k.to_string()));
+            }
+            if let Some(d) = catalogue::default_shown(m) {
+                out.push(("default", d));
+            }
         }
-        if let Some(d) = show.default_of(m) {
-            out.push(("default", d));
-        }
+        out.extend(self.shows.iter().filter_map(|(n, v)| Some((*n, v.text()?))));
         out
     }
 
@@ -371,7 +379,7 @@ mod tests {
     fn setting_fills_key_and_default() {
         const S: Msg = Msg::new("X", "x", "{key}={n} (default {default}), {{lit}}.")
             .help("Keep {default}.")
-            .setting(Meaning::ShufflePartitions, Show::Text);
+            .setting(Meaning::ShufflePartitions);
         let d = crate::msg!(S, TextRange::default(), n = 8);
         assert_eq!(
             d.message,
@@ -391,18 +399,24 @@ mod tests {
         // An argument the report passes wins over the row.
         let d = crate::msg!(S, TextRange::default(), n = 8, key = "k");
         assert!(d.message.starts_with("k=8"));
-        assert_eq!(
-            Show::Bytes
-                .default_of(Meaning::MaxPartitionBytes)
-                .as_deref(),
-            Some("128 MB")
-        );
-        assert_eq!(
-            Show::Seconds
-                .default_of(Meaning::BroadcastTimeout)
-                .as_deref(),
-            Some("300 s")
-        );
+        // `{default}` is shown the way the setting's kind shows its values.
+        const T: Msg =
+            Msg::new("X", "x", "{key} (default {default})").setting(Meaning::BroadcastTimeout);
+        assert_eq!(T.template(), "spark.sql.broadcastTimeout (default 5 min)");
+    }
+
+    #[test]
+    fn shows_fill_named_values() {
+        const S: Msg = Msg::new("X", "x", "{key} = {size} is below {min_size}.")
+            .help("Use {min_size} ({scan_default}) or more.")
+            .shows(&[
+                ("min_size", Shown::Limit(Limit::bytes(16 << 20))),
+                ("scan_default", Shown::Default(Meaning::MaxPartitionBytes)),
+            ]);
+        let d = crate::msg!(S, TextRange::default(), key = "k", size = "1 MB");
+        assert_eq!(d.message, "k = 1 MB is below 16 MB.");
+        assert_eq!(d.help.as_deref(), Some("Use 16 MB (128 MB) or more."));
+        assert_eq!(S.template(), "{key} = {size} is below 16 MB.");
     }
 
     #[test]

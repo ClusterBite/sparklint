@@ -3,11 +3,12 @@
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, CmpOp, Expr, ExprContext, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
-use sparklint_semantic::call_run::{Recv, Returns, RunKind, run_of_ty};
+use sparklint_semantic::call_run::{Recv, Returns, RunKind};
+use sparklint_semantic::dropped::{Lost, result_action};
 use sparklint_semantic::evidence::reports_on;
 use sparklint_semantic::handle::Kind;
 use sparklint_semantic::pulled::PathStep;
-use sparklint_semantic::{BindingKind, Const, SparkCall, Ty};
+use sparklint_semantic::{BindingKind, Const, Ty};
 
 use super::CountVar;
 use super::Rule;
@@ -18,6 +19,7 @@ use super::truth_use::TruthUse;
 use crate::checker::{Checker, Node};
 use crate::diagnostic::{Edit, Fix, Severity};
 use crate::msg;
+use crate::rewrites;
 
 /// ACT001/002/004/006/007/010/015 (see [`super::Rule`]).
 pub const RULES: &[Rule] = &[
@@ -74,11 +76,11 @@ fn act006_expr(ch: &mut Checker, expr: &Expr) {
 }
 
 fn act007_stmt(ch: &mut Checker, stmt: &Stmt) {
-    // `df.head()` as the last statement of a notebook cell is displayed, not discarded.
-    if let Stmt::Expr(e) = stmt
-        && !ch.is_cell_final(stmt)
-    {
-        discarded_action(ch, &e.value);
+    // A value the notebook displays (cell-final) is used, not discarded.
+    for d in ch.discarded(stmt) {
+        if !d.displayed() {
+            discarded_action(ch, d.value);
+        }
     }
 }
 
@@ -373,32 +375,33 @@ fn compare_emptiness(ch: &Checker, cmp: &ast::ExprCompare, subject: TextRange) -
     }
 }
 
-fn is_empty_fix(ch: &Checker, recv: &Expr, empty: bool, range: TextRange) -> Fix {
+/// `recv` is the count's receiver, written at the site: the rewrite is direct.
+fn is_empty_fix(ch: &Checker, recv: &Expr, empty: bool, range: TextRange) -> Option<Fix> {
     let r = paren_src(ch, recv);
-    let modern = ch.settings.spark_version >= (3, 3);
-    if modern {
-        let mut text = if empty {
-            format!("{r}.isEmpty()")
-        } else {
-            format!("not {r}.isEmpty()")
-        };
-        if !empty && crate::fix_text::not_needs_parens(ch.parent()) {
-            text = format!("({text})");
-        }
-        Fix::safe(
-            format!("Replace with `{text}`"),
-            vec![Edit::replace(range, text)],
-        )
+    let mut text = if empty {
+        format!("{r}.isEmpty()")
     } else {
-        let text = if empty {
-            format!("len({r}.take(1)) == 0")
-        } else {
-            format!("len({r}.take(1)) > 0")
-        };
-        Fix::unsafe_(
-            format!("Replace with `{text}`"),
-            vec![Edit::replace(range, text)],
-        )
+        format!("not {r}.isEmpty()")
+    };
+    if !empty && crate::fix_text::not_needs_parens(ch.parent()) {
+        text = format!("({text})");
+    }
+    rewrites::FRAME_IS_EMPTY
+        .fix(ch, range, text, true)
+        .or_else(|| {
+            let text = if empty {
+                format!("len({r}.take(1)) == 0")
+            } else {
+                format!("len({r}.take(1)) > 0")
+            };
+            rewrites::FRAME_TAKE_ONE.fix(ch, range, text, true)
+        })
+}
+
+fn with_fix(d: crate::Diagnostic, fix: Option<Fix>) -> crate::Diagnostic {
+    match fix {
+        Some(f) => d.with_fix(f),
+        None => d,
     }
 }
 
@@ -420,7 +423,7 @@ pub fn count_compare(ch: &mut Checker, c: &ast::ExprCompare, expr: &Expr) {
         };
         let fix = is_empty_fix(ch, recv, empty, expr.range());
         let d = emptiness_finding(ch, recv, expr.range());
-        ch.report(d.with_fix(fix));
+        ch.report(with_fix(d, fix));
         return;
     }
 }
@@ -434,7 +437,7 @@ pub fn not_count(ch: &mut Checker, u: &ast::ExprUnaryOp, expr: &Expr) {
     };
     let fix = is_empty_fix(ch, recv, true, expr.range());
     let d = emptiness_finding(ch, recv, expr.range());
-    ch.report(d.with_fix(fix));
+    ch.report(with_fix(d, fix));
 }
 
 pub fn count_in_bool_context(ch: &mut Checker, expr: &Expr) {
@@ -455,7 +458,7 @@ pub fn count_in_bool_context(ch: &mut Checker, expr: &Expr) {
         return;
     }
     let fix = is_empty_fix(ch, recv, false, expr.range());
-    ch.report(d.with_fix(fix));
+    ch.report(with_fix(d, fix));
 }
 
 pub fn rdd_is_empty(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
@@ -475,18 +478,10 @@ pub fn rdd_is_empty(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
         return;
     }
     let frame = under.first().frame;
-    let base = paren_src(ch, frame);
     let (call, receiver) = (describe::call(ch, expr), describe::receiver(ch, frame));
-    let text = format!("{base}.isEmpty()");
-    let mut d = msg!(ACT006_RDD, expr.range(), call, receiver);
-    // The fix rewrites only this expression: not once a name or branch was crossed.
-    if ch.settings.spark_version >= (3, 3) && !under.held() {
-        d = d.with_fix(Fix::safe(
-            format!("Replace with `{text}`"),
-            vec![Edit::replace(expr.range(), text)],
-        ));
-    }
-    ch.report(d);
+    let d = msg!(ACT006_RDD, expr.range(), call, receiver);
+    let fix = rewrites::rdd_is_empty_fix(ch, recv, expr.range());
+    ch.report(with_fix(d, fix));
 }
 
 // ------------------------------------------------------------------ ACT006/ACT007 T2
@@ -598,37 +593,18 @@ const ACT007_DISCARDED: Msg = Msg::new(
 )
 .help("Remove the call; use df.observe() or the write's Delta history for row counts.");
 
-/// An action whose result is the point of the call: a job or a driver pull returning a
-/// value or rows (`count`, `isEmpty`, `collect`, `first`, …; not `foreach`).
-fn result_action(sc: &SparkCall) -> bool {
-    run_of_ty(sc.class(), sc.method).is_some_and(|r| {
-        matches!(r.kind, RunKind::Job | RunKind::DriverPull) && r.returns != Returns::Nothing
-    })
-}
-
+/// A value thrown away by a statement ([`Checker::discarded`]): reported when it is a
+/// lost job ([`Lost::Job`]) that fills no `Observation`.
 pub fn discarded_action(ch: &mut Checker, value: &Expr) {
-    let Some(sc) = ch.model.spark_call(value).filter(result_action) else {
+    if ch.model.dropped(value) != Lost::Job {
+        return;
+    }
+    let Some(sc) = ch.model.spark_call(value) else {
         return;
     };
-    let (recv, m) = (sc.receiver, sc.method);
-    if (m == "count" && !sc.has_no_args()) || !sc.is_dataframe() || sc.size().cheap_action() {
-        return;
-    }
-    // `df.cache().count()` / `df.persist(..).count()` (or `count()` after a `df.cache()`
-    // statement) is the eager-cache idiom: the job fills the cache that later actions read,
-    // so its work is not lost with the discarded number.
-    if m == "count" && sc.receiver_ty.facts.cached {
-        return;
-    }
-    // `try: df.count() except ...:` / `with pytest.raises(..):` forces evaluation to
-    // probe for errors (missing table, no grant, bad argument): the action is run for
-    // its exception (or warning), not its result.
-    if ch.run_at(value.range()).is_probe() {
-        return;
-    }
     // The action that fills a `df.observe(obs, ..)` Observation is the point of the
     // observe pattern (the rule's own advice), not discarded work.
-    if fills_observation(ch, value, recv) {
+    if fills_observation(ch, value, sc.receiver) {
         return;
     }
     let call = describe::call(ch, value);
@@ -866,7 +842,7 @@ pub fn approx_quantile_exact(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     if ch.model.constant(err).and_then(Const::as_num) != Some(0.0) {
         return;
     }
-    let m = if ch.model.in_repeating_loop(expr) {
+    let m = if ch.model.runs(expr.start()).repeats() {
         &ACT015_LOOP
     } else {
         &ACT015

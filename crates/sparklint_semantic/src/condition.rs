@@ -8,8 +8,11 @@
 //! - `a & b`, a list / tuple of conditions and SQL `AND` are [`Shape::And`] (nested
 //!   ANDs flattened, so [`Cond::conjuncts`] are the operands Spark sees);
 //!   `a | b` / SQL `OR` are [`Shape::Or`], `~a` / SQL `NOT` [`Shape::Not`];
-//! - comparisons are [`Shape::Cmp`] (`a.eqNullSafe(b)` = `<=>`); a chained
-//!   comparison `a == b == c` is read as Python reads it, `(a == b) & (b == c)`;
+//! - comparisons are [`Shape::Cmp`] (`a.eqNullSafe(b)` = `<=>`), their links read
+//!   by [`crate::comparison`]; a chained comparison that runs (`1 < 2 < c`) is
+//!   Python's `(1 < 2) and (2 < c)`, ANDed links; one that raises when Python runs
+//!   it (`a == b == c` over Columns, [`crate::comparison::Comparison::raises`])
+//!   never reaches Spark and is [`Shape::Unknown`];
 //! - `F.expr("..")` text is read by the SQL condition tree and converted into the
 //!   same nodes ([`Sides::Sql`]); unreadable text is [`Shape::Unknown`];
 //! - a Column variable in a condition position (`cond`, `~cond`, `key & cond`) is
@@ -39,9 +42,10 @@ pub struct Cond<'e> {
     /// The expression the node was read from (nodes read from `F.expr` text: the
     /// `F.expr(..)` call; `None` for bare SQL text, [`crate::SqlText::cond`]).
     pub expr: Option<&'e Expr>,
-    /// The node is a Column for certain (its own type; SQL nodes always are). A
-    /// node that is not is read as [`Shape::Unknown`] by the join queries.
-    pub certain: bool,
+    /// The node is a Column (the Column policy of [`crate::column_bool`]; SQL nodes
+    /// always are). A node that is not is read as [`Shape::Unknown`] by the join
+    /// queries.
+    pub column: bool,
     pub shape: Shape<'e>,
 }
 
@@ -78,6 +82,10 @@ pub struct Cmp<'e> {
     /// Which side is a literal (`'eu'`, `-1`, `F.lit(..)`, `NULL`).
     pub left_literal: bool,
     pub right_literal: bool,
+    /// Which side is a NULL value ([`crate::null_value`]: `None`, `F.lit(None)`,
+    /// SQL `NULL`).
+    pub left_null: bool,
+    pub right_null: bool,
     /// A SQL comparison with an empty side (`= b` in broken text).
     pub missing_side: bool,
     /// A Python side calls something that is no Spark function or method (a user
@@ -182,10 +190,10 @@ impl Cmp<'_> {
 }
 
 impl<'e> Cond<'e> {
-    pub(crate) fn new(expr: Option<&'e Expr>, certain: bool, shape: Shape<'e>) -> Self {
+    pub(crate) fn new(expr: Option<&'e Expr>, column: bool, shape: Shape<'e>) -> Self {
         Cond {
             expr,
-            certain,
+            column,
             shape,
         }
     }
@@ -209,7 +217,7 @@ impl<'e> Cond<'e> {
     }
 
     /// Every comparison (through AND / OR / NOT, also below nodes that are not
-    /// certain Columns).
+    /// Columns).
     pub fn comparisons(&self) -> Vec<&Cmp<'e>> {
         let mut out = Vec::new();
         self.walk(&mut |n| {
@@ -221,13 +229,13 @@ impl<'e> Cond<'e> {
     }
 
     /// Some node cannot be read: an opaque call, an unread variable, a node that is
-    /// not a certain Column.
+    /// not a Column.
     pub fn has_unknown(&self) -> bool {
         let mut found = false;
         self.walk(&mut |n| {
             found |= matches!(n.shape, Shape::Opaque | Shape::Unknown)
                 || matches!(&n.shape, Shape::Cmp(c) if c.opaque && !c.key_equality())
-                || (!n.certain && !matches!(n.shape, Shape::And(_)));
+                || (!n.column && !matches!(n.shape, Shape::And(_)));
         });
         found
     }
@@ -241,7 +249,7 @@ impl<'e> Cond<'e> {
         self.conjuncts()
             .iter()
             .filter_map(|x| match &x.shape {
-                Shape::Cmp(c) if x.certain && c.key_equality() => Some(c),
+                Shape::Cmp(c) if x.column && c.key_equality() => Some(c),
                 _ => None,
             })
             .collect()
@@ -265,7 +273,7 @@ impl<'e> Cond<'e> {
 
     /// How this node, read as one conjunct, constrains the join keys.
     pub fn conjunct(&self) -> Conjunct {
-        if !self.certain && !matches!(self.shape, Shape::And(_)) {
+        if !self.column && !matches!(self.shape, Shape::And(_)) {
             return Conjunct::Unknown;
         }
         match &self.shape {
@@ -387,27 +395,32 @@ impl<'a> SemanticModel<'a> {
                 if and {
                     Cond::new(Some(e), true, Shape::And(xs))
                 } else {
-                    Cond::new(Some(e), self.certain_column(e), Shape::Or(xs))
+                    Cond::new(Some(e), self.column_operand(e), Shape::Or(xs))
                 }
             }
             Expr::UnaryOp(u) if u.op == ast::UnaryOp::Invert => Cond::new(
                 Some(e),
-                self.certain_column(e),
+                self.column_operand(e),
                 Shape::Not(Box::new(self.read_cond(&u.operand, h))),
             ),
             Expr::Compare(c) => {
-                let certain = self.certain_column(e);
-                let operands: Vec<&'e Expr> = c.operands.iter().collect();
+                let column = self.column_operand(e);
+                let cmp = self.comparison(c);
+                if cmp.raises() {
+                    return Cond::new(Some(e), column, Shape::Unknown);
+                }
                 let mut pairs: Vec<Cond<'e>> = Vec::new();
-                for (op, lr) in c.ops.iter().zip(operands.windows(2)) {
-                    let (left, right) = (lr[0], lr[1]);
+                for link in cmp.links {
+                    let (left, right) = (link.left, link.right);
                     pairs.push(Cond::new(
                         Some(e),
-                        certain,
+                        column,
                         Shape::Cmp(Cmp {
-                            op: py_op(*op),
+                            op: py_op(link.op),
                             left_literal: self.literalish(left),
                             right_literal: self.literalish(right),
+                            left_null: self.is_null(left),
+                            right_null: self.is_null(right),
                             missing_side: false,
                             opaque: self.opaque_call(left, h) || self.opaque_call(right, h),
                             sides: Sides::Py(left, right),
@@ -431,11 +444,13 @@ impl<'a> SemanticModel<'a> {
                 let arg = &c.arguments.args[0];
                 Cond::new(
                     Some(e),
-                    self.certain_column(e),
+                    self.column_operand(e),
                     Shape::Cmp(Cmp {
                         op: Op::NullSafeEq,
                         left_literal: self.literalish(&a.value),
                         right_literal: self.literalish(arg),
+                        left_null: self.is_null(&a.value),
+                        right_null: self.is_null(arg),
                         missing_side: false,
                         opaque: self.opaque_call(&a.value, h) || self.opaque_call(arg, h),
                         sides: Sides::Py(&a.value, arg),
@@ -448,25 +463,19 @@ impl<'a> SemanticModel<'a> {
                 } else {
                     Shape::Pred
                 };
-                Cond::new(Some(e), self.certain_column(e), shape)
+                Cond::new(Some(e), self.column_operand(e), shape)
             }
         }
     }
 
-    fn certain_column(&self, e: &Expr) -> bool {
-        let t = self.ty_of(e);
-        t.is_column() && t.is_certain()
-    }
-
-    /// A literal comparison side: `'eu'`, `1`, `-1`, `True`, `None`, `F.lit(..)`.
+    /// A literal comparison side: `'eu'`, `1`, `-1`, `True`, `F.lit(..)`, a NULL
+    /// value ([`SemanticModel::is_null`]: `None`, a name holding `F.lit(None)`).
     fn literalish(&self, e: &Expr) -> bool {
         matches!(
             e,
-            Expr::StringLiteral(_)
-                | Expr::NumberLiteral(_)
-                | Expr::BooleanLiteral(_)
-                | Expr::NoneLiteral(_)
+            Expr::StringLiteral(_) | Expr::NumberLiteral(_) | Expr::BooleanLiteral(_)
         ) || matches!(e, Expr::Call(c) if self.is_spark_function(&c.func, "lit"))
+            || self.is_null(e)
             || matches!(e, Expr::UnaryOp(u) if matches!(&*u.operand, Expr::NumberLiteral(_)))
     }
 
@@ -525,7 +534,7 @@ impl<'a> SemanticModel<'a> {
 fn push_flat<'e>(xs: &mut Vec<Cond<'e>>, c: Cond<'e>, and: bool) {
     match c.shape {
         Shape::And(ys) if and => xs.extend(ys),
-        Shape::Or(ys) if !and && c.certain => xs.extend(ys),
+        Shape::Or(ys) if !and && c.column => xs.extend(ys),
         shape => xs.push(Cond { shape, ..c }),
     }
 }
@@ -586,7 +595,7 @@ mod tests {
     }
 
     /// The tree as text: `and(..)`, `or(..)`, `not(..)`, comparisons by operator
-    /// (`k==` = key equality), leaves by kind; `u:` = not a certain Column.
+    /// (`k==` = key equality), leaves by kind; `u:` = not a Column.
     fn render(c: &Cond) -> String {
         let list = |xs: &[Cond]| xs.iter().map(render).collect::<Vec<_>>().join(", ");
         let s = match &c.shape {
@@ -619,7 +628,7 @@ mod tests {
             Shape::Opaque => "opaque".into(),
             Shape::Unknown => "?".into(),
         };
-        if c.certain { s } else { format!("u:{s}") }
+        if c.column { s } else { format!("u:{s}") }
     }
 
     #[test]
@@ -664,8 +673,8 @@ mod tests {
             ("helper(a.x, b.x) == b.k", "k==", Equi, &[E]),
             ("udf_col == F.lit(True)", "==", Unknown, &[U]),
             ("(udf_col == F.lit(True)) & (a.ts > b.lo)", "and(==, <>)", Unknown, &[U, X]),
-            // Chained comparisons are Python's `(a == b) and (b == c)`.
-            ("a.k == b.k == b.j", "and(k==, k==)", Equi, &[E, E]),
+            // A chained comparison over Columns raises before Spark sees it.
+            ("a.k == b.k == b.j", "?", Unknown, &[U]),
             // F.expr text is read by the SQL tree.
             ("F.expr(\"a.k = b.k AND a.ts > b.lo\")", "and(ksql==, sql<>)", Equi, &[E, X]),
             ("F.expr(\"a.k = b.k OR a.x < b.y\")", "or(ksql==, sql<>)", NonEqui, &[O]),

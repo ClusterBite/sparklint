@@ -9,5 +9,5 @@ spark.sql("SET spark.sql.codegen.wholeStage = 'true'")
 spark.sql("SET spark.sql.codegen.wholeStage = 'false'")
 
 # A backquoted value is unquoted, so this one does set the key back.
-spark.conf.set("spark.sql.parquet.enableVectorizedReader", "false")  # expect: CFG014[info] ~"Set back"
+spark.conf.set("spark.sql.parquet.enableVectorizedReader", "false")  # expect: CFG014[info] later~"Set back"
 spark.sql("SET spark.sql.parquet.enableVectorizedReader = `true`")

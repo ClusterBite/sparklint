@@ -19,7 +19,8 @@
 
 use ruff_python_ast::{self as ast, Expr};
 use sparklint_semantic::annotation::Annotation;
-use sparklint_semantic::{BindingId, Hops, Ty, call_arg};
+use sparklint_semantic::callback::{self, Makes};
+use sparklint_semantic::{BindingId, Hops, call_arg};
 
 use crate::checker::Checker;
 
@@ -114,12 +115,12 @@ pub(crate) fn is_udf_factory(ch: &Checker, func: &Expr) -> bool {
             && ch.model.use_site(n).is_some_and(|u| u.reaching.is_empty()))
 }
 
-/// `pyspark.sql.functions.pandas_udf`.
+/// `pyspark.sql.functions.pandas_udf` (the callback row that makes a pandas UDF).
 pub(crate) fn is_pandas_udf(ch: &Checker, e: &Expr) -> bool {
-    matches!(
-        ch.model.qualified_name(e).as_deref(),
-        Some("pyspark.sql.functions.pandas_udf")
-    )
+    ch.model
+        .qualified_name(e)
+        .and_then(|q| callback::function(&q))
+        .is_some_and(|r| r.makes == Makes::PandasUdf)
 }
 
 /// The functions `arg` may be: an inline lambda, or a name followed through every reaching
@@ -166,20 +167,24 @@ pub(crate) fn udf_target<'a: 't, 't>(
     expr: &'t Expr,
 ) -> Option<UdfTarget<'a, 't>> {
     let Expr::Call(c) = expr else { return None };
-    let (shape, factory, index) = if is_udf_factory(ch, &c.func) {
-        (Shape::Factory, Factory::Udf, 0)
-    } else if is_pandas_udf(ch, &c.func) {
-        (Shape::Factory, Factory::PandasUdf, 0)
-    } else if ch
-        .model
-        .spark_call_named(expr, &["register"])
-        .is_some_and(|sc| sc.class() == Ty::UdfRegistration)
-    {
-        (Shape::Register, Factory::Udf, 1)
+    // The factory / register rows of the callback table say which argument is the
+    // function; an unbound `udf` under heuristics takes the `udf` row.
+    let row = if is_udf_factory(ch, &c.func) {
+        callback::function("pyspark.sql.functions.udf")?
     } else {
-        return None;
+        ch.model.callback(expr)?.row
     };
-    let arg = call_arg(c, index, "f");
+    let factory = match row.makes {
+        Makes::Udf => Factory::Udf,
+        Makes::PandasUdf => Factory::PandasUdf,
+        Makes::Call => return None,
+    };
+    let shape = match row.at {
+        callback::At::Method(..) => Shape::Register,
+        _ => Shape::Factory,
+    };
+    let (index, kw) = row.slot;
+    let arg = call_arg(c, index, kw);
     let keyword = arg.is_some_and(|a| {
         c.arguments
             .keywords

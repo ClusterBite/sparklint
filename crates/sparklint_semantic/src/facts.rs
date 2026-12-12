@@ -17,9 +17,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use ruff_text_size::TextRange;
-#[cfg(test)]
-use ruff_text_size::TextSize;
+use ruff_text_size::{TextRange, TextSize};
 
 use crate::types::Ty;
 
@@ -90,7 +88,12 @@ pub enum Step {
     Keep,
     /// A `select(..)` whose arguments say which columns it picks.
     Project(Columns),
-    /// Any other DataFrame -> DataFrame step (`withColumn`, `select`, a property, ...).
+    /// A step that adds, drops or renames the columns its constant-string arguments
+    /// name (`withColumn("fold", ..)`, `drop("t")`, `toDF("a", "b")`,
+    /// `withColumnRenamed("a", "b")`): the hash of the method and those names
+    /// ([`crate::transform::Transform::derived_shape`]).
+    Derive(u64),
+    /// Any other DataFrame -> DataFrame step (`withColumns`, `select`, a property, ...).
     Other,
     // ---- RDD -> RDD
     /// The second item of each pair: `rdd.values()`, `rdd.map(lambda kv: kv[1])`.
@@ -117,11 +120,24 @@ impl Step {
 
 // ------------------------------------------------------------------- columns
 
+/// The latest source position an identity rests on (a binding, the expression that
+/// made a frame): `None` for one that rests on nothing but constants. An identity
+/// whose anchor lies inside a comprehension may be another frame in each iteration.
+pub type Anchor = Option<TextSize>;
+
+/// The latest start of `ranges`.
+fn latest(ranges: &[TextRange]) -> Anchor {
+    ranges.iter().map(|r| r.start()).max()
+}
+
 /// The identity of an ordered column list: the names of a literal list
 /// (`select("a", "b")`, `select(["a", "b"])`), or the variable holding the list
 /// (`select(cols)`: the name and the bindings that reach it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ColumnList(u64);
+pub struct ColumnList {
+    id: u64,
+    at: Anchor,
+}
 
 impl ColumnList {
     /// A literal list of column names, in order.
@@ -131,7 +147,10 @@ impl ColumnList {
         for n in names {
             n.hash(&mut h);
         }
-        Self(h.finish())
+        Self {
+            id: h.finish(),
+            at: None,
+        }
     }
 
     /// The list a name holds, identified by the name and the bindings reaching it.
@@ -140,7 +159,10 @@ impl ColumnList {
         1u8.hash(&mut h);
         name.hash(&mut h);
         bindings.hash(&mut h);
-        Self(h.finish())
+        Self {
+            id: h.finish(),
+            at: latest(bindings),
+        }
     }
 }
 
@@ -150,10 +172,16 @@ impl ColumnList {
 pub enum Origin {
     /// The value of this expression (a read, a call, an aggregate, ...).
     Expr(TextRange),
+    /// The frame a step made here from a known frame (an aggregate, a join, a
+    /// `withColumns`, ..): anchored at the latest of its receiver's anchor and the
+    /// bindings its arguments read, so a step that reads nothing made per iteration of
+    /// a comprehension makes the same columns in each.
+    Made { range: TextRange, at: Anchor },
     /// The value of a name reached by these bindings (a parameter, a loop variable, a
     /// name bound on several paths), or of an attribute chain with no calls
-    /// (`self.df`, by its dotted text): a hash.
-    Name(u64),
+    /// (`self.df`, by its dotted text): a hash, anchored at the latest binding (of the
+    /// chain's first name).
+    Name { id: u64, at: Anchor },
 }
 
 impl Origin {
@@ -163,17 +191,31 @@ impl Origin {
         0u8.hash(&mut h);
         name.hash(&mut h);
         bindings.hash(&mut h);
-        Origin::Name(h.finish())
+        Origin::Name {
+            id: h.finish(),
+            at: latest(bindings),
+        }
     }
 
-    /// An attribute chain with no calls, by its dotted text (`self.df`).
-    pub fn path<'s>(parts: impl IntoIterator<Item = &'s str>) -> Self {
+    /// An attribute chain with no calls, by its dotted text (`self.df`); `root` = the
+    /// bindings reaching its first name.
+    pub fn path<'s>(parts: impl IntoIterator<Item = &'s str>, root: &[TextRange]) -> Self {
         let mut h = std::hash::DefaultHasher::new();
         1u8.hash(&mut h);
         for p in parts {
             p.hash(&mut h);
         }
-        Origin::Name(h.finish())
+        Origin::Name {
+            id: h.finish(),
+            at: latest(root),
+        }
+    }
+
+    fn anchor(self) -> Anchor {
+        match self {
+            Origin::Expr(r) => Some(r.start()),
+            Origin::Made { at, .. } | Origin::Name { at, .. } => at,
+        }
     }
 }
 
@@ -188,12 +230,52 @@ pub enum Columns {
     Known(ColumnList),
     /// The same columns, in the same order, as the frame at this origin.
     SameAs(Origin),
+    /// The columns of a frame with a known shape after a [`Step::Derive`]: the same
+    /// shape changed the same way names the same columns in the same order.
+    Derived(Derived),
+}
+
+/// The identity of a derived shape: a hash of the receiver's [`Columns`] and the step
+/// ([`Step::Derive`]), anchored where the receiver's identity is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Derived {
+    id: u64,
+    at: Anchor,
 }
 
 impl Columns {
     /// Both sides have the same columns in the same order (neither unknown).
     pub fn agrees(self, other: Columns) -> bool {
         self != Columns::Unknown && self == other
+    }
+
+    /// The identity rests on something inside `r` (a binding there, a frame made
+    /// there) or is unknown: evaluated once per iteration of a comprehension spanning
+    /// `r`, it need not name the same columns each time.
+    pub fn rests_within(self, r: TextRange) -> bool {
+        self.anchor()
+            .is_none_or(|at| at.is_some_and(|a| r.contains(a)))
+    }
+
+    /// Where the identity is anchored; `None` when it is unknown.
+    pub(crate) fn anchor(self) -> Option<Anchor> {
+        match self {
+            Columns::Unknown => None,
+            Columns::Known(l) => Some(l.at),
+            Columns::SameAs(o) => Some(o.anchor()),
+            Columns::Derived(d) => Some(d.at),
+        }
+    }
+
+    /// The columns after a [`Step::Derive`] with this `shape`: unknown when these are.
+    fn derive(self, shape: u64) -> Columns {
+        let Some(at) = self.anchor() else {
+            return Columns::Unknown;
+        };
+        let mut h = std::hash::DefaultHasher::new();
+        self.hash(&mut h);
+        shape.hash(&mut h);
+        Columns::Derived(Derived { id: h.finish(), at })
     }
 }
 
@@ -501,7 +583,9 @@ impl Fact for FreshBuilder {
 /// Merge: equal on both paths, else unknown. Step: rows-only steps (`limit`, filters,
 /// de-duplication, caches, sorts, repartitions, `alias`, `hint`, a union, a semi / anti
 /// join: [`Step::Keep`] and the column-keeping [`Step::Combine`]) keep it, a `select` of a
-/// readable list sets it ([`Step::Project`]), any other step forgets it.
+/// readable list sets it ([`Step::Project`]), a step that changes the columns its
+/// constant arguments name derives a shape from it ([`Step::Derive`]), any other step
+/// forgets it.
 pub struct FrameColumns;
 impl Fact for FrameColumns {
     type Value = Columns;
@@ -521,6 +605,7 @@ impl Fact for FrameColumns {
                 }
             }
             Step::Project(c) => *c,
+            Step::Derive(shape) => v.derive(*shape),
             Step::Aggregate | Step::Describe | Step::Other | Step::Values => Columns::Unknown,
             Step::PartitionBy { .. } | Step::OrderBy | Step::Frame { .. } => v,
         }
@@ -1132,11 +1217,23 @@ mod tests {
         ] {
             assert_eq!(FrameColumns::step(x, &step), want, "{step:?}");
         }
+        // A derived shape: the same step on the same shape agrees, nothing else does.
+        let derive = |v, k| FrameColumns::step(v, &Step::Derive(k));
+        assert!(derive(x, 1).agrees(derive(x, 1)));
+        assert!(!derive(x, 1).agrees(derive(x, 2)) && !derive(x, 1).agrees(derive(list, 1)));
+        assert!(!derive(x, 1).agrees(x));
+        assert_eq!(derive(Unknown, 1), Unknown);
         assert_eq!(ColumnList::names(["a", "b"]), ColumnList::names(["a", "b"]));
         assert_ne!(ColumnList::names(["a", "b"]), ColumnList::names(["b", "a"]));
         assert_ne!(ColumnList::names(["a"]), ColumnList::variable("a", &[]));
         let r = [TextRange::default()];
-        assert_ne!(Origin::bindings("a", &r), Origin::path(["a"]));
+        assert_ne!(Origin::bindings("a", &r), Origin::path(["a"], &r));
+        let inner = TextRange::new(TextSize::new(5), TextSize::new(9));
+        let at = |n: u32| [TextRange::at(TextSize::new(n), TextSize::new(1))];
+        assert!(SameAs(Origin::bindings("a", &at(6))).rests_within(inner));
+        assert!(!SameAs(Origin::bindings("a", &at(2))).rests_within(inner));
+        assert!(Known(ColumnList::variable("c", &at(6))).rests_within(inner));
+        assert!(!list.rests_within(inner) && Unknown.rests_within(inner));
         assert!(list.agrees(list) && !Unknown.agrees(Unknown) && !x.agrees(list));
         assert_eq!(Facts::NONE.columns, Unknown);
     }

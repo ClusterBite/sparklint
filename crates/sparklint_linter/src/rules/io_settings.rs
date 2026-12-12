@@ -18,17 +18,28 @@
 //! Every IO rule asks this module instead of walking the
 //! `.format().option().options()` chain itself; rules that need to know an option is
 //! *absent* must check [`Chain::complete`].
+//!
+//! A setting that comes in a pair — a per-call option and a session setting
+//! (`checkpointLocation` / `spark.sql.streaming.checkpointLocation`,
+//! `partitionOverwriteMode` / `spark.sql.sources.partitionOverwriteMode`; the settings
+//! catalogue's `Row::options` names the pair) — is asked ONCE, with
+//! [`IoSettings::effective`]: the call's own option, else the session value in force at
+//! the call (the settings timeline), else Spark's default, or unknown when the chain is
+//! not fully visible. Callers never merge option and session themselves.
 
 use std::ops::Deref;
 
 use ruff_python_ast::Expr;
+use ruff_text_size::Ranged;
 use sparklint_semantic::call_run::{RunKind, run_of_ty};
 use sparklint_semantic::reader::Chain;
 use sparklint_semantic::{Const, Hops, SemanticModel, SparkCall, SqlText, Ty, call_arg};
 
 use super::helpers::method_call;
+use super::settings::{InForce, in_force};
 use crate::checker::Checker;
 use sparklint_semantic::columns::{column_args, column_name};
+use sparklint_source::spark_settings::{self as catalogue, Meaning, Value};
 
 /// The settings of one reader/writer terminal call: the semantic chain reading plus
 /// the rule-facing questions.
@@ -43,6 +54,38 @@ impl<'e> Deref for IoSettings<'e> {
 
     fn deref(&self) -> &Chain<'e> {
         &self.chain
+    }
+}
+
+/// Where the value of a paired setting a reader / writer call runs with comes from
+/// ([`IoSettings::effective`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Effective {
+    /// The call sets its own option (it wins over the session): its value read as the
+    /// setting's kind, `None` when not a constant the kind accepts. `session` = the
+    /// session part it overrides, for a caller that falls back to it on an unreadable
+    /// option.
+    Option {
+        value: Option<Value>,
+        session: InForce,
+    },
+    /// No option on the call: the session setting in force at the call (its value as
+    /// in [`InForce::Set`]).
+    Session(Option<Value>),
+    /// Neither: Spark's default applies.
+    Default,
+    /// The chain is not fully visible and shows no option: an unseen one may set it.
+    /// `session` = the session part, for a caller that assumes no hidden option.
+    Unknown { session: InForce },
+}
+
+impl Effective {
+    /// The call's own option value, when it sets one the setting's kind accepts.
+    pub(crate) fn own(&self) -> Option<&Value> {
+        match self {
+            Effective::Option { value, .. } => value.as_ref(),
+            _ => None,
+        }
     }
 }
 
@@ -266,6 +309,35 @@ impl<'e> IoSettings<'e> {
             return None;
         }
         Self::of(ch, &sc).filter(|s| s.df.is_some())
+    }
+
+    /// The value the call runs with for the setting `meaning` ([`Effective`]): the
+    /// call's own option (any of the catalogue row's `options` written on the chain,
+    /// also on a chain that is not fully visible), else — when the chain is fully
+    /// visible or the setting has no per-call option — the session value in force at
+    /// the call (the settings timeline), else Spark's default; a chain not fully
+    /// visible without the option is [`Effective::Unknown`].
+    pub(crate) fn effective(&self, ch: &Checker, meaning: Meaning) -> Effective {
+        let row = catalogue::row_of(meaning);
+        let options = row.map_or(&[][..], |r| r.options);
+        let session = in_force(ch, meaning, self.call.range());
+        if let Some(key) = options
+            .iter()
+            .map(|o| o.to_ascii_lowercase())
+            .find(|k| self.has(k))
+        {
+            let value = self
+                .text(&key)
+                .and_then(|t| row.and_then(|r| r.kind.parse(&t)));
+            return Effective::Option { value, session };
+        }
+        if !options.is_empty() && !self.complete() {
+            return Effective::Unknown { session };
+        }
+        match session {
+            InForce::Set(v) => Effective::Session(v),
+            InForce::Default => Effective::Default,
+        }
     }
 
     /// Which data the call reads or writes ([`Address`]): a catalog table for
@@ -1221,5 +1293,174 @@ df.write.insertInto('t', O)",
             delta(&format!("{pre}dt = make()\ndt.toDF()")),
             Some((AddressKind::Other, None))
         );
+    }
+}
+
+#[cfg(test)]
+mod effective_tests {
+    use super::{Effective, IoSettings};
+    use crate::checker::testing::with_checker;
+    use crate::rules::settings::InForce;
+    use ruff_python_ast::{Expr, Stmt};
+    use sparklint_source::spark_settings::{Meaning as M, Value as V};
+
+    const HEAD: &str = "from pyspark.sql import SparkSession\nspark = SparkSession.builder.getOrCreate()\ndf = spark.readStream.table('s')\n";
+    const CHK: &str = "spark.conf.set('spark.sql.streaming.checkpointLocation', '/s')\n";
+    const DYN: &str = "spark.conf.set('spark.sql.sources.partitionOverwriteMode', 'dynamic')\n";
+    const CAP: &str = "spark.conf.set('spark.sql.files.maxRecordsPerFile', 5000)\n";
+
+    /// `effective(meaning)` for the last reader / writer call statement.
+    fn effective(body: &str, m: M) -> Effective {
+        let src = format!("{HEAD}{body}\n");
+        with_checker(&src, &["ALL"], |ch| {
+            ch.module
+                .body
+                .iter()
+                .rev()
+                .find_map(|s| {
+                    let Stmt::Expr(e) = s else { return None };
+                    let expr: &Expr = &e.value;
+                    let sc = ch.model.spark_call(expr)?;
+                    Some(IoSettings::of(ch, &sc)?.effective(ch, m))
+                })
+                .expect(body)
+        })
+    }
+
+    fn text(t: &str) -> Option<V> {
+        Some(V::Text(t.into()))
+    }
+
+    /// (case, setup + call, meaning, answer): option only, session only, both, an
+    /// option on an incomplete chain, an incomplete chain without it, a setting with
+    /// no per-call option.
+    #[test]
+    fn effective_table() {
+        use Effective::*;
+        let set = |v: &str| InForce::Set(text(v));
+        let dynamic = || InForce::Set(Some(V::Enum("dynamic")));
+        let w = "df.writeStream.format('delta')";
+        let cases: Vec<(&str, String, M, Effective)> = vec![
+            (
+                "neither",
+                format!("{w}.start('/t')"),
+                M::StreamingCheckpointLocation,
+                Default,
+            ),
+            (
+                "option only",
+                format!("{w}.option('checkpointLocation', '/c').start('/t')"),
+                M::StreamingCheckpointLocation,
+                Option {
+                    value: text("/c"),
+                    session: InForce::Default,
+                },
+            ),
+            (
+                "session only",
+                format!("{CHK}{w}.start('/t')"),
+                M::StreamingCheckpointLocation,
+                Session(text("/s")),
+            ),
+            (
+                "both: the option wins, the session part is kept",
+                format!("{CHK}{w}.option('checkpointLocation', '/c').start('/t')"),
+                M::StreamingCheckpointLocation,
+                Option {
+                    value: text("/c"),
+                    session: set("/s"),
+                },
+            ),
+            (
+                "session set after the call",
+                format!("{w}.start('/t')\n{CHK}"),
+                M::StreamingCheckpointLocation,
+                Default,
+            ),
+            (
+                "option on an incomplete chain still answers",
+                format!("{w}.option('checkpointLocation', '/c').options(**o).start('/t')"),
+                M::StreamingCheckpointLocation,
+                Option {
+                    value: text("/c"),
+                    session: InForce::Default,
+                },
+            ),
+            (
+                "incomplete chain without the option: unknown",
+                format!("{CHK}{w}.options(**o).start('/t')"),
+                M::StreamingCheckpointLocation,
+                Unknown { session: set("/s") },
+            ),
+            (
+                "non-constant option value",
+                format!("{w}.option('checkpointLocation', p).start('/t')"),
+                M::StreamingCheckpointLocation,
+                Option {
+                    value: None,
+                    session: InForce::Default,
+                },
+            ),
+            (
+                "writer option read as the row's kind, any casing",
+                format!(
+                    "{DYN}df.write.mode('overwrite').option('PartitionOverwriteMode', 'STATIC').saveAsTable('t')"
+                ),
+                M::PartitionOverwriteMode,
+                Option {
+                    value: Some(V::Enum("static")),
+                    session: dynamic(),
+                },
+            ),
+            (
+                "an option value the kind rejects",
+                "df.write.option('partitionOverwriteMode', 'auto').saveAsTable('t')".into(),
+                M::PartitionOverwriteMode,
+                Option {
+                    value: None,
+                    session: InForce::Default,
+                },
+            ),
+            (
+                "a writer's own row cap, read by the setting's kind",
+                format!("{CAP}df.write.option('maxRecordsPerFile', 50_000).parquet('/p')"),
+                M::MaxRecordsPerFile,
+                Option {
+                    value: Some(V::Int(50_000)),
+                    session: InForce::Set(Some(V::Int(5000))),
+                },
+            ),
+            (
+                "a row cap text Spark's toLong refuses",
+                "df.write.option('maxRecordsPerFile', '10_000').parquet('/p')".into(),
+                M::MaxRecordsPerFile,
+                Option {
+                    value: None,
+                    session: InForce::Default,
+                },
+            ),
+            (
+                "the session row cap on a write without its own",
+                format!("{CAP}df.write.parquet('/p')"),
+                M::MaxRecordsPerFile,
+                Session(Some(V::Int(5000))),
+            ),
+            (
+                "session mode on a batch writer",
+                format!("{DYN}df.write.mode('overwrite').saveAsTable('t')"),
+                M::PartitionOverwriteMode,
+                Session(Some(V::Enum("dynamic"))),
+            ),
+            (
+                "no per-call option: an incomplete chain cannot hide one",
+                "spark.conf.set('spark.sql.streaming.schemaInference', 'true')\nspark.readStream.options(**o).json('/p')"
+                    .into(),
+                M::StreamingSchemaInference,
+                Session(Some(V::Bool(true))),
+            ),
+        ];
+        for (name, body, m, want) in cases {
+            assert_eq!(effective(&body, m), want, "{name}");
+        }
     }
 }

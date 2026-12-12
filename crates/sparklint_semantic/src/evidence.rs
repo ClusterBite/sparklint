@@ -53,7 +53,7 @@ pub fn is_dataframe_only(m: &str) -> bool {
 /// evidence) when `m` exists only on Spark DataFrames, so the call itself is the
 /// evidence. ONE confidence policy for rules; whether a fix is safe is a separate
 /// question (ACT010 offers its delete fix only on Certain frames), and error-severity
-/// Column rules keep their Certain-only gate (correctness.rs `certain_column`).
+/// Column rules ask the Column policy of `column_bool`.
 pub fn reports_on(t: &TypeInfo, m: &str) -> bool {
     t.is_certain() || is_dataframe_only(m)
 }

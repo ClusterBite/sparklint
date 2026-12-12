@@ -23,17 +23,17 @@ table = "t"
 spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'false')")  # expect: CFG019
 
 # Session defaults for new tables.
-spark.conf.set("spark.databricks.delta.properties.defaults.enableDeletionVectors", "false")  # expect: CFG019
-spark.conf.set("spark.databricks.delta.properties.defaults.enableDeletionVectors", False)  # expect: CFG019
-spark.sql("SET spark.databricks.delta.properties.defaults.enableDeletionVectors = false")  # expect: CFG019
+spark.conf.set("spark.databricks.delta.properties.defaults.enableDeletionVectors", "false")  # expect: CFG019 later~"set back"
+spark.conf.set("spark.databricks.delta.properties.defaults.enableDeletionVectors", False)  # expect: CFG019 later~"set back"
+spark.sql("SET spark.databricks.delta.properties.defaults.enableDeletionVectors = false")  # expect: CFG019 later~"set back"
 KEY = "spark.databricks.delta.properties.defaults.enableDeletionVectors"
-spark.conf.set(KEY, "false")  # expect: CFG019
+spark.conf.set(KEY, "false")  # expect: CFG019 later~"set back"
 session = (
     SparkSession.builder.appName("job")
-    .config("spark.databricks.delta.properties.defaults.enableDeletionVectors", "false")  # expect: CFG019
+    .config("spark.databricks.delta.properties.defaults.enableDeletionVectors", "false")  # expect: CFG019 later~"set back"
     .getOrCreate()
 )
-conf = SparkConf().set("spark.databricks.delta.properties.defaults.enableDeletionVectors", "false")  # expect: CFG019
+conf = SparkConf().set("spark.databricks.delta.properties.defaults.enableDeletionVectors", "false")  # expect: CFG019 later~"set back"
 
 
 def setup(spark: SparkSession, name: str):
@@ -41,6 +41,6 @@ def setup(spark: SparkSession, name: str):
 
 
 # Set back later in the file: still reported (as info).
-spark.conf.set("spark.databricks.delta.properties.defaults.enableDeletionVectors", "false")  # expect: CFG019
+spark.conf.set("spark.databricks.delta.properties.defaults.enableDeletionVectors", "false")  # expect: CFG019 later~"set back"
 spark.sql("CREATE TABLE legacy_out (a INT)")
 spark.conf.set("spark.databricks.delta.properties.defaults.enableDeletionVectors", "true")

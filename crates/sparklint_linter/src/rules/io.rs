@@ -13,13 +13,14 @@ use sparklint_semantic::{Hops, Ty, str_literal};
 use super::Rule;
 use super::conf::{Conf, Finding, Setting};
 use super::helpers::*;
-use super::io_settings::IoSettings;
+use super::io_settings::{Effective, IoSettings};
 use super::msg::Msg;
 use super::write_partitioning::{Count, Pass, at_write};
 use crate::checker::Checker;
 use crate::diagnostic::Severity;
 use crate::{finding, msg};
 use sparklint_semantic::reader;
+use sparklint_source::spark_settings::{Meaning, Value};
 
 /// IOD001/015/016/017/018/019/020 (see [`super::Rule`]).
 pub const RULES: &[Rule] = &[
@@ -44,10 +45,13 @@ pub const RULES: &[Rule] = &[
         .call(repair_table_in_job)
         .msgs(&[IOD018, IOD018_LOOP]),
     Rule::new("IOD019")
-        .conf(&Conf::new(
-            &[sparklint_source::spark_settings::Meaning::MaxRecordsPerFile],
-            small_max_records_conf,
-        ))
+        .conf(
+            &Conf::new(
+                &[sparklint_source::spark_settings::Meaning::MaxRecordsPerFile],
+                small_max_records_conf,
+            )
+            .unless(every_write_sets_own_cap),
+        )
         .call(small_max_records_per_file)
         .msgs(&[IOD019_SESSION, IOD019_WRITER]),
     Rule::new("IOD020")
@@ -115,7 +119,6 @@ const IOD017: Msg = Msg::new(
 .help(IOD017_HELP)
 .setting(
     sparklint_source::spark_settings::Meaning::ShufflePartitions,
-    super::msg::Show::Text,
 );
 const IOD017_BATCHSIZE: Msg = Msg::new(
     "IOD017",
@@ -125,7 +128,6 @@ const IOD017_BATCHSIZE: Msg = Msg::new(
 .help(IOD017_HELP)
 .setting(
     sparklint_source::spark_settings::Meaning::ShufflePartitions,
-    super::msg::Show::Text,
 );
 const IOD017_LOOP: Msg = Msg::new(
     "IOD017",
@@ -135,7 +137,6 @@ const IOD017_LOOP: Msg = Msg::new(
 .help(IOD017_HELP)
 .setting(
     sparklint_source::spark_settings::Meaning::ShufflePartitions,
-    super::msg::Show::Text,
 );
 const IOD017_BATCHSIZE_LOOP: Msg = Msg::new(
     "IOD017",
@@ -145,7 +146,6 @@ const IOD017_BATCHSIZE_LOOP: Msg = Msg::new(
 .help(IOD017_HELP)
 .setting(
     sparklint_source::spark_settings::Meaning::ShufflePartitions,
-    super::msg::Show::Text,
 );
 const IOD018_HELP: &str = "Register only the partitions just written (ALTER TABLE t ADD IF NOT EXISTS PARTITION (...)), or use a Delta table, which needs no partition repair.";
 const IOD018: Msg = Msg::new(
@@ -178,6 +178,28 @@ const IOD020: Msg = Msg::new(
     "{what} over {n} columns: Z-ordering interleaves every column, so each extra one widens the per-file value range of all the others; data skipping weakens for every column while OPTIMIZE still rewrites the data.",
 )
 .help("Z-order by the 1-3 high-cardinality columns most used in filters (partition columns never help), or switch the table to liquid clustering (CLUSTER BY) on Databricks.");
+
+/// The Parquet / ORC read merges the schemas of all its files: the read's own
+/// `mergeSchema` option (it wins over the session) says true, or without one the
+/// session setting in force at the read (`spark.conf.set` / SQL `SET` of
+/// `spark.sql.parquet.mergeSchema` / `spark.sql.orc.mergeSchema` earlier in the file)
+/// does ([`IoSettings::effective`] of the format's catalogue setting). A session-wide
+/// setting is reported at each read it reaches.
+fn merges_schema(ch: &Checker, io: &IoSettings, format: &str) -> bool {
+    let setting = if format == "orc" {
+        Meaning::OrcMergeSchema
+    } else {
+        Meaning::ParquetMergeSchema
+    };
+    match io.effective(ch, setting) {
+        // An option text the kind refuses fails the read in Spark: nothing merged.
+        Effective::Option { value, .. } | Effective::Session(value) => {
+            value.as_ref().is_some_and(Value::is_true)
+        }
+        // IOD001 reads only complete chains, so an unseen option is no case here.
+        Effective::Default | Effective::Unknown { .. } => false,
+    }
+}
 
 pub fn read_schema_inference(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let Some(sc) = ch.model.spark_call_named(
@@ -221,16 +243,14 @@ pub fn read_schema_inference(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
     {
         // With the session flag set the query starts, but the schema is inferred from the
         // files present at start and fixed from then on.
-        let inference = super::conf::in_force(
-            ch,
-            sparklint_source::spark_settings::Meaning::StreamingSchemaInference,
-            expr.range(),
-        );
-        // On only when set to something other than an explicit "false" before the read.
-        let on = inference.is_set()
-            && !inference
-                .value()
-                .is_some_and(sparklint_source::spark_conf::is_false);
+        // The setting has no per-call option: the session value in force at the read.
+        // On only when set to something other than an explicit "false" before it.
+        let on = match io.effective(ch, Meaning::StreamingSchemaInference) {
+            Effective::Option { value, .. } | Effective::Session(value) => {
+                !value.as_ref().is_some_and(Value::is_false)
+            }
+            Effective::Default | Effective::Unknown { .. } => false,
+        };
         let d = if on {
             msg!(IOD001_STREAM_INFERENCE, range, format)
         } else {
@@ -252,7 +272,7 @@ pub fn read_schema_inference(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
             range,
             format = format.to_ascii_uppercase()
         )),
-        "parquet" | "orc" if io.flag("mergeschema") == Some(true) => {
+        "parquet" | "orc" if merges_schema(ch, &io, &format) => {
             ch.report(msg!(IOD001_MERGE_SCHEMA, range, format))
         }
         _ => {}
@@ -276,7 +296,8 @@ fn schema_probe(ch: &Checker) -> bool {
 
 /// The non-splittable compression codec a (constant-folded) path names by its
 /// extension, also through a glob such as `*.csv.gz`: Hadoop picks the codec from the
-/// extension and only bzip2 is splittable, so gzip (`.gz` / `.gzip`), zstd (`.zst`),
+/// extension and only bzip2 is splittable, so gzip (`.gz` / `.gzip`), zstd (`.zst` /
+/// `.zstd`, both decoded since Spark 4.1),
 /// LZ4 (`.lz4`), Snappy (`.snappy`) and deflate (`.deflate`) text files are read by
 /// one task each.
 fn unsplittable_codec(p: &str) -> Option<&'static str> {
@@ -285,6 +306,7 @@ fn unsplittable_codec(p: &str) -> Option<&'static str> {
         (".gz", "gzip"),
         (".gzip", "gzip"),
         (".zst", "zstd"),
+        (".zstd", "zstd"),
         (".lz4", "lz4"),
         (".snappy", "snappy"),
         (".deflate", "deflate"),
@@ -407,7 +429,7 @@ pub fn repair_table_in_job(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
         return;
     };
     let range = method_range(expr);
-    let d = if ch.model.in_repeating_loop(&range) {
+    let d = if ch.model.runs(range.start()).repeats() {
         msg!(IOD018_LOOP, range, how).with_severity(Severity::Warning)
     } else {
         msg!(IOD018, range, how).with_severity(Severity::Info)
@@ -457,7 +479,7 @@ pub fn jdbc_write_unbounded_connections(ch: &mut Checker, _c: &ast::ExprCall, ex
         return;
     }
     let range = method_range(expr);
-    let in_loop = ch.model.in_repeating_loop(&range);
+    let in_loop = ch.model.runs(range.start()).repeats();
     let m = match (!io.has("batchsize"), in_loop) {
         (false, false) => &IOD017,
         (true, false) => &IOD017_BATCHSIZE,
@@ -477,11 +499,27 @@ pub fn jdbc_write_unbounded_connections(ch: &mut Checker, _c: &ast::ExprCall, ex
 /// Row caps below this split ordinary task output into many small files.
 const MAX_RECORDS_LOW: i64 = 100_000;
 
-/// A positive row cap below [`MAX_RECORDS_LOW`] in option/config value text.
-fn small_record_cap(v: &str) -> Option<i64> {
-    let v = v.trim().replace('_', "");
-    let n: i64 = v.parse().ok()?;
+/// A positive row cap below [`MAX_RECORDS_LOW`]: the one threshold, for the session
+/// value and a write's own option alike (both read by the setting's kind).
+fn small_cap(v: &Value) -> Option<i64> {
+    let n = v.number()?;
     (n > 0 && n < MAX_RECORDS_LOW).then_some(n)
+}
+
+/// The writes IOD019 saw in the file, and how many of them set their own
+/// `maxRecordsPerFile` (which wins over the session's for that write).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RecordCapWrites {
+    pub writes: u32,
+    pub own_cap: u32,
+}
+
+/// The session cap caps nothing in this file: it has writes and every one sets its
+/// own cap. A file without writes (a shared setup notebook) keeps the session
+/// finding: the cap applies to the writes of whatever runs it.
+fn every_write_sets_own_cap(ch: &Checker) -> bool {
+    let w = ch.state.record_caps;
+    w.writes > 0 && w.own_cap == w.writes
 }
 
 const MAX_RECORDS_HELP: &str = "Remove the cap and let file size follow the data (Delta: optimized writes / OPTIMIZE, or delta.targetFileSize). Keep a cap only for very wide rows or a downstream reader with a hard row limit, sized in the millions.";
@@ -489,37 +527,91 @@ const MAX_RECORDS_HELP: &str = "Remove the cap and let file size follow the data
 /// `spark.sql.files.maxRecordsPerFile` set to a small row count: every task's output
 /// split into many small files.
 fn small_max_records_conf(s: &Setting) -> Option<Finding> {
-    let n = small_record_cap(s.value)?;
+    let n = small_cap(s.value)?;
     Some(finding!(IOD019_SESSION, n).info())
 }
 
-/// `df.write.option("maxRecordsPerFile", 10000)`: the writer half of IOD019 (the
-/// session config half is its [`Conf`] row).
-pub fn small_max_records_per_file(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
-    let Some(sc) = ch.model.spark_call(expr) else {
+/// Every write of the file, judged once on the row cap it runs with
+/// ([`IoSettings::effective`]): a small own `maxRecordsPerFile` option is reported
+/// here; a write without one runs under the session cap, which the [`Conf`] row
+/// reports where it is set (unless every write of the file sets its own,
+/// [`every_write_sets_own_cap`]). SQL write statements, Delta operations and write
+/// terminals on a `.write` / `.writeStream` chain the oracle cannot type count as
+/// writes without an own cap.
+pub fn small_max_records_per_file(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
+    let writer = ch.model.spark_call(expr).filter(|sc| {
+        let class = sc.class();
+        matches!(
+            class,
+            Ty::DataFrameWriter | Ty::DataFrameWriterV2 | Ty::DataStreamWriter
+        ) && is_write_terminal(class, sc.method)
+    });
+    let Some(sc) = writer else {
+        if untyped_write(c)
+            || ch
+                .model
+                .spark_sql(expr)
+                .is_some_and(|q| q.statement().write().is_some())
+            || ch
+                .model
+                .call_run(expr)
+                .is_some_and(|r| r.run.kind == RunKind::DeltaOp)
+        {
+            ch.state.record_caps.writes += 1;
+        }
         return;
     };
-    let class = sc.class();
-    if !matches!(
-        class,
-        Ty::DataFrameWriter | Ty::DataFrameWriterV2 | Ty::DataStreamWriter
-    ) || !matches!(
-        run_of_ty(class, sc.method).map(|r| r.kind),
-        Some(RunKind::Write | RunKind::StreamStart)
-    ) {
+    let Some(io) = IoSettings::of(ch, &sc) else {
+        ch.state.record_caps.writes += 1;
+        return;
+    };
+    let cap = io.effective(ch, Meaning::MaxRecordsPerFile);
+    ch.state.record_caps.writes += 1;
+    if !matches!(cap, Effective::Option { .. }) {
         return;
     }
-    let Some(io) = IoSettings::of(ch, &sc) else {
-        return;
+    ch.state.record_caps.own_cap += 1;
+    // An option text the kind refuses (`"10_000"`, `"10k"`) fails the write in Spark:
+    // no cap to report.
+    if let Some(n) = cap.own().and_then(small_cap) {
+        ch.report(msg!(IOD019_WRITER, method_range(expr), n).with_severity(Severity::Info));
+    }
+}
+
+/// `method` runs a write on a writer of `class`.
+fn is_write_terminal(class: Ty, method: &str) -> bool {
+    matches!(
+        run_of_ty(class, method).map(|r| r.kind),
+        Some(RunKind::Write | RunKind::StreamStart)
+    )
+}
+
+/// A batch or stream write terminal called on a written `….write` / `….writeStream`
+/// chain the oracle does not type (`frame.write.parquet(p)` on an unannotated
+/// parameter).
+fn untyped_write(c: &ast::ExprCall) -> bool {
+    let Expr::Attribute(a) = &*c.func else {
+        return false;
     };
-    let Some(n) = io
-        .option("maxrecordsperfile")
-        .and_then(|e| ch.model.option_text(e))
-        .and_then(|v| small_record_cap(&v))
-    else {
-        return;
-    };
-    ch.report(msg!(IOD019_WRITER, method_range(expr), n).with_severity(Severity::Info));
+    let method = a.attr.as_str();
+    if !is_write_terminal(Ty::DataFrameWriter, method)
+        && !is_write_terminal(Ty::DataStreamWriter, method)
+    {
+        return false;
+    }
+    let mut e = &*a.value;
+    loop {
+        match e {
+            Expr::Attribute(x) if matches!(x.attr.as_str(), "write" | "writeStream") => {
+                return true;
+            }
+            Expr::Call(call) => match &*call.func {
+                Expr::Attribute(x) => e = &x.value,
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
 }
 
 // ------------------------------------------------------------------ IOD020
@@ -590,19 +682,24 @@ fn delta_zorder_columns(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Option<
 
 #[cfg(test)]
 mod iod019_tests {
-    use super::small_record_cap;
+    use super::small_cap;
+    use sparklint_source::spark_settings::{Kind, Value};
 
+    /// Value text read by the setting's kind (Spark's `toLong`), then the one
+    /// threshold.
     #[test]
     fn record_caps() {
-        assert_eq!(small_record_cap("10000"), Some(10000));
-        assert_eq!(small_record_cap(" 99999 "), Some(99999));
-        assert_eq!(small_record_cap("1_000"), Some(1000));
-        assert_eq!(small_record_cap("1"), Some(1));
-        assert_eq!(small_record_cap("100000"), None);
-        assert_eq!(small_record_cap("5000000"), None);
-        assert_eq!(small_record_cap("0"), None);
-        assert_eq!(small_record_cap("-1"), None);
-        assert_eq!(small_record_cap("10k"), None);
-        assert_eq!(small_record_cap(""), None);
+        let cap = |t: &str| Kind::Long.parse(t).as_ref().and_then(small_cap);
+        assert_eq!(cap("10000"), Some(10000));
+        assert_eq!(cap(" 99999 "), Some(99999));
+        assert_eq!(cap("1"), Some(1));
+        assert_eq!(cap("100000"), None);
+        assert_eq!(cap("5000000"), None);
+        assert_eq!(cap("0"), None);
+        assert_eq!(cap("-1"), None);
+        assert_eq!(cap("1_000"), None);
+        assert_eq!(cap("10k"), None);
+        assert_eq!(cap(""), None);
+        assert_eq!(small_cap(&Value::Bool(true)), None);
     }
 }

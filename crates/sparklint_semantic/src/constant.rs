@@ -25,10 +25,9 @@
 //! for questions about the code's shape (a subscript key written as a literal, a
 //! comparison operand), never for an argument's value.
 
-use ruff_python_ast::{self as ast, ConversionFlag, Expr, Number, Operator, UnaryOp};
+use ruff_python_ast::{self as ast, Expr, Number, Operator, UnaryOp};
 
 use crate::infer::call_arg;
-use crate::literal::{PieceKind, pieces};
 use crate::model::SemanticModel;
 use crate::values::Hops;
 
@@ -45,6 +44,15 @@ pub enum Overflow {
     /// ([`SemanticModel::constant_with`]): for questions that only ask "how large", such
     /// as a window frame bound (`-(2 ** 200)` still reaches the partition start).
     Saturate,
+}
+
+/// A string / bytes / f-string literal whose text ends up in a value
+/// ([`SemanticModel::text_literals`]).
+#[derive(Debug, Clone, Copy)]
+pub struct TextLiteral<'e> {
+    pub expr: &'e Expr,
+    /// Reached through a name, so other code may read the same literal.
+    pub through_name: bool,
 }
 
 /// A constant value.
@@ -234,7 +242,7 @@ impl<'a> SemanticModel<'a> {
         self.constant_at(e, 0, ov)
     }
 
-    fn constant_at<'e>(&self, e: &'e Expr, depth: u32, ov: Overflow) -> Option<Const<'e>>
+    pub(crate) fn constant_at<'e>(&self, e: &'e Expr, depth: u32, ov: Overflow) -> Option<Const<'e>>
     where
         'a: 'e,
     {
@@ -283,16 +291,33 @@ impl<'a> SemanticModel<'a> {
         }
     }
 
-    /// The EXACT text a string expression holds on every path: a string literal, `+` of
-    /// two texts, an f-string whose every hole is a constant (a text, an integer, a bool
-    /// or `None`, written as Python's `str()` would; no conversion or format spec), or a
-    /// name whose every reaching binding holds the same text (`PKG + ".Provider"`,
-    /// `f"{PREFIX}.enabled"`). `None` when any part is unknown: a hole is never written
-    /// as a placeholder, so a literal `"a{}b"` is the text `a{}b`. Same depth guard as
-    /// [`Self::constant`]. The reader for every plain Python string value (addresses,
-    /// paths, names); SQL templates with holes are [`Self::sql_text`]'s.
+    /// The string, bytes and f-string literals whose text ends up in the value of `e`, on
+    /// every path that can be followed (the literals [`Self::template`] passes): `e`
+    /// itself, both sides of `+`, both arms of an if-expression, the template of `%` and
+    /// `.format(..)` and the arguments their plain fields (`%s`, `{}`) take, f-string
+    /// fields written as they are (no conversion, format spec or `=`), and names through
+    /// every reaching binding (paths holding no known value are skipped). Each literal
+    /// once, in walk order; `through_name` marks a literal reached through a name (other
+    /// code may read it too). For questions about how a literal is WRITTEN (its escapes)
+    /// where the value is used; [`Self::exact_text`] answers what it holds.
+    pub fn text_literals<'e>(&self, e: &'e Expr) -> Vec<TextLiteral<'e>>
+    where
+        'a: 'e,
+    {
+        self.template(e).literals
+    }
+
+    /// The EXACT text a string expression holds on every path ([`Self::template`] with
+    /// no hole): a string literal, `+` of two texts, an f-string, `%` or `.format(..)`
+    /// whose every field is a constant (a text, an integer, a bool or `None`, written as
+    /// Python's `str()` would; no conversion or format spec), `str(<const>)`, agreeing
+    /// if-expression arms, or a name whose every reaching binding holds the same text
+    /// (`PKG + ".Provider"`, `f"{PREFIX}.enabled"`, `"spark.sql.{}".format(KEY)`). `None`
+    /// when any part is unknown: a hole is never written as a placeholder, so a literal
+    /// `"a{}b"` is the text `a{}b`. The reader for every plain Python string value
+    /// (addresses, paths, names); SQL templates with holes are [`Self::sql_text`]'s.
     pub fn exact_text(&self, e: &Expr) -> Option<String> {
-        self.exact_text_at(e, 0)
+        self.template(e).exact()
     }
 
     /// A Spark option / config value as Spark reads its text: a constant string, `True`
@@ -307,78 +332,9 @@ impl<'a> SemanticModel<'a> {
             .or_else(|| self.exact_text(e))
     }
 
-    fn exact_text_at(&self, e: &Expr, depth: u32) -> Option<String> {
-        if depth > CONST_DEPTH {
-            return None;
-        }
-        match e {
-            Expr::StringLiteral(s) => Some(s.value.to_str().to_string()),
-            Expr::FString(_) => {
-                let mut out = String::new();
-                for p in pieces(e) {
-                    match p.kind {
-                        PieceKind::Text { value } => out.push_str(value?),
-                        PieceKind::Hole(h) => {
-                            if h.conversion != ConversionFlag::None
-                                || h.format_spec.is_some()
-                                || h.debug_text.is_some()
-                            {
-                                return None;
-                            }
-                            out.push_str(&self.hole_text(&h.expression, depth + 1)?);
-                        }
-                    }
-                }
-                Some(out)
-            }
-            // `str(x)` of a constant, as Python writes it.
-            Expr::Call(c)
-                if matches!(&*c.func, Expr::Name(f) if f.id.as_str() == "str")
-                    && c.arguments.args.len() == 1
-                    && c.arguments.keywords.is_empty()
-                    && !c.arguments.args[0].is_starred_expr() =>
-            {
-                self.hole_text(&c.arguments.args[0], depth + 1)
-            }
-            Expr::BinOp(b) if b.op == Operator::Add => {
-                let l = self.exact_text_at(&b.left, depth + 1)?;
-                let r = self.exact_text_at(&b.right, depth + 1)?;
-                Some(l + &r)
-            }
-            Expr::Name(_) => {
-                let mut acc: Option<String> = None;
-                for v in self.const_bindings(e)? {
-                    let x = self.exact_text_at(v, depth + 1)?;
-                    match &acc {
-                        Some(a) if *a != x => return None,
-                        Some(_) => {}
-                        None => acc = Some(x),
-                    }
-                }
-                acc
-            }
-            _ => None,
-        }
-    }
-
-    /// An f-string hole's text: a text, or an integer / bool / `None` constant as `str()`
-    /// writes it (floats are left out: Python's float repr is not reproduced here).
-    fn hole_text(&self, e: &Expr, depth: u32) -> Option<String> {
-        if let Some(t) = self.exact_text_at(e, depth) {
-            return Some(t);
-        }
-        match self.constant_at(e, depth, Overflow::Unknown)? {
-            Const::Int(i) => Some(i.to_string()),
-            Const::Bool(b) => Some(if b { "True" } else { "False" }.to_string()),
-            Const::None => Some("None".to_string()),
-            Const::Str(s) => Some(s.to_string()),
-            Const::Num(_) => None,
-        }
-    }
-
     /// The values of every binding that reaches a name (`None` when it is no name, no
     /// binding reaches it, or one of them has no value: a parameter, a loop target, ...).
-    pub(crate) fn const_bindings(&self, e: &Expr) -> Option<Vec<&'a Expr>> {
+    fn const_bindings(&self, e: &Expr) -> Option<Vec<&'a Expr>> {
         // CONST_DEPTH bounds the whole walk (names and operators); one hop per call.
         let (reached, _) = self.hop(e, Hops::DEFAULT)?;
         reached.iter().map(|r| r.value).collect()
@@ -421,7 +377,7 @@ mod tests {
     use super::*;
     use crate::{NoSummaries, SemanticOptions, build_model};
     use ruff_python_ast::Stmt;
-    use ruff_text_size::TextSize;
+    use ruff_text_size::{Ranged, TextSize};
 
     /// `constant()` of the last statement's expression, and `literal()` of it.
     fn read(body: &str) -> (Option<String>, Option<String>) {
@@ -666,5 +622,62 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// `text_literals()` of the last statement's expression: each literal's source text,
+    /// `@` when it was reached through a name.
+    fn literals(body: &str) -> Vec<String> {
+        let m = ruff_python_parser::parse_module(body)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &m,
+            TextSize::of(body),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let Some(Stmt::Expr(e)) = m.body.last() else {
+            panic!("last statement is no expression: {body}");
+        };
+        model
+            .text_literals(&e.value)
+            .iter()
+            .map(|l| {
+                let at = if l.through_name { "@" } else { "" };
+                format!("{at}{}", &body[l.expr.range()])
+            })
+            .collect()
+    }
+
+    /// (source, literals) for every shape a text is built from.
+    #[test]
+    fn text_literal_shapes() {
+        let rows: &[(&str, &[&str])] = &[
+            ("'a'", &["'a'"]),
+            ("b'a'", &["b'a'"]),
+            ("'a' 'b'", &["'a' 'b'"]),
+            ("'a' + x + 'b'", &["'a'", "'b'"]),
+            ("P = 'a'\nP", &["@'a'"]),
+            ("P = 'a'\nQ = P + 'b'\nQ", &["@'a'", "@'b'"]),
+            (
+                "if c:\n    P = 'a'\nelse:\n    P = r'b'\nP",
+                &["@'a'", "@r'b'"],
+            ),
+            ("P = 'a'\nP = 'b'\nP", &["@'b'"]),
+            ("'a' if c else 'b'", &["'a'", "'b'"]),
+            ("P = 'a'\nf'{P}x'", &["f'{P}x'", "@'a'"]),
+            ("P = 'a'\nf'{P!r}x'", &["f'{P!r}x'"]),
+            ("P = 'a'\nf'{P:>4}x'", &["f'{P:>4}x'"]),
+            ("'a%s' % x", &["'a%s'"]),
+            ("'a{}'.format(x)", &["'a{}'"]),
+            ("P = 'a'\nP + P", &["@'a'"]),
+            ("def f(p='a'):\n    return p\nf", &[]),
+            ("x", &[]),
+            ("1 + 2", &[]),
+            ("'a' * 2", &[]),
+        ];
+        for (src, want) in rows {
+            assert_eq!(literals(src), *want, "{src}");
+        }
     }
 }

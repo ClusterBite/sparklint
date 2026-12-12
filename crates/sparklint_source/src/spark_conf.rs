@@ -126,6 +126,12 @@ pub fn int(s: &str) -> Option<i32> {
     java_trim(s).parse().ok()
 }
 
+/// Spark's `toNumber(s, _.trim.toLong)` (every `longConf` key): Java `Long.parseLong`
+/// of the trimmed value.
+pub fn long(s: &str) -> Option<i64> {
+    java_trim(s).parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +211,8 @@ mod tests {
         assert_eq!(int("-2"), Some(-2));
         assert_eq!(int("4.0"), None);
         assert_eq!(int("2147483648"), None);
+        assert_eq!(long("2147483648"), Some(2_147_483_648));
+        assert_eq!(long(" -5 "), Some(-5));
+        assert_eq!(long("1_000"), None);
     }
 }

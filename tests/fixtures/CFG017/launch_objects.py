@@ -16,7 +16,7 @@ again = SparkSession.builder.config("spark.driver.maxResultSize", "1g").getOrCre
 
 def same_chain():
     return (
-        SparkSession.builder.config(KEY, "0")  # expect: CFG017[info] ~"Set again later on the same configuration"
+        SparkSession.builder.config(KEY, "0")  # expect: CFG017[info] later~"Set again later on the same configuration"
         .config(KEY, "2g")
         .getOrCreate()
     )
@@ -24,12 +24,12 @@ def same_chain():
 
 def same_name():
     conf = SparkConf()
-    conf.set(KEY, "0")  # expect: CFG017[info] ~"so this value is replaced"
+    conf.set(KEY, "0")  # expect: CFG017[info] later~"so this value is replaced"
     conf.set(KEY, "4g")
     return conf
 
 
 def chain_then_name():
-    conf = SparkConf().setAppName("job").set(KEY, "0")  # expect: CFG017[info] ~"Set again"
+    conf = SparkConf().setAppName("job").set(KEY, "0")  # expect: CFG017[info] later~"Set again"
     conf.set(KEY, "4g")
     return conf

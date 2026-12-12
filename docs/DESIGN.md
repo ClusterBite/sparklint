@@ -298,13 +298,17 @@ catalogue setting in force at a call: the last effective write before it, an uns
 clears it). CFG003 uses `writes` directly; IOD001 (streaming schema inference) and
 STM001 (session checkpoint location) ask `in_force`. Config-*value* rules
 (CFG001/002/007-021, STM011, IOD019) are rows, not hooks: `Rule::new("CODE").conf(&Conf::new(
-KEYS, verdict))`, optionally `.table(PROPS, table_verdict)` for `spark.sql`
-`TBLPROPERTIES (..)`. Keys are listed with their usual casing (matched
+KEYS, verdict))`. A watched meaning with a Delta table-property row (`delta.*`) is also
+judged where a statement sets table properties (`rules/table_properties.rs`: `spark.sql`
+`TBLPROPERTIES (..)`, Lakeflow `table_properties={..}`, `tableProperty`, Delta builder
+`property`), by the SAME verdict: the property is a `Setting` of the `DeltaTable` kind of key, and
+`Setting::sibling(meaning)` answers "what else is set next to it" (same statement, or
+the value in force at a session write). Keys are listed with their usual casing (matched
 case-insensitively; the verdict gets that display name in `Setting::key`), and a verdict
 is a plain `fn(&Setting) -> Option<Finding>` (message, help, severity). The module runs
 `writes()` once per call for every enabled row, dispatches per key, records each write,
 downgrades a flagged write that a later write of the same key undoes to info ("set back
-later"), judges table properties and reports. A rule with another shape keeps a normal
+later": a typed `Diagnostic::later` whose one declared note `with_later` appends), judges table properties per statement and reports. A rule with another shape keeps a normal
 hook on the same `Rule` (CFG008's JDBC reader option, IOD019's writer option).
 
 ## 4. Distribution

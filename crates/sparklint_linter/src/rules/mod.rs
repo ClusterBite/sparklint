@@ -22,6 +22,7 @@ use sparklint_semantic::BindingId;
 use crate::checker::Checker;
 
 pub mod actions;
+pub mod comparison_chain;
 pub mod conf;
 pub mod config_stream;
 pub mod correctness;
@@ -41,8 +42,10 @@ pub mod pipelines;
 pub mod plan;
 pub mod plan_facts;
 pub mod platform;
+pub mod settings;
 pub mod style;
 pub mod style2;
+pub mod table_properties;
 pub mod truth_use;
 pub mod udf;
 pub mod udf_init;
@@ -239,14 +242,10 @@ pub struct State {
     /// Lower-cased names registered with `spark.udf.register` (UDF002).
     /// UDF011/UDF012 call sites already reported (a function can reach several sinks).
     pub udf_init_seen: FxHashSet<(TextRange, &'static str)>,
-    /// Config-value rows (`conf::Conf`): config writes of watched keys, reported at
-    /// the end (a later write of the same key downgrades an earlier flagged one).
-    pub conf_writes: Vec<conf::ConfWrite>,
-    /// The file's config writes by key (`conf::file_settings`, built on first use).
-    pub(crate) conf_index: std::cell::OnceCell<conf::FileSettings>,
-    /// CFG003: what the file says about a session that already runs (built on first
-    /// use).
-    pub session_evidence: Option<config_stream::SessionEvidence>,
+    /// The file's settings timeline (`settings::timeline`, built on first use).
+    pub(crate) settings: std::cell::OnceCell<settings::Timeline>,
+    /// IOD019: the file's writes and those setting their own row cap.
+    pub record_caps: io::RecordCapWrites,
 }
 
 /// Rules served by the shared def-use analyses (state built in [`init`], fed by
@@ -383,6 +382,32 @@ mod tests {
             &spec.join("rule_messages.json"),
             &msg::dump(table().flat_map(|r| r.msgs.iter())),
         );
+        check_spec(&spec.join("later_notes.json"), &later_notes());
+    }
+
+    /// The `later` notes a config-value finding can end with (declared once, on
+    /// [`crate::diagnostic::Later`]) and the rules that can carry them.
+    fn later_notes() -> String {
+        use crate::diagnostic::Later;
+        let notes: Vec<_> = Later::ALL
+            .iter()
+            .filter_map(|l| {
+                l.note()
+                    .map(|n| serde_json::json!({"id": l.id(), "note": n, "severity": "info"}))
+            })
+            .collect();
+        let mut rules: Vec<_> = table()
+            .filter(|r| r.conf.is_some())
+            .map(|r| r.code)
+            .collect();
+        rules.sort_unstable();
+        let mut out = serde_json::to_string_pretty(&serde_json::json!({
+            "notes": notes,
+            "rules": rules,
+        }))
+        .expect("later notes dump");
+        out.push('\n');
+        out
     }
 
     fn check_spec(path: &Path, want: &str) {

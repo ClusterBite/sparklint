@@ -1,20 +1,19 @@
 //! COR003 bitwise-comparison-precedence, COR007 discarded-transformation,
 //! COR010 union-by-position, COR016 regex-escape.
 
-use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Operator, Stmt};
+use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
-use sparklint_semantic::Ty;
-use sparklint_semantic::call_run::run_of_ty;
+use sparklint_semantic::dropped::{Lazy, Lost};
 use sparklint_semantic::literal::{Escape, Reader, escapes, pieces};
-use sparklint_semantic::transform::{self, Cols, Combine};
+use sparklint_semantic::{Hops, Ty};
 
 use super::Rule;
+use super::comparison_chain;
 use super::describe;
 use super::helpers::*;
 use super::msg::Msg;
 use crate::checker::Checker;
 use crate::diagnostic::{Edit, Fix, Severity};
-use crate::fix_text::FixText;
 use crate::msg;
 
 /// COR003/007/010/016 (see [`super::Rule`]).
@@ -22,7 +21,7 @@ pub const RULES: &[Rule] = &[
     Rule::new("COR003").expr(cor003_expr).msgs(&[COR003]),
     Rule::new("COR007")
         .stmt(cor007_stmt)
-        .msgs(&[COR007, COR007_UNRUN]),
+        .msgs(&[COR007, COR007_SOURCE, COR007_RDD, COR007_UNRUN]),
     Rule::new("COR010")
         .call(union_by_position)
         .msgs(&[COR010, COR010_REDUCE]),
@@ -44,6 +43,18 @@ const COR007: Msg = Msg::new(
     "Result of {call} is discarded — DataFrames are immutable; assign it.",
 )
 .help("df = df.<transformation>(...)");
+const COR007_SOURCE: Msg = Msg::new(
+    "COR007",
+    "discarded-source",
+    "Result of {call} is discarded — it only defines a DataFrame, which nothing uses; assign it or run an action on it.",
+)
+.help("df = spark.sql(\"SELECT ..\"), then df.write.saveAsTable(\"t\") / display(df); a bare query statement runs nothing.");
+const COR007_RDD: Msg = Msg::new(
+    "COR007",
+    "discarded-rdd",
+    "Result of {call} is discarded — RDDs are immutable and lazy; assign it.",
+)
+.help("rdd = rdd.<transformation>(...)");
 const COR007_UNRUN: Msg = Msg::new(
     "COR007",
     "never-runs",
@@ -88,19 +99,9 @@ fn cor003_expr(ch: &mut Checker, expr: &Expr) {
 }
 
 fn cor007_stmt(ch: &mut Checker, stmt: &Stmt) {
-    if let Stmt::Expr(e) = stmt
-        && !expects_exception(ch, stmt)
-    {
-        discarded_transformation(ch, &e.value);
+    for d in ch.discarded(stmt) {
+        discarded_transformation(ch, d.value, d.displayed());
     }
-}
-
-/// `stmt` sits directly in a `try:` body with an `except` handler or in a
-/// `with pytest.raises(..)` / `with self.assertRaises(..)` block: Classic Spark
-/// analyses a transformation eagerly, so a discarded `df.select("c")` there is a
-/// deliberate probe for the error (missing column, bad argument).
-fn expects_exception(ch: &Checker, stmt: &Stmt) -> bool {
-    ch.run_at(stmt.range()).is_probe()
 }
 
 fn cor016_expr(ch: &mut Checker, expr: &Expr) {
@@ -114,197 +115,101 @@ fn cor016_expr(ch: &mut Checker, expr: &Expr) {
 
 // ------------------------------------------------------------------ COR003
 
-/// Whether `e` (an operand of `parent`, a comparison or a bitwise operation) is an
-/// unparenthesised `a & b` / `a | b`.
-fn bare_bitwise<'e>(
-    ch: &Checker,
-    e: &'e Expr,
-    parent: impl Into<AnyNodeRef<'e>>,
-) -> Option<&'e ast::ExprBinOp> {
-    let Expr::BinOp(b) = e else { return None };
-    if !matches!(b.op, Operator::BitAnd | Operator::BitOr) {
-        return None;
-    }
-    // Parenthesised in the source (comments and line breaks inside the pair
-    // included): `a > (1 & b)` is deliberate.
-    (!ch.fix_text().is_parenthesized(e, parent)).then_some(b)
-}
-
-/// A Column, also when the type is only inferred from usage (a parameter frame's
-/// `frame.a`): the shape `x > 1 & y < 2` is a bug for any non-scalar operand.
-fn column(ch: &Checker, e: &Expr) -> bool {
-    ch.model.ty_of(e).is_column()
-}
-
+/// A chained comparison over a Column, or a Column inside a bare `&` / `|` operand,
+/// read by [`comparison_chain`]; the fix is its regroup plan.
 pub fn bitwise_comparison_precedence(ch: &mut Checker, c: &ast::ExprCompare, expr: &Expr) {
-    let operands: Vec<&Expr> = c.operands.iter().collect();
-    let bitwise: Vec<Option<&ast::ExprBinOp>> =
-        operands.iter().map(|o| bare_bitwise(ch, o, c)).collect();
-    if bitwise.iter().all(Option::is_none) {
+    let r = comparison_chain::read(ch, c);
+    if !r.has_bitwise() {
         return;
     }
+    let column = |e: &Expr| ch.model.column_operand(e);
     // A Column inside the `&` / `|`: `a > 1 & b` computes `1 & b`, never meant.
-    let column_in_bitwise = bitwise
+    let column_in_bitwise = r
+        .bitwise
         .iter()
         .flatten()
-        .any(|b| column(ch, &b.left) || column(ch, &b.right));
+        .any(|b| column(&b.left) || column(&b.right));
     // A chained comparison over a Column calls bool() on a Column and raises. A single
     // comparison against `x | y` of non-Columns (`F.col("mode") == READ | WRITE`) is
     // the integer-flag idiom and does what it says.
-    let chained_over_column = operands.len() > 2 && operands.iter().any(|o| column(ch, o));
+    let chained_over_column = r.cmp.chained() && r.cmp.any_column();
     if !column_in_bitwise && !chained_over_column {
         return;
     }
     let mut d = msg!(COR003, expr.range());
-    if let Some(edits) = regroup(ch, c, &bitwise) {
+    if let Some(edits) = r.regroup_edits(ch) {
         d = d.with_fix(Fix::safe("Parenthesise the comparisons", edits));
     }
     ch.report(d);
 }
 
-/// Parenthesise `o0 op0 o1 op1 o2 …` split at the bare `&`/`|` operands. Only
-/// inserts parentheses: operands, comments and line breaks stay as written (an
-/// operand already in its own parentheses keeps them; the new pair goes around it).
-fn regroup(
-    ch: &Checker,
-    c: &ast::ExprCompare,
-    bitwise: &[Option<&ast::ExprBinOp>],
-) -> Option<Vec<Edit>> {
-    let ft = ch.fix_text();
-    let nested = |e: &Expr, b: &ast::ExprBinOp| bare_bitwise(ch, e, b).is_some();
-    // Each group is the (start, end, atoms) of a run of comparison atoms.
-    let mut groups: Vec<(TextSize, TextSize, usize)> = Vec::new();
-    let mut cur: Option<(TextSize, TextSize, usize)> = None;
-    let push = |cur: &mut Option<(TextSize, TextSize, usize)>, r: TextRange| {
-        *cur = Some(match *cur {
-            None => (r.start(), r.end(), 1),
-            Some((s, _, n)) => (s, r.end(), n + 1),
-        });
-    };
-    for (i, o) in c.operands.iter().enumerate() {
-        match bitwise[i] {
-            Some(b) => {
-                if nested(&b.left, b) || nested(&b.right, b) {
-                    return None;
-                }
-                push(&mut cur, ft.own_range(&b.left, b));
-                groups.extend(cur.take());
-                push(&mut cur, ft.own_range(&b.right, b));
-            }
-            None => push(&mut cur, ft.own_range(o, c)),
-        }
-    }
-    groups.extend(cur.take());
-    let edits: Vec<Edit> = groups
-        .into_iter()
-        .filter(|&(_, _, n)| n > 1)
-        .flat_map(|(s, e, _)| FixText::wrap_range(TextRange::new(s, e)))
-        .collect();
-    (!edits.is_empty()).then_some(edits)
-}
-
 // ------------------------------------------------------------------ COR007
 
-pub fn discarded_transformation(ch: &mut Checker, value: &Expr) {
+/// A value thrown away by a statement ([`Checker::discarded`]): a lazy step or a
+/// builder that never runs ([`Lost`]). `displayed`: the notebook displays the value
+/// (a cell's final statement: a DataFrame preview with eager evaluation, its schema
+/// otherwise): used, not discarded. A builder chain that never runs is still reported
+/// there.
+pub fn discarded_transformation(ch: &mut Checker, value: &Expr, displayed: bool) {
     let sev = if ch.is_notebook() {
         Severity::Warning
     } else {
         Severity::Error
     };
-    if let Some(u) = ch.model.unrun_builder(value) {
-        let call = describe::call(ch, value);
-        ch.report(
-            msg!(
-                COR007_UNRUN,
-                method_range(value),
-                call = call,
-                what = u.what(),
-                finish = u.finish()
-            )
-            .with_severity(sev),
-        );
-        return;
-    }
-    let Some(sc) = ch.model.spark_call(value) else {
-        return;
+    let variant = match ch.model.dropped(value) {
+        Lost::NeverRuns(u) => {
+            let call = describe::call(ch, value);
+            ch.report(
+                msg!(
+                    COR007_UNRUN,
+                    method_range(value),
+                    call = call,
+                    what = u.what(),
+                    finish = u.finish()
+                )
+                .with_severity(sev),
+            );
+            return;
+        }
+        _ if displayed => return,
+        Lost::LazyStep(Lazy::Frame) => &COR007,
+        Lost::LazyStep(Lazy::Source) => &COR007_SOURCE,
+        Lost::LazyStep(Lazy::Rdd) => &COR007_RDD,
+        Lost::Job | Lost::Kept => return,
     };
-    let (c, m) = (sc.call, sc.method);
-    // `checkpoint(eager=False)` / `localCheckpoint(eager=False)` only mark the frame
-    // they return: discarded, nothing is checkpointed.
-    let lazy_checkpoint = transform::checkpoint_runs_now(&sc) == Some(false);
-    if (transform::of_call(&sc).is_some_and(|r| r.side_effect()) && !lazy_checkpoint)
-        || c.arguments
-            .keywords
-            .iter()
-            .any(|k| k.arg.as_ref().is_some_and(|a| a.as_str() == "inplace"))
-    {
-        return;
-    }
-    let rt = sc.receiver_ty;
-    if !matches!(
-        rt.ty,
-        Ty::DataFrame | Ty::GroupedData | Ty::NaFunctions | Ty::StatFunctions
-    ) {
-        return;
-    }
-    if run_of_ty(rt.ty, m).is_some() && !lazy_checkpoint {
-        return;
-    }
-    let out = ch.model.ty_of(value);
-    if !matches!(out.ty, Ty::DataFrame | Ty::GroupedData) {
-        return;
-    }
-    // The Spark-call verdict: heuristic receivers (a name that merely looks like a
-    // DataFrame) need a DataFrame-only method as evidence: pandas has drop/fillna/rename
-    // too.
-    if !sparklint_semantic::evidence::reports_on(&rt, m) {
-        return;
-    }
     let call = describe::call(ch, value);
-    ch.report(msg!(COR007, method_range(value), call).with_severity(sev));
+    ch.report(msg!(variant, method_range(value), call).with_severity(sev));
 }
 
 // ------------------------------------------------------------------ COR010
 
 pub fn union_by_position(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
-    // `reduce(DataFrame.union, frames)`: the fold's one step is a DataFrame method
-    // that unions by position (the receiver's columns kept, not matched by name).
-    let model = ch.model;
-    if let Some(fold) = model.reduce_fold(c)
-        && let [step] = fold.steps.as_slice()
-        && step.call.is_none()
-        && step
-            .row
-            .is_some_and(|r| r.combine == Some(Combine::Union) && r.cols == Cols::Keep)
-    {
-        ch.report(msg!(COR010_REDUCE, step.expr.range()));
-        return;
-    }
-    let Some(sc) = ch.model.spark_call_named(expr, &["union", "unionAll"]) else {
+    // The one reading of "two frames combined by position" (transform rows + fold).
+    let Some(pc) = ch.model.positional_combine(c, expr) else {
         return;
     };
-    if !sc.is_dataframe() {
+    // A fold over frames that all have the same columns in the same order by
+    // construction (`reduce(DataFrame.union, [df.filter(c == i) for i in ..])`).
+    if pc.items.is_some_and(|items| ch.model.items_agree(items)) {
         return;
     }
-    let (recv, m) = (sc.receiver, sc.method);
-    let Some(other) = sc.arg(0, "other") else {
+    let Some((left, right)) = pc.sides else {
+        // A fold over items: the frames are not spelled out.
+        ch.report(msg!(COR010_REDUCE, pc.expr.range()));
         return;
     };
-    if !ch.model.is_dataframe(other) && !ch.model.ty_of(other).is_unknown() {
-        return;
-    }
     // Both sides have the same columns in the same order by construction: the same
     // frame after rows-only steps, the same column list selected, or one side
     // re-selected with the other's `.columns` (the oracle's columns fact).
     if ch
         .model
-        .frame_columns(recv)
-        .agrees(ch.model.frame_columns(other))
+        .frame_columns(left)
+        .agrees(ch.model.frame_columns(right))
     {
         return;
     }
-    let mut d = msg!(COR010, method_range(expr), method = m);
-    if let Expr::Attribute(a) = &*c.func {
+    let mut d = msg!(COR010, method_range(pc.expr), method = pc.method);
+    if let Some(a) = pc.attr {
         d = d.with_fix(Fix::unsafe_(
             "Replace with `unionByName`",
             vec![Edit::replace(a.attr.range, "unionByName")],
@@ -350,7 +255,7 @@ fn regex_args<'e>(ch: &Checker, c: &'e ast::ExprCall, expr: &Expr) -> Vec<(Regex
                 _ => Vec::new(),
             };
         }
-        if let Some(f) = q.strip_prefix("re.") {
+        if let Some(f) = q.strip_prefix("re.").or_else(|| q.strip_prefix("regex.")) {
             let mut out = match f {
                 "compile" | "match" | "search" | "fullmatch" | "sub" | "subn" | "split"
                 | "findall" | "finditer" => one(RegexRole::Python, "pattern", 0),
@@ -367,7 +272,26 @@ fn regex_args<'e>(ch: &Checker, c: &'e ast::ExprCall, expr: &Expr) -> Vec<(Regex
     {
         return one(RegexRole::Java, "other", 0);
     }
+    // `pattern.sub(repl, s)` on a compiled pattern (every path a `re.compile(..)`).
+    if let Expr::Attribute(a) = &*c.func
+        && matches!(a.attr.as_str(), "sub" | "subn")
+        && compiled_pattern(ch, &a.value)
+    {
+        return one(RegexRole::PythonRepl, "repl", 0);
+    }
     Vec::new()
+}
+
+/// `e` is a compiled `re` / `regex` pattern on every path through names.
+fn compiled_pattern(ch: &Checker, e: &Expr) -> bool {
+    let Some(values) = ch.model.values_of(e, Hops::DEFAULT) else {
+        return false;
+    };
+    !values.is_empty()
+        && values.iter().all(|v| {
+            matches!(v, Expr::Call(c) if ch.model.qualified_name(&c.func)
+                .is_some_and(|q| q == "re.compile" || q == "regex.compile"))
+        })
 }
 
 /// A valid escape that means something else to the regex engine than the
@@ -437,27 +361,33 @@ pub fn invalid_escape(ch: &mut Checker, expr: &Expr) {
     }
 }
 
-/// Valid-but-wrong escapes (`"\b"` = backspace, `"\1"` = chr(1)) in a regex argument;
-/// fixed (unsafe) with an `r` prefix when the regex engine then reads every escape as
-/// written. One finding per f-string (never fixed: the prefix is shared).
+/// Valid-but-wrong escapes (`"\b"` = backspace, `"\1"` = chr(1)) in a regex argument,
+/// in every literal its text is built from (names, `+`, f-string holes: the shared
+/// `text_literals`); fixed (unsafe) with an `r` prefix when the regex engine then reads
+/// every escape as written and no name shares the literal. One finding per f-string
+/// (never fixed: the prefix is shared).
 pub fn suspicious_regex_escape(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     let source = ch.source.text.as_str();
     for (role, arg) in regex_args(ch, c, expr) {
-        let mut fstring_reported = false;
-        for p in pieces(arg) {
-            if !p.is_text() || p.prefix.raw || (p.prefix.fstring && fstring_reported) {
-                continue;
+        for lit in ch.model.text_literals(arg) {
+            let mut fstring_reported = false;
+            for p in pieces(lit.expr) {
+                if !p.is_text() || p.prefix.raw || (p.prefix.fstring && fstring_reported) {
+                    continue;
+                }
+                let body = p.text(source);
+                if first_invalid(body, p.prefix.bytes).is_some() {
+                    continue; // reported by invalid_escape
+                }
+                let Some(found) = suspicious_escape(body, role) else {
+                    continue;
+                };
+                fstring_reported |= p.prefix.fstring;
+                let fix_at = p
+                    .raw_prefix_at(source, Reader::Regex)
+                    .filter(|_| !lit.through_name);
+                report_suspicious(ch, p.range.start(), body, found, fix_at);
             }
-            let body = p.text(source);
-            if first_invalid(body, p.prefix.bytes).is_some() {
-                continue; // reported by invalid_escape
-            }
-            let Some(found) = suspicious_escape(body, role) else {
-                continue;
-            };
-            fstring_reported |= p.prefix.fstring;
-            let fix_at = p.raw_prefix_at(source, Reader::Regex);
-            report_suspicious(ch, p.range.start(), body, found, fix_at);
         }
     }
 }

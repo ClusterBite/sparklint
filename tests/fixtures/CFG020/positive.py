@@ -22,18 +22,18 @@ DDL = "ALTER TABLE t SET TBLPROPERTIES (\"delta.dataSkippingNumIndexedCols\" = \
 spark.sql(DDL)  # expect: CFG020
 
 # Session defaults for new tables.
-spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", "0")  # expect: CFG020
-spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", 0)  # expect: CFG020
-spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", -1)  # expect: CFG020[info] ~"of this session) = -1 collects"
-spark.sql("SET spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols = 0")  # expect: CFG020
+spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", "0")  # expect: CFG020 later~"set back"
+spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", 0)  # expect: CFG020 later~"set back"
+spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", -1)  # expect: CFG020[info] ~"of this session) = -1 collects" later~"set back"
+spark.sql("SET spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols = 0")  # expect: CFG020 later~"set back"
 NONE = 0
-spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", NONE)  # expect: CFG020
+spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", NONE)  # expect: CFG020 later~"set back"
 session = (
     SparkSession.builder.appName("job")
-    .config("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", "0")  # expect: CFG020
+    .config("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", "0")  # expect: CFG020 later~"set back"
     .getOrCreate()
 )
-conf = SparkConf().set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", "-1")  # expect: CFG020
+conf = SparkConf().set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", "-1")  # expect: CFG020 later~"set back"
 
 
 def setup(spark: SparkSession, name: str):
@@ -41,6 +41,9 @@ def setup(spark: SparkSession, name: str):
 
 
 # Set back later in the file: still reported (as info).
-spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", "0")  # expect: CFG020
+spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", "0")  # expect: CFG020 later~"set back"
 spark.sql("CREATE TABLE raw_dump (a INT)")
 spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols", "32")
+
+# An empty column list as the session default: new tables get statistics on no column.
+spark.conf.set("spark.databricks.delta.properties.defaults.dataSkippingStatsColumns", "")  # expect: CFG020 ~"dataSkippingStatsColumns (the default for every new Delta table of this session) = '' writes no"

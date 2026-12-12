@@ -24,6 +24,7 @@
 use std::ops::Range;
 
 use super::{Kind, Tok};
+use crate::null_value::{SqlTokens, sql_null};
 
 /// One parenthesised group `( .. )`.
 #[derive(Debug, Clone)]
@@ -153,6 +154,9 @@ pub(super) struct Cmp {
     /// Which side is one literal (`'eu'`, `-1`, `TRUE`, `NULL`).
     pub left_literal: bool,
     pub right_literal: bool,
+    /// Which side is a NULL value ([`crate::null_value`]).
+    pub left_null: bool,
+    pub right_null: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,8 +361,10 @@ fn cmp(v: &View, r: Range<usize>) -> Option<Cmp> {
             let at = |op: Range<usize>, kind| {
                 let (left, right) = (r.start..op.start, op.end..r.end);
                 Some(Cmp {
-                    left_literal: literal(v, &left),
-                    right_literal: literal(v, &right),
+                    left_literal: literal(v, &left) || sql_null(v, &left),
+                    right_literal: literal(v, &right) || sql_null(v, &right),
+                    left_null: sql_null(v, &left),
+                    right_null: sql_null(v, &right),
                     left,
                     right,
                     op,
@@ -454,6 +460,16 @@ impl Default for Pred {
 struct View<'a> {
     toks: &'a [Tok],
     code: &'a str,
+}
+
+impl SqlTokens for View<'_> {
+    fn word_at(&self, i: usize) -> Option<&str> {
+        self.word(i)
+    }
+
+    fn punct_is(&self, i: usize, p: &str) -> bool {
+        self.is_punct(i, p)
+    }
 }
 
 impl View<'_> {

@@ -254,29 +254,26 @@ pub fn static_text(e: &Expr) -> Option<String> {
     }
 }
 
-/// The fixed text a string literal or f-string ENDS with: a literal's whole text, an
-/// f-string's text after its last hole (`f"/raw/{day}.csv.gz"` ends with `.csv.gz`).
-/// A question about what is written (a file extension), not the value: a value's text
-/// is `SemanticModel::exact_text`.
+/// The fixed text a string expression ENDS with, as written at `e` (names are not
+/// followed: [`crate::template::syntax_template`]): a literal's whole text, the text
+/// after the last hole of an f-string, `+`, `%` or `.format(..)` template
+/// (`f"/raw/{day}.csv.gz"`, `"/raw/" + day + ".csv.gz"` and `"/raw/%s.csv.gz" % day` end
+/// with `.csv.gz`). A question about what is written (a file extension), not the value:
+/// a value's text is `SemanticModel::exact_text`.
 pub fn fixed_tail(e: &Expr) -> Option<String> {
-    match e {
-        Expr::StringLiteral(s) => Some(s.value.to_str().to_string()),
-        Expr::FString(_) => {
-            let ps = pieces(e);
-            let after = ps
-                .iter()
-                .rposition(|p| matches!(p.kind, PieceKind::Hole(_)))
-                .map_or(0, |i| i + 1);
-            ps[after..]
-                .iter()
-                .map(|p| match p.kind {
-                    PieceKind::Text { value } => value,
-                    PieceKind::Hole(_) => None,
-                })
-                .collect()
+    let r = crate::template::syntax_template(e);
+    let mut tail: Option<&str> = None;
+    for p in &r.paths {
+        if !p.literal {
+            return None;
         }
-        _ => None,
+        match tail {
+            Some(t) if t != p.tail() => return None,
+            Some(_) => {}
+            None => tail = Some(p.tail()),
+        }
     }
+    tail.map(str::to_string)
 }
 
 /// The interpolated expressions of an f-string (format-spec interpolations included),

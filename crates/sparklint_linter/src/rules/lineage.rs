@@ -473,7 +473,8 @@ pub fn cache_use(ch: &mut Checker, n: &ast::ExprName) {
         if w > 0 {
             let repeated = ch
                 .model
-                .in_loop_not_containing(r.start(), binding.stmt_range.start());
+                .runs_since(r.start(), binding.stmt_range.start())
+                .repeats();
             let other_fn = ch.model.function_scope_at(r.start())
                 != ch.model.function_scope_at(binding.stmt_range.start());
             if repeated || other_fn {

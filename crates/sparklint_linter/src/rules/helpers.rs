@@ -41,21 +41,6 @@ pub fn paren_src(ch: &Checker, e: &Expr) -> String {
     ch.fix_text().operand(e)
 }
 
-/// `F.lit(None)`, also cast to a type (`F.lit(None).cast("string")`, `.astype(..)`):
-/// still a NULL literal.
-pub fn is_lit_none(ch: &Checker, e: &Expr) -> bool {
-    let Expr::Call(c) = e else { return false };
-    if let Expr::Attribute(a) = &*c.func
-        && matches!(a.attr.as_str(), "cast" | "astype")
-        && c.arguments.args.len() + c.arguments.keywords.len() == 1
-    {
-        return is_lit_none(ch, &a.value);
-    }
-    ch.model.is_spark_function(&c.func, "lit")
-        && c.arguments.args.len() == 1
-        && c.arguments.args[0].is_none_literal_expr()
-}
-
 const LOG_METHODS: &[&str] = &[
     "debug",
     "info",

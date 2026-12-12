@@ -6,3 +6,10 @@ spark = SparkSession.builder.getOrCreate()
 df = spark.table("t")
 e = df.isEmpty()  # expect: DBX002
 ids = [r[0] for r in df.collect()]  # expect: DBX002
+n = df.count()  # expect: DBX002
+m = dict((r.k, r.v) for r in df.select("k", "v").collect())  # expect: DBX002
+m2 = dict(((r[0], r[1]) if r[0] else (None, 0)) for r in df.collect())  # expect: DBX002
+# No fix: arguments, other steps, flatMap pairs.
+n2 = df.rdd.count(1)  # expect: DBX002
+m3 = df.rdd.map(lambda r: (r.k, r.v)).filter(lambda kv: kv[0]).collectAsMap()  # expect: DBX002
+m4 = df.rdd.flatMap(lambda r: [(r.k, r.v)]).collectAsMap()  # expect: DBX002

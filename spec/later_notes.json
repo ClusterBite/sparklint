@@ -1,0 +1,37 @@
+{
+  "notes": [
+    {
+      "id": "set-back",
+      "note": "(Set back later in this file, so it is scoped to part of the job.)",
+      "severity": "info"
+    },
+    {
+      "id": "replaced",
+      "note": "(Set again later on the same configuration before the session starts, so this value is replaced.)",
+      "severity": "info"
+    }
+  ],
+  "rules": [
+    "CFG001",
+    "CFG002",
+    "CFG007",
+    "CFG008",
+    "CFG009",
+    "CFG010",
+    "CFG011",
+    "CFG012",
+    "CFG013",
+    "CFG014",
+    "CFG015",
+    "CFG016",
+    "CFG017",
+    "CFG018",
+    "CFG019",
+    "CFG020",
+    "CFG021",
+    "CFG022",
+    "IOD019",
+    "PDS005",
+    "STM011"
+  ]
+}

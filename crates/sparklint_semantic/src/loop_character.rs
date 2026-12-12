@@ -2,7 +2,7 @@
 //! iteration (ACT005, IOD006 and the whole-project loop rules).
 //!
 //! [`crate::loop_exit`] answers "does this loop repeat the code?"
-//! ([`crate::SemanticModel::repeating_loops_at`]). This module answers the rest,
+//! ([`crate::SemanticModel::runs`]). This module answers the rest,
 //! for one loop ([`LoopCharacter`], from [`crate::SemanticModel::loop_character`]):
 //!
 //! - [`LoopCharacter::polling`]: a `while` loop waiting for something outside the
@@ -236,10 +236,10 @@ impl<'a> SemanticModel<'a> {
     }
 
     /// The loop that repeats the code at `offset`: the innermost of
-    /// [`Self::repeating_loops_at`]. Per-iteration rules judge this loop only.
-    pub fn repeating_loop_at(&self, offset: TextSize) -> Option<LoopCharacter<'_, 'a>> {
-        self.repeating_loops_at(offset)
-            .last()
+    /// [`Self::runs`]. Per-iteration rules judge this loop only.
+    pub(crate) fn repeating_loop_at(&self, offset: TextSize) -> Option<LoopCharacter<'_, 'a>> {
+        self.runs(offset)
+            .innermost()
             .map(|l| self.loop_character(l))
     }
 

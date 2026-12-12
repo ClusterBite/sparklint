@@ -208,20 +208,12 @@ pub fn collect_to_filter_roundtrip(ch: &mut Checker, c: &ast::ExprCall, expr: &E
         }
         return;
     }
-    let Some(sc) = ch.model.spark_call_named(expr, &["isin"]) else {
+    // The values an `isin(..)` test holds ([`sparklint_semantic::membership`]).
+    let Some(m) = ch.model.isin_test(expr) else {
         return;
     };
-    if sc.is(Ty::Column, "isin") {
-        let hit = c.arguments.args.iter().any(|a| {
-            let a = match a {
-                Expr::Starred(s) => &*s.value,
-                other => other,
-            };
-            collected_list(ch, a)
-        });
-        if hit {
-            ch.report(msg!(ACT008_ISIN, method_range(expr)));
-        }
+    if m.sources.iter().any(|a| collected_list(ch, a)) {
+        ch.report(msg!(ACT008_ISIN, method_range(expr)));
     }
 }
 

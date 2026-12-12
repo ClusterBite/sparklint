@@ -5,12 +5,14 @@
 pub mod checker;
 pub mod config;
 pub mod diagnostic;
+pub mod discard;
 pub mod fix;
 pub mod fix_text;
 pub mod noqa;
 pub mod overlap;
 pub mod project;
 pub mod registry;
+pub mod rewrites;
 pub mod rule_ref;
 pub mod rules;
 

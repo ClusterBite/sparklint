@@ -38,7 +38,9 @@ use ruff_python_ast::{self as ast, Expr};
 use crate::aggregates::PerGroup;
 use crate::condition;
 use crate::infer::call_arg;
+use crate::membership::Membership;
 use crate::model::SemanticModel;
+use crate::null_value::{SqlTokens, sql_null, sql_null_from, sql_null_until};
 use clauses::{ClauseKind, Clauses, Pred, PredKind, Window};
 pub use sites::{SqlSite, SqlSiteKind};
 pub use statement::{
@@ -352,6 +354,27 @@ impl SqlText {
         Some(SetPair { key, value })
     }
 
+    /// `RESET key` (Spark config): the key as written, backticks removed; `None` for a
+    /// bare `RESET` (every key the session changed), other statements and keys that are
+    /// not constant.
+    pub fn reset_key(&self) -> Option<String> {
+        if self.keyword() != Some("RESET") {
+            return None;
+        }
+        let ts = &self.statement_toks()[1..];
+        let key = self.text_of(ts)?;
+        if key.is_empty() || key.contains(char::is_whitespace) || key.contains(['{', '}', '=']) {
+            return None;
+        }
+        Some(key)
+    }
+
+    /// A bare `RESET` (Spark config): every setting the running session changed goes
+    /// back to the value the session was launched with.
+    pub fn reset_all(&self) -> bool {
+        self.keyword() == Some("RESET") && self.statement_toks().len() == 1
+    }
+
     /// Every `<keyword> ( k v, k = v, .. )` list in the statement (`OPTIONS`,
     /// `TBLPROPERTIES`), keys and values unquoted, as written.
     pub fn properties(&self, keyword: &str) -> Vec<(String, String)> {
@@ -558,39 +581,11 @@ impl SqlText {
                 .is_some_and(|p| names.iter().any(|n| n.eq_ignore_ascii_case(p)))
     }
 
-    /// Whether the query contains `NOT IN (SELECT|WITH ...)`.
+    /// Whether the query contains `NOT IN (SELECT|WITH ...)` (also spelled
+    /// `NOT (x IN (SELECT ..))`): a negated subquery membership test
+    /// ([`Self::memberships`]).
     pub fn not_in_subquery(&self) -> bool {
-        let c = self.clauses();
-        (0..self.toks.len())
-            .filter(|&i| self.word_at(i) == Some("NOT"))
-            .any(|i| {
-                (self.word_at(i + 1) == Some("IN") && self.opens_subquery(i + 2))
-                    // `NOT (x IN (SELECT ...))`: the same null-aware anti join.
-                    || c.opened_at(i + 1).is_some_and(|g| self.whole_in_subquery(g))
-            })
-    }
-
-    /// Group `g` holds exactly `<expr> IN (SELECT|WITH ...)`: its first own-level `IN`
-    /// has a plain left side (no AND / OR / NOT) and a subquery that ends the group.
-    fn whole_in_subquery(&self, g: usize) -> bool {
-        let c = self.clauses();
-        let grp = &c.groups[g];
-        let Some(close) = grp.close else {
-            return false;
-        };
-        let Some(k) =
-            (grp.open + 1..close).find(|&i| c.level[i] == Some(g) && self.word_at(i) == Some("IN"))
-        else {
-            return false;
-        };
-        let lhs = grp.open + 1..k;
-        !lhs.is_empty()
-            && !lhs
-                .into_iter()
-                .any(|i| matches!(self.word_at(i), Some("AND" | "OR" | "NOT")))
-            && self.opens_subquery(k + 1)
-            && c.group_at(k + 1)
-                .is_some_and(|h| h.close.map(|x| x + 1) == Some(close))
+        self.memberships().iter().any(|m| m.subquery && m.negated)
     }
 
     /// CUBE / ROLLUP groupings, one entry per `GROUP BY` clause that has any
@@ -776,7 +771,6 @@ impl SqlText {
     /// pairs) and named arguments (`=>`).
     pub fn null_comparisons(&self) -> Vec<NullComparison> {
         let n = self.toks.len();
-        let null = |i: usize| self.word_at(i) == Some("NULL");
         self.clauses()
             .ops
             .iter()
@@ -784,7 +778,8 @@ impl SqlText {
             .filter_map(|r| {
                 let (a, b) = (r.range.start, r.range.end);
                 // `<lhs> op NULL` / `NULL op <rhs>`
-                let with_null = (a > 0 && b < n && null(b)) || (a > 0 && null(a - 1) && b < n);
+                let with_null =
+                    a > 0 && b < n && (sql_null_from(self, b).is_some() || sql_null_until(self, a));
                 let op = &self.raw[self.toks[a].start..self.toks[b - 1].end];
                 (with_null && matches!(op, "=" | "==" | "!=" | "<>")).then(|| NullComparison {
                     op: op.to_string(),
@@ -792,6 +787,64 @@ impl SqlText {
                 })
             })
             .collect()
+    }
+
+    /// The `[NOT] IN (..)` tests of the text ([`crate::membership`]), in text order:
+    /// the `IN` comparisons of every condition tree (`WHERE` / `HAVING` / `QUALIFY` /
+    /// `ON` / `WHEN` bodies, then the whole text read as one condition, each `IN`
+    /// once), then any other `IN` (an expression in a select list or a call). A
+    /// list's items are its own-level comma items, a NULL item one asked
+    /// [`crate::null_value::sql_null`] (`NULLIF(..)` / `coalesce(NULL, ..)` are no
+    /// NULL items); polarity is the `NOT IN` operator and the `NOT` nodes directly
+    /// around the test in its tree (`NOT (x IN (..))`).
+    pub fn memberships(&self) -> Vec<Membership<'static>> {
+        let c = self.clauses();
+        let mut found: Vec<(usize, Membership<'static>)> = Vec::new();
+        for p in c.conditions.iter().map(|x| &x.pred).chain([&c.whole]) {
+            self.memberships_in(p, false, &mut found);
+        }
+        for i in 0..self.toks.len() {
+            if self.word_at(i) == Some("IN") && !found.iter().any(|(at, _)| *at == i) {
+                let not_operator = i > 0 && self.word_at(i - 1) == Some("NOT");
+                found.push((i, self.membership_at(i, not_operator, false)));
+            }
+        }
+        found.sort_by_key(|(i, _)| *i);
+        found.into_iter().map(|(_, m)| m).collect()
+    }
+
+    fn memberships_in(&self, p: &Pred, not: bool, out: &mut Vec<(usize, Membership<'static>)>) {
+        match &p.kind {
+            PredKind::Not(x) => self.memberships_in(x, !not, out),
+            PredKind::And(xs) | PredKind::Or(xs) => {
+                xs.iter().for_each(|x| self.memberships_in(x, false, out));
+            }
+            PredKind::Atom(Some(cmp)) if cmp.kind == clauses::CmpOp::In => {
+                let at = cmp.op.end - 1;
+                if !out.iter().any(|(i, _)| *i == at) {
+                    out.push((at, self.membership_at(at, cmp.op.len() > 1, not)));
+                }
+            }
+            PredKind::Atom(_) => {}
+        }
+    }
+
+    /// The membership test of the `IN` at token `at` (`not`: negated around it).
+    fn membership_at(&self, at: usize, not_operator: bool, not: bool) -> Membership<'static> {
+        let c = self.clauses();
+        let subquery = self.opens_subquery(at + 1);
+        let has_null = !subquery
+            && c.group_at(at + 1)
+                .is_some_and(|g| g.close.is_some() && g.items.iter().any(|r| sql_null(self, r)));
+        Membership {
+            expr: None,
+            column: true,
+            subquery,
+            has_null,
+            complete: true,
+            sources: Vec::new(),
+            negated: not_operator != not,
+        }
     }
 
     /// `Some(partitioned)` when window `w` is ordered with a running frame (see
@@ -1007,6 +1060,8 @@ impl SqlText {
                     },
                     left_literal: c.left_literal,
                     right_literal: c.right_literal,
+                    left_null: c.left_null,
+                    right_null: c.right_null,
                     missing_side: c.left.is_empty() || c.right.is_empty(),
                     opaque: false,
                     sides: Sides::Sql((!quoted).then(|| (side(&c.left), side(&c.right)))),
@@ -1296,6 +1351,16 @@ pub enum CatalogListing {
     Schemas,
 }
 
+impl SqlTokens for SqlText {
+    fn word_at(&self, i: usize) -> Option<&str> {
+        SqlText::word_at(self, i)
+    }
+
+    fn punct_is(&self, i: usize, p: &str) -> bool {
+        self.punct_at(i, p)
+    }
+}
+
 /// A comparison with a `NULL` literal found by [`SqlText::null_comparisons`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NullComparison {
@@ -1568,6 +1633,31 @@ mod tests {
         assert_eq!(s("SET {} = false"), None);
         assert_eq!(s("SET VAR v = 1"), None);
         assert_eq!(s("SELECT 'SET k = v'"), None);
+    }
+
+    #[test]
+    fn reset_keys() {
+        let r = |x: &str| q(x).reset_key();
+        let some = |k: &str| Some(k.to_string());
+        assert_eq!(
+            r("RESET spark.sql.adaptive.enabled"),
+            some("spark.sql.adaptive.enabled")
+        );
+        assert_eq!(
+            r("reset spark.sql.shuffle.partitions;"),
+            some("spark.sql.shuffle.partitions")
+        );
+        assert_eq!(r("RESET `spark.sql.x`"), some("spark.sql.x"));
+        assert_eq!(r("/* c */ RESET k -- why\n"), some("k"));
+        assert_eq!(r("RESET"), None);
+        assert_eq!(r("RESET;"), None);
+        assert_eq!(r("RESET {}"), None);
+        assert_eq!(r("RESET a b"), None);
+        assert_eq!(r("SET k = v"), None);
+        assert_eq!(r("SELECT 'RESET k'"), None);
+        let all = |x: &str| q(x).reset_all();
+        assert!(all("RESET") && all("reset;") && all("/* c */ RESET -- all\n"));
+        assert!(!all("RESET k") && !all("SET k = v") && !all("SELECT 'RESET'"));
     }
 
     #[test]
@@ -2001,6 +2091,40 @@ mod tests {
             "SELECT a FROM t -- WHERE a = NULL\n",
             "a = NULLIF(b, 0)",
             "a = `NULL`",
+        ] {
+            assert!(f(s).is_empty(), "{s}");
+        }
+    }
+
+    #[test]
+    fn null_in_lists() {
+        let f = |s: &str| -> Vec<bool> {
+            q(s).memberships()
+                .iter()
+                .filter(|m| m.has_null)
+                .map(|m| m.negated)
+                .collect()
+        };
+        assert_eq!(f("SELECT * FROM t WHERE a IN (1, NULL)"), vec![false]);
+        assert_eq!(f("a in (null)"), vec![false]);
+        assert_eq!(f("a NOT IN ('x', NULL, 'y')"), vec![true]);
+        assert_eq!(f("a not in(NULL,1)"), vec![true]);
+        assert_eq!(
+            f("CASE WHEN a IN (NULL, 2) THEN 1 END + (b NOT IN (3, NULL))"),
+            vec![false, true]
+        );
+        for s in [
+            "a IN (1, 2)",
+            "a NOT IN (SELECT NULL FROM s)",
+            "a IN ((SELECT b FROM s))",
+            "a IN (NULLIF(b, 0), 1)",
+            "a IN (coalesce(NULL, 1))",
+            "a IN ('NULL', 1)",
+            "a IN (`NULL`)",
+            "SELECT 'a IN (NULL)' FROM t",
+            "SELECT a FROM t -- WHERE a IN (NULL)\n",
+            "a IN (1, NULL",
+            "a = NULL",
         ] {
             assert!(f(s).is_empty(), "{s}");
         }

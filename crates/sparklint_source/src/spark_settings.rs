@@ -9,7 +9,15 @@
 //! ([`lookup`], [`owner`]); [`spellings`] gives the exact spellings of a meaning for
 //! readers of a recorded Spark properties map (Spark itself keeps keys case-sensitive).
 //!
-//! Values are read by [`crate::spark_conf`].
+//! Each row also says what kind of value the setting takes ([`Kind`]: a switch, a
+//! size, a duration, a number, one of a few words, free text or a list). A written
+//! value is parsed ONCE by its row's kind ([`Kind::parse`], Spark's own converters in
+//! [`crate::spark_conf`]) into a [`Value`]: a value that does not parse is one Spark
+//! rejects, and the kind also decides how a value is shown ([`Value::shown`]), so a
+//! setting's value and its default are always shown in the same unit
+//! ([`default_shown`]). Spark's default is stated per row ([`Row::default`]): two keys
+//! of one meaning can default differently (Delta's two compaction target sizes). A
+//! threshold a check compares values with is a [`Limit`] of a kind, shown the same way.
 
 /// Who owns a setting, which decides when a write of it takes effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +102,8 @@ pub enum Meaning {
     OptimizerExcludedRules,
     AqeOptimizerExcludedRules,
     TargetFileSize,
+    /// The target file size Delta's OPTIMIZE / auto compaction write (`longConf` bytes).
+    CompactionFileSize,
     StateStoreProvider,
     MaxRecordsPerFile,
     OpsOnDiffFrames,
@@ -103,6 +113,15 @@ pub enum Meaning {
     StreamingSchemaInference,
     /// The session's default checkpoint root for streaming queries.
     StreamingCheckpointLocation,
+    /// `static` (default) or `dynamic` partition overwrite: which partitions an
+    /// overwrite of a partitioned target replaces.
+    PartitionOverwriteMode,
+    /// Parquet reads merge the schemas of all their files (off by default; the
+    /// `mergeSchema` reader option overrides it per read).
+    ParquetMergeSchema,
+    /// ORC reads merge the schemas of all their files (Spark 3.0+, off by default; the
+    /// `mergeSchema` reader option overrides it per read).
+    OrcMergeSchema,
 }
 
 /// One catalogue row: a key, or a key family (every key starting with
@@ -120,17 +139,243 @@ pub struct Row {
     /// Spark's default value, as Spark's own config text (`"10MB"`, `"300s"`, `"200"`),
     /// for the keys whose default a check states or falls back to.
     pub default: Option<&'static str>,
+    /// The kind of value the setting takes (how Spark reads and checks it).
+    pub kind: Kind,
+    /// The per-call reader / writer option(s) that override this session setting for
+    /// one read or write (`checkpointLocation` over
+    /// `spark.sql.streaming.checkpointLocation`), usual casing; empty = none.
+    pub options: &'static [&'static str],
+    /// Values a platform accepts beyond Spark's own converter (Databricks takes
+    /// `auto` for `spark.sql.shuffle.partitions`), any casing; empty = none.
+    pub extra_values: &'static [&'static str],
 }
 
+/// The kind of value a setting takes: which of Spark's config converters reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// `booleanConf`: `true` / `false` in any casing ([`crate::spark_conf::boolean`]).
+    Bool,
+    /// `bytesConf(BYTE)`: `"10m"`, `"1g"`, `"-1"` ([`crate::spark_conf::bytes`]).
+    Bytes,
+    /// `timeConf(SECONDS)`: `"300"`, `"5min"`, `"1h"`, read as whole seconds
+    /// ([`crate::spark_conf::time_as`]).
+    Seconds,
+    /// `intConf` (Java `Int`, [`crate::spark_conf::int`]).
+    Int,
+    /// `longConf` (Java `Long`, [`crate::spark_conf::long`]).
+    Long,
+    /// A `longConf` holding a size in bytes, written without a unit suffix
+    /// (`"134217728"`; `"128mb"` is rejected): read like [`Kind::Long`], shown like
+    /// [`Kind::Bytes`].
+    ByteCount,
+    /// A string with a fixed set of values, matched in any casing (Spark's
+    /// `checkValues` after `toUpperCase`); the allowed values in their usual casing.
+    Enum(&'static [&'static str]),
+    /// Free text (a path, a class name): every value is accepted as written, quotes
+    /// included.
+    Text,
+    /// A comma-separated list of names (`Utils.stringToSeq`: items trimmed, empty
+    /// items dropped); quotes around an item are dropped too.
+    List,
+}
+
+/// A setting's value as its [`Kind`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    Bool(bool),
+    /// A size in bytes (negative = Spark's "off" / "no limit" sentinels).
+    Bytes(i64),
+    /// A duration in whole seconds.
+    Seconds(i64),
+    /// An `Int` or `Long` setting.
+    Int(i64),
+    /// One of the [`Kind::Enum`] values, in its usual casing.
+    Enum(&'static str),
+    Text(String),
+    List(Vec<String>),
+}
+
+impl Kind {
+    /// The value `text` means for a setting of this kind; `None` when Spark rejects
+    /// it (the converter throws, or the value is not one of the allowed ones).
+    pub fn parse(self, text: &str) -> Option<Value> {
+        use crate::spark_conf as conv;
+        Some(match self {
+            Kind::Bool => Value::Bool(conv::boolean(text)?),
+            Kind::Bytes => Value::Bytes(conv::bytes(text)?),
+            Kind::Seconds => Value::Seconds(conv::time_as(text, conv::TimeUnit::Seconds)?),
+            Kind::Int => Value::Int(i64::from(conv::int(text)?)),
+            Kind::Long => Value::Int(conv::long(text)?),
+            Kind::ByteCount => Value::Bytes(conv::long(text)?),
+            Kind::Enum(allowed) => Value::Enum(
+                allowed
+                    .iter()
+                    .copied()
+                    .find(|a| a.eq_ignore_ascii_case(text))?,
+            ),
+            Kind::Text => Value::Text(text.to_string()),
+            Kind::List => Value::List(
+                text.split(',')
+                    .map(|r| r.trim().trim_matches(|c| c == '\'' || c == '"').trim())
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            ),
+        })
+    }
+}
+
+impl Value {
+    /// The value as messages show it, one way per kind: sizes in the largest exact unit
+    /// (`1 GB`, `128 MB`), durations in the largest whole unit (`1 h`, `5 min`, `301
+    /// s`), switches as `true` / `false`, numbers in full, text and enum values as
+    /// written, lists joined with `, `.
+    pub fn shown(&self) -> String {
+        match self {
+            Value::Bool(b) => b.to_string(),
+            Value::Bytes(n) => human_bytes(*n),
+            Value::Seconds(s) => human_seconds(*s),
+            Value::Int(n) => n.to_string(),
+            Value::Enum(e) => e.to_string(),
+            Value::Text(t) => t.clone(),
+            Value::List(items) => items.join(", "),
+        }
+    }
+
+    /// A switch that is off.
+    pub fn is_false(&self) -> bool {
+        *self == Value::Bool(false)
+    }
+
+    /// A switch that is on.
+    pub fn is_true(&self) -> bool {
+        *self == Value::Bool(true)
+    }
+
+    /// The number of a size (bytes), duration (seconds) or count.
+    pub fn number(&self) -> Option<i64> {
+        match self {
+            Value::Bytes(n) | Value::Seconds(n) | Value::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// The text of a free-text value.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Value::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// The items of a list value (empty for any other kind).
+    pub fn items(&self) -> &[String] {
+        match self {
+            Value::List(items) => items,
+            _ => &[],
+        }
+    }
+}
+
+/// `1073741824` → `1 GB`, `10485760` → `10 MB`, `1610612736` → `1.5 GB`. The largest
+/// unit that shows the value EXACTLY (whole or one decimal) wins, so a value just past a
+/// threshold never prints as the threshold itself (`1025m` → `1025 MB`, not `1.0 GB`).
+pub fn human_bytes(n: i64) -> String {
+    const UNITS: &[(&str, i128)] = &[
+        ("TB", 1 << 40),
+        ("GB", 1 << 30),
+        ("MB", 1 << 20),
+        ("KB", 1 << 10),
+    ];
+    let n = i128::from(n);
+    for (u, m) in UNITS {
+        if n >= *m && (n * 10) % m == 0 {
+            let (whole, tenths) = (n / m, (n * 10 / m) % 10);
+            return if tenths == 0 {
+                format!("{whole} {u}")
+            } else {
+                format!("{whole}.{tenths} {u}")
+            };
+        }
+    }
+    format!("{n} bytes")
+}
+
+/// `3600` → `1 h`, `600` → `10 min`, `301` → `301 s`: the largest whole unit.
+fn human_seconds(s: i64) -> String {
+    if s >= 3600 && s % 3600 == 0 {
+        format!("{} h", s / 3600)
+    } else if s >= 60 && s % 60 == 0 {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s} s")
+    }
+}
+
+/// A threshold a check compares a setting's value with: a number in the unit of a
+/// [`Kind`] (bytes for a size, seconds for a duration), shown the way that kind shows a
+/// value ([`Value::shown`]), so a message that states it agrees with the comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub kind: Kind,
+    /// The threshold, in the kind's unit.
+    pub n: i64,
+}
+
+impl Limit {
+    /// A size limit of `n` bytes.
+    pub const fn bytes(n: i64) -> Limit {
+        Limit {
+            kind: Kind::Bytes,
+            n,
+        }
+    }
+
+    /// The limit as a [`Value`] of its kind.
+    pub fn value(self) -> Value {
+        match self.kind {
+            Kind::Bytes | Kind::ByteCount => Value::Bytes(self.n),
+            Kind::Seconds => Value::Seconds(self.n),
+            _ => Value::Int(self.n),
+        }
+    }
+
+    /// The limit as messages show it (`16 MB`).
+    pub fn shown(self) -> String {
+        self.value().shown()
+    }
+}
+
+/// The values of `spark.sql.sources.partitionOverwriteMode`.
+const OVERWRITE_MODES: &[&str] = &["static", "dynamic"];
+
 impl Row {
+    /// Spark's default of this key read as its kind ([`Row::default`], [`Kind::parse`]).
+    pub fn default_value(&self) -> Option<Value> {
+        self.kind.parse(self.default?)
+    }
+
     /// This row with Spark's default value `d` ([`Row::default`]).
     const fn with_default(mut self, d: &'static str) -> Row {
         self.default = Some(d);
         self
     }
+
+    /// This row also takes the platform values `v` ([`Row::extra_values`]).
+    const fn with_extra_values(mut self, v: &'static [&'static str]) -> Row {
+        self.extra_values = v;
+        self
+    }
+
+    /// This row overridden per call by the reader / writer option(s) `o`
+    /// ([`Row::options`]).
+    const fn with_options(mut self, o: &'static [&'static str]) -> Row {
+        self.options = o;
+        self
+    }
 }
 
-const fn key(name: &'static str, owner: Owner, meaning: Meaning) -> Row {
+const fn key(name: &'static str, owner: Owner, meaning: Meaning, kind: Kind) -> Row {
     Row {
         name,
         family: false,
@@ -138,6 +383,9 @@ const fn key(name: &'static str, owner: Owner, meaning: Meaning) -> Row {
         aliases: &[],
         meaning: Some(meaning),
         default: None,
+        kind,
+        options: &[],
+        extra_values: &[],
     }
 }
 
@@ -145,6 +393,7 @@ const fn aliased(
     name: &'static str,
     owner: Owner,
     meaning: Meaning,
+    kind: Kind,
     aliases: &'static [&'static str],
 ) -> Row {
     Row {
@@ -154,6 +403,9 @@ const fn aliased(
         aliases,
         meaning: Some(meaning),
         default: None,
+        kind,
+        options: &[],
+        extra_values: &[],
     }
 }
 
@@ -166,6 +418,9 @@ const fn launch(name: &'static str) -> Row {
         aliases: &[],
         meaning: None,
         default: None,
+        kind: Kind::Text,
+        options: &[],
+        extra_values: &[],
     }
 }
 
@@ -178,120 +433,149 @@ const fn launch_family(prefix: &'static str) -> Row {
         aliases: &[],
         meaning: None,
         default: None,
+        kind: Kind::Text,
+        options: &[],
+        extra_values: &[],
     }
 }
 
+use Kind as K;
 use Meaning as M;
 use Owner as O;
 
 /// The catalogue. Keys a check reads first (in the order readers try them), then the
 /// launch-time keys and families.
 pub const ROWS: &[Row] = &[
-    key("spark.sql.adaptive.enabled", O::Session, M::AqeEnabled),
+    key(
+        "spark.sql.adaptive.enabled",
+        O::Session,
+        M::AqeEnabled,
+        K::Bool,
+    ),
     // Databricks' own AQE switch turns AQE off the same way.
     key(
         "spark.databricks.optimizer.adaptive.enabled",
         O::Databricks,
         M::AqeEnabled,
+        K::Bool,
     ),
     key(
         "spark.sql.adaptive.coalescePartitions.enabled",
         O::Session,
         M::AqeCoalesce,
+        K::Bool,
     ),
     key(
         "spark.sql.adaptive.skewJoin.enabled",
         O::Session,
         M::AqeSkewJoin,
+        K::Bool,
     ),
     key(
         "spark.sql.autoBroadcastJoinThreshold",
         O::Session,
         M::BroadcastThreshold,
+        K::Bytes,
     )
     .with_default("10MB"),
     key(
         "spark.sql.adaptive.autoBroadcastJoinThreshold",
         O::Session,
         M::AqeBroadcastThreshold,
+        K::Bytes,
     ),
     key(
         "spark.databricks.adaptive.autoBroadcastJoinThreshold",
         O::Databricks,
         M::AqeBroadcastThreshold,
+        K::Bytes,
     ),
     key(
         "spark.sql.broadcastTimeout",
         O::Session,
         M::BroadcastTimeout,
+        K::Seconds,
     )
     .with_default("300s"),
     key(
         "spark.sql.parquet.filterPushdown",
         O::Session,
         M::ParquetFilterPushdown,
+        K::Bool,
     ),
     key(
         "spark.sql.orc.filterPushdown",
         O::Session,
         M::OrcFilterPushdown,
+        K::Bool,
     ),
     key(
         "spark.sql.csv.filterPushdown.enabled",
         O::Session,
         M::CsvFilterPushdown,
+        K::Bool,
     ),
     key(
         "spark.sql.json.filterPushdown.enabled",
         O::Session,
         M::JsonFilterPushdown,
+        K::Bool,
     ),
     key(
         "spark.sql.avro.filterPushdown.enabled",
         O::Session,
         M::AvroFilterPushdown,
+        K::Bool,
     ),
     key(
         "spark.databricks.delta.optimizeWrite.enabled",
         O::Databricks,
         M::OptimizeWrite,
+        K::Bool,
     ),
     key(
         "spark.databricks.delta.autoCompact.enabled",
         O::Databricks,
         M::AutoCompact,
+        K::Bool,
     ),
     key(
         "spark.databricks.delta.properties.defaults.autoOptimize.optimizeWrite",
         O::DeltaDefault,
         M::OptimizeWrite,
+        K::Bool,
     ),
     key(
         "spark.databricks.delta.properties.defaults.autoOptimize.autoCompact",
         O::DeltaDefault,
         M::AutoCompact,
+        K::Bool,
     ),
     key(
         "spark.databricks.io.cache.enabled",
         O::Databricks,
         M::DiskCache,
+        K::Bool,
     ),
     key(
         "spark.sql.execution.arrow.maxRecordsPerBatch",
         O::Session,
         M::ArrowMaxRecordsPerBatch,
+        K::Int,
     )
     .with_default("10000"),
     key(
         "spark.sql.files.maxPartitionBytes",
         O::Session,
         M::MaxPartitionBytes,
+        K::Bytes,
     )
     .with_default("128MB"),
     aliased(
         "spark.sql.adaptive.advisoryPartitionSizeInBytes",
         O::Session,
         M::AdvisoryPartitionSize,
+        K::Bytes,
         // Spark 3.0 name (still read as a fallback).
         &["spark.sql.adaptive.shuffle.targetPostShuffleInputSize"],
     )
@@ -300,12 +584,14 @@ pub const ROWS: &[Row] = &[
         "spark.sql.files.openCostInBytes",
         O::Session,
         M::FileOpenCost,
+        K::Bytes,
     )
     .with_default("4MB"),
     key(
         "spark.sql.adaptive.coalescePartitions.minPartitionNum",
         O::Session,
         M::MinPartitionNum,
+        K::Int,
     ),
     // Spark 2.x name: removed in 3.0 (not a fallback of minPartitionNum), so it has its
     // own meaning.
@@ -313,118 +599,229 @@ pub const ROWS: &[Row] = &[
         "spark.sql.adaptive.minNumPostShufflePartitions",
         O::Session,
         M::LegacyMinPostShufflePartitions,
+        K::Text,
     ),
     key(
         "spark.sql.codegen.wholeStage",
         O::Session,
         M::WholeStageCodegen,
+        K::Bool,
     ),
     key(
         "spark.sql.parquet.enableVectorizedReader",
         O::Session,
         M::ParquetVectorizedReader,
+        K::Bool,
     ),
     key(
         "spark.sql.orc.enableVectorizedReader",
         O::Session,
         M::OrcVectorizedReader,
+        K::Bool,
     ),
     key(
         "spark.databricks.optimizer.dynamicFilePruning",
         O::Databricks,
         M::DynamicFilePruning,
+        K::Bool,
     ),
     key(
         "spark.sql.optimizer.dynamicPartitionPruning.enabled",
         O::Session,
         M::DynamicPartitionPruning,
+        K::Bool,
     ),
-    key("spark.sql.exchange.reuse", O::Session, M::ExchangeReuse),
+    key(
+        "spark.sql.exchange.reuse",
+        O::Session,
+        M::ExchangeReuse,
+        K::Bool,
+    ),
     key(
         "spark.driver.maxResultSize",
         O::Launch,
         M::DriverMaxResultSize,
+        K::Bytes,
     )
     .with_default("1g"),
-    key("spark.shuffle.compress", O::Launch, M::ShuffleCompress),
+    key(
+        "spark.shuffle.compress",
+        O::Launch,
+        M::ShuffleCompress,
+        K::Bool,
+    ),
     key(
         "spark.shuffle.spill.compress",
         O::Launch,
         M::ShuffleSpillCompress,
+        K::Bool,
     ),
-    key("spark.broadcast.compress", O::Launch, M::BroadcastCompress),
+    key(
+        "spark.broadcast.compress",
+        O::Launch,
+        M::BroadcastCompress,
+        K::Bool,
+    ),
     key(
         "spark.sql.inMemoryColumnarStorage.compressed",
         O::Session,
         M::ColumnarCacheCompressed,
+        K::Bool,
     ),
     key(
         "spark.databricks.delta.properties.defaults.enableDeletionVectors",
         O::DeltaDefault,
         M::DeletionVectors,
+        K::Bool,
     ),
     key(
         "spark.databricks.delta.properties.defaults.dataSkippingNumIndexedCols",
         O::DeltaDefault,
         M::DataSkippingNumIndexedCols,
+        K::Int,
+    ),
+    key(
+        "spark.databricks.delta.properties.defaults.dataSkippingStatsColumns",
+        O::DeltaDefault,
+        M::DataSkippingStatsColumns,
+        K::Text,
     ),
     key(
         "spark.sql.optimizer.excludedRules",
         O::Session,
         M::OptimizerExcludedRules,
+        K::List,
     ),
     key(
         "spark.sql.adaptive.optimizer.excludedRules",
         O::Session,
         M::AqeOptimizerExcludedRules,
+        K::List,
     ),
     key(
         "spark.databricks.delta.properties.defaults.targetFileSize",
         O::DeltaDefault,
         M::TargetFileSize,
+        K::Bytes,
     ),
+    // Delta's DeltaSQLConf: plain `longConf` byte counts (`"8mb"` is rejected), each key
+    // with its own default (OPTIMIZE 1 GB, auto compaction 128 MB).
+    key(
+        "spark.databricks.delta.optimize.maxFileSize",
+        O::Databricks,
+        M::CompactionFileSize,
+        K::ByteCount,
+    )
+    .with_default("1073741824"),
+    key(
+        "spark.databricks.delta.autoCompact.maxFileSize",
+        O::Databricks,
+        M::CompactionFileSize,
+        K::ByteCount,
+    )
+    .with_default("134217728"),
     key(
         "spark.sql.streaming.stateStore.providerClass",
         O::Session,
         M::StateStoreProvider,
+        K::Text,
     ),
     key(
         "spark.sql.files.maxRecordsPerFile",
         O::Session,
         M::MaxRecordsPerFile,
-    ),
+        K::Long,
+    )
+    .with_options(&["maxRecordsPerFile"]),
     key(
         "pandas_on_Spark.compute.ops_on_diff_frames",
         O::PandasOnSpark,
         M::OpsOnDiffFrames,
+        K::Bool,
     ),
     key(
         "spark.sql.shuffle.partitions",
         O::Session,
         M::ShufflePartitions,
+        K::Int,
     )
-    .with_default("200"),
+    .with_default("200")
+    // Databricks auto-optimized shuffle.
+    .with_extra_values(&["auto"]),
     key(
         "spark.sql.streaming.schemaInference",
         O::Session,
         M::StreamingSchemaInference,
+        K::Bool,
     )
     .with_default("false"),
     key(
         "spark.sql.streaming.checkpointLocation",
         O::Session,
         M::StreamingCheckpointLocation,
-    ),
+        K::Text,
+    )
+    .with_options(&["checkpointLocation"]),
+    key(
+        "spark.sql.sources.partitionOverwriteMode",
+        O::Session,
+        M::PartitionOverwriteMode,
+        K::Enum(OVERWRITE_MODES),
+    )
+    .with_default("static")
+    .with_options(&["partitionOverwriteMode"]),
+    key(
+        "spark.sql.parquet.mergeSchema",
+        O::Session,
+        M::ParquetMergeSchema,
+        K::Bool,
+    )
+    .with_default("false")
+    .with_options(&["mergeSchema"]),
+    key(
+        "spark.sql.orc.mergeSchema",
+        O::Session,
+        M::OrcMergeSchema,
+        K::Bool,
+    )
+    .with_default("false")
+    .with_options(&["mergeSchema"]),
     // Delta table properties some check reads (never session settings).
     key(
         "delta.dataSkippingNumIndexedCols",
         O::DeltaTable,
         M::DataSkippingNumIndexedCols,
+        K::Int,
     ),
     key(
         "delta.dataSkippingStatsColumns",
         O::DeltaTable,
         M::DataSkippingStatsColumns,
+        K::Text,
+    ),
+    key(
+        "delta.autoOptimize.optimizeWrite",
+        O::DeltaTable,
+        M::OptimizeWrite,
+        K::Bool,
+    ),
+    key(
+        "delta.autoOptimize.autoCompact",
+        O::DeltaTable,
+        M::AutoCompact,
+        K::Bool,
+    ),
+    key(
+        "delta.enableDeletionVectors",
+        O::DeltaTable,
+        M::DeletionVectors,
+        K::Bool,
+    ),
+    key(
+        "delta.targetFileSize",
+        O::DeltaTable,
+        M::TargetFileSize,
+        K::Bytes,
     ),
     // Launch-time keys. Spark's SQL config registers only `spark.sql.*` /
     // `spark.connect.*` keys, so a core key set on a running session is rejected
@@ -494,6 +891,37 @@ impl Known {
     pub fn default(&self) -> Option<&'static str> {
         self.row.default
     }
+
+    /// Spark's default of this key read as its kind ([`Row::default_value`]).
+    pub fn default_value(&self) -> Option<Value> {
+        self.row.default_value()
+    }
+
+    /// The kind of value the key takes ([`Row::kind`]).
+    pub fn kind(&self) -> Kind {
+        self.row.kind
+    }
+
+    /// `text` read as this key's kind ([`Kind::parse`]; `None` = Spark rejects it).
+    pub fn parse(&self, text: &str) -> Option<Value> {
+        self.row.kind.parse(text)
+    }
+
+    /// Spark refuses to set this key to `text` on a running session: the key is a
+    /// registered `spark.sql.*` session setting, whose kind parser mirrors Spark's own
+    /// converter, the parse fails and no platform takes the value either
+    /// ([`Row::extra_values`]). Other owners' parsers (Databricks keys, launch-time
+    /// keys, Delta defaults) are not checked against their platform: `false` there.
+    pub fn spark_refuses(&self, text: &str) -> bool {
+        self.row.owner == Owner::Session
+            && starts_with_ignore_case(self.name, "spark.sql.")
+            && self.parse(text).is_none()
+            && !self
+                .row
+                .extra_values
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case(text))
+    }
 }
 
 /// The one key normalisation for matching: ASCII lower case.
@@ -540,6 +968,27 @@ pub fn default_of(meaning: Meaning) -> Option<&'static str> {
         .find_map(|r| r.default)
 }
 
+/// Spark's default of the setting `meaning` read as its row's kind ([`default_of`],
+/// [`Kind::parse`]).
+pub fn default_value(meaning: Meaning) -> Option<Value> {
+    ROWS.iter()
+        .filter(|r| !r.family && r.meaning == Some(meaning))
+        .find_map(|r| r.kind.parse(r.default?))
+}
+
+/// Spark's default of the setting `meaning` as messages show it ([`Value::shown`]: the
+/// same unit as the setting's own value).
+pub fn default_shown(meaning: Meaning) -> Option<String> {
+    default_value(meaning).map(|v| v.shown())
+}
+
+/// The setting `meaning`'s session row (the first non-family row): its kind and the
+/// per-call options that override it ([`Row::options`]).
+pub fn row_of(meaning: Meaning) -> Option<&'static Row> {
+    ROWS.iter()
+        .find(|r| !r.family && r.meaning == Some(meaning))
+}
+
 /// The display name of the setting `meaning` (its first catalogue row's name).
 pub fn name_of(meaning: Meaning) -> Option<&'static str> {
     spellings(meaning).next()
@@ -556,6 +1005,63 @@ pub fn spellings(meaning: Meaning) -> impl Iterator<Item = &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spark refuses a value only for registered `spark.sql.*` session keys, and not a
+    /// platform value it does not know (Databricks' `auto` shuffle partitions).
+    #[test]
+    fn values_spark_refuses() {
+        for (key, text, refused) in [
+            ("spark.sql.adaptive.enabled", "nope", true),
+            ("spark.sql.adaptive.enabled", "FALSE", false),
+            (
+                "spark.sql.adaptive.shuffle.targetPostShuffleInputSize",
+                "big",
+                true,
+            ),
+            ("spark.sql.shuffle.partitions", "auto", false),
+            ("spark.sql.shuffle.partitions", "many", true),
+            ("spark.sql.sources.partitionOverwriteMode", "both", true),
+            ("spark.sql.streaming.checkpointLocation", "'/x'", false),
+            ("spark.sql.adaptive.minNumPostShufflePartitions", "x", false),
+            ("spark.databricks.optimizer.adaptive.enabled", "nope", false),
+            ("spark.driver.maxResultSize", "lots", false),
+            (
+                "spark.databricks.delta.properties.defaults.autoOptimize.optimizeWrite",
+                "nope",
+                false,
+            ),
+        ] {
+            let k = lookup(key).unwrap();
+            assert_eq!(k.spark_refuses(text), refused, "{key} = {text}");
+        }
+    }
+
+    /// Per-call reader / writer options sit only on session rows and are looked up by
+    /// the setting's meaning.
+    #[test]
+    fn per_call_options() {
+        for r in ROWS.iter().filter(|r| !r.options.is_empty()) {
+            assert_eq!(r.owner, Owner::Session, "{}", r.name);
+            assert!(!r.family && r.meaning.is_some(), "{}", r.name);
+        }
+        let options = |m| row_of(m).map(|r| r.options);
+        assert_eq!(
+            options(Meaning::StreamingCheckpointLocation),
+            Some(&["checkpointLocation"][..])
+        );
+        assert_eq!(
+            options(Meaning::PartitionOverwriteMode),
+            Some(&["partitionOverwriteMode"][..])
+        );
+        assert_eq!(
+            options(Meaning::MaxRecordsPerFile),
+            Some(&["maxRecordsPerFile"][..])
+        );
+        for m in [Meaning::ParquetMergeSchema, Meaning::OrcMergeSchema] {
+            assert_eq!(options(m), Some(&["mergeSchema"][..]), "{m:?}");
+        }
+        assert_eq!(options(Meaning::StreamingSchemaInference), Some(&[][..]));
+    }
 
     #[test]
     fn rows_are_well_formed() {
@@ -646,19 +1152,16 @@ mod tests {
 
     #[test]
     fn defaults_are_spark_values() {
-        use crate::spark_conf::{TimeUnit, boolean, bytes, int, time_as};
+        use crate::spark_conf::{TimeUnit, bytes, time_as};
         for r in ROWS {
             let Some(d) = r.default else { continue };
             assert!(!r.family, "{}", r.name);
-            assert!(
-                bytes(d).is_some()
-                    || time_as(d, TimeUnit::Seconds).is_some()
-                    || int(d).is_some()
-                    || boolean(d).is_some(),
-                "{}: {d}",
-                r.name
-            );
+            assert!(r.kind.parse(d).is_some(), "{}: {d}", r.name);
         }
+        assert_eq!(
+            default_value(Meaning::PartitionOverwriteMode),
+            Some(Value::Enum("static"))
+        );
         assert_eq!(
             default_of(Meaning::BroadcastThreshold).and_then(bytes),
             Some(10 << 20)
@@ -696,5 +1199,155 @@ mod tests {
             spellings(Meaning::LegacyMinPostShufflePartitions).collect::<Vec<_>>(),
             ["spark.sql.adaptive.minNumPostShufflePartitions"]
         );
+    }
+
+    /// One table per kind: what parses (and to which value), what Spark rejects, and
+    /// how the value is shown.
+    #[test]
+    fn kinds_parse_reject_and_show() {
+        use Value as V;
+        let cases: &[(Kind, &str, Option<Value>, &str)] = &[
+            (Kind::Bool, "false", Some(V::Bool(false)), "false"),
+            (Kind::Bool, " TRUE ", Some(V::Bool(true)), "true"),
+            (Kind::Bool, "'false'", None, ""),
+            (Kind::Bool, "0", None, ""),
+            (Kind::Bytes, "32g", Some(V::Bytes(32 << 30)), "32 GB"),
+            (Kind::Bytes, "1g", Some(V::Bytes(1 << 30)), "1 GB"),
+            (Kind::Bytes, "10485760", Some(V::Bytes(10 << 20)), "10 MB"),
+            (Kind::Bytes, "1025m", Some(V::Bytes(1025 << 20)), "1025 MB"),
+            (Kind::Bytes, "-1", Some(V::Bytes(-1)), "-1 bytes"),
+            (Kind::Bytes, "1.5g", None, ""),
+            (Kind::Bytes, "'16m'", None, ""),
+            (Kind::Bytes, "auto", None, ""),
+            (Kind::Seconds, "3600", Some(V::Seconds(3600)), "1 h"),
+            (Kind::Seconds, "300s", Some(V::Seconds(300)), "5 min"),
+            (Kind::Seconds, "10min", Some(V::Seconds(600)), "10 min"),
+            (Kind::Seconds, "301", Some(V::Seconds(301)), "301 s"),
+            (Kind::Seconds, "1500ms", Some(V::Seconds(1)), "1 s"),
+            (Kind::Seconds, "-1", Some(V::Seconds(-1)), "-1 s"),
+            (Kind::Seconds, "10sec", None, ""),
+            (Kind::Seconds, "1.5h", None, ""),
+            (Kind::Int, " 400 ", Some(V::Int(400)), "400"),
+            (Kind::Int, "-1", Some(V::Int(-1)), "-1"),
+            (Kind::Int, "2147483648", None, ""),
+            (Kind::Int, "10k", None, ""),
+            (
+                Kind::Long,
+                "2147483648",
+                Some(V::Int(2_147_483_648)),
+                "2147483648",
+            ),
+            (Kind::Long, "1e6", None, ""),
+            (Kind::ByteCount, "1048576", Some(V::Bytes(1 << 20)), "1 MB"),
+            (
+                Kind::ByteCount,
+                "16777215",
+                Some(V::Bytes((16 << 20) - 1)),
+                "16777215 bytes",
+            ),
+            (Kind::ByteCount, "8mb", None, ""),
+            (Kind::ByteCount, "-1", Some(V::Bytes(-1)), "-1 bytes"),
+            (
+                Kind::Enum(OVERWRITE_MODES),
+                "DYNAMIC",
+                Some(V::Enum("dynamic")),
+                "dynamic",
+            ),
+            (Kind::Enum(OVERWRITE_MODES), "'dynamic'", None, ""),
+            (Kind::Enum(OVERWRITE_MODES), "auto", None, ""),
+            (
+                Kind::Text,
+                "'/chk'",
+                Some(V::Text("'/chk'".into())),
+                "'/chk'",
+            ),
+            (
+                Kind::List,
+                "a.B, 'c.D', ,",
+                Some(V::List(vec!["a.B".into(), "c.D".into()])),
+                "a.B, c.D",
+            ),
+            (Kind::List, " ", Some(V::List(vec![])), ""),
+        ];
+        for (kind, text, want, shown) in cases {
+            let got = kind.parse(text);
+            assert_eq!(&got, want, "{kind:?} {text:?}");
+            if let Some(v) = got {
+                assert_eq!(v.shown(), *shown, "{kind:?} {text:?}");
+            }
+        }
+    }
+
+    /// A setting's value and its default are shown in the same unit.
+    #[test]
+    fn defaults_shown_like_values() {
+        for (m, want) in [
+            (Meaning::BroadcastTimeout, "5 min"),
+            (Meaning::DriverMaxResultSize, "1 GB"),
+            (Meaning::MaxPartitionBytes, "128 MB"),
+            (Meaning::FileOpenCost, "4 MB"),
+            (Meaning::ArrowMaxRecordsPerBatch, "10000"),
+            (Meaning::ShufflePartitions, "200"),
+            (Meaning::StreamingSchemaInference, "false"),
+        ] {
+            assert_eq!(default_shown(m).as_deref(), Some(want), "{m:?}");
+        }
+        assert_eq!(default_shown(Meaning::AqeEnabled), None);
+        // Two keys of one meaning with their own defaults: each row states its own.
+        for (key, want) in [
+            ("spark.databricks.delta.optimize.maxFileSize", "1 GB"),
+            ("spark.databricks.delta.autoCompact.maxFileSize", "128 MB"),
+        ] {
+            let shown = lookup(key)
+                .and_then(|k| k.default_value())
+                .map(|v| v.shown());
+            assert_eq!(shown.as_deref(), Some(want), "{key}");
+        }
+    }
+
+    /// A limit compares in its kind's unit and is shown like a value of that kind.
+    #[test]
+    fn limits_shown_like_values() {
+        for (l, want) in [
+            (Limit::bytes(16 << 20), "16 MB"),
+            (Limit::bytes(8 << 30), "8 GB"),
+            (Limit::bytes(3 << 29), "1.5 GB"),
+            (
+                Limit {
+                    kind: Kind::Seconds,
+                    n: 300,
+                },
+                "5 min",
+            ),
+            (
+                Limit {
+                    kind: Kind::Int,
+                    n: 500,
+                },
+                "500",
+            ),
+        ] {
+            assert_eq!(l.shown(), want, "{l:?}");
+        }
+    }
+
+    #[test]
+    fn human_bytes_is_exact() {
+        let cases: &[(i64, &str)] = &[
+            (1 << 30, "1 GB"),
+            (3 << 29, "1.5 GB"),
+            (1025 << 20, "1025 MB"),
+            (2049 << 20, "2049 MB"),
+            (8191 << 10, "8191 KB"),
+            (10 << 20, "10 MB"),
+            (4096, "4 KB"),
+            ((1 << 30) + 1, "1073741825 bytes"),
+            (512, "512 bytes"),
+            (4 << 50, "4096 TB"),
+            (i64::MAX, "9223372036854775807 bytes"),
+        ];
+        for (n, want) in cases {
+            assert_eq!(human_bytes(*n), *want, "{n}");
+        }
     }
 }

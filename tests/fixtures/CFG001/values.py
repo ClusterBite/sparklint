@@ -25,15 +25,15 @@ for k, v in LOADED.items():
 BASE = {"spark.sql.adaptive.enabled": "false"}
 ALIAS = BASE
 for k, v in ALIAS.items():
-    spark.conf.set(k, v)  # expect: CFG001
+    spark.conf.set(k, v)  # expect: CFG001 later~"set back"
 
 for k, v in {("spark.sql.adaptive.enabled", "false")}:
-    spark.conf.set(k, v)  # expect: CFG001
+    spark.conf.set(k, v)  # expect: CFG001 later~"set back"
 
 # SparkConf.setAll over a name bound to pairs, or a dict's items.
 PAIRS = [("spark.sql.adaptive.enabled", "false")]
-SparkConf().setAll(PAIRS)  # expect: CFG001
-SparkConf().setAll({"spark.sql.adaptive.enabled": "false"}.items())  # expect: CFG001
+SparkConf().setAll(PAIRS)  # expect: CFG001 later~"set back"
+SparkConf().setAll({"spark.sql.adaptive.enabled": "false"}.items())  # expect: CFG001 later~"set back"
 
 # Builder config(map=...) with a dict bound in an if/else.
 if os.environ.get("LOCAL"):

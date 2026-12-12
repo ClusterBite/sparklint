@@ -15,7 +15,7 @@ use crate::origin::{self, Maker};
 use crate::pandas_api::{self, Shape};
 use crate::returns;
 use crate::sql::SqlText;
-use crate::transform::{self, Cols, Combine, Rows, Transform};
+use crate::transform::{self, Combine, Rows, Transform};
 use crate::types::{Confidence, Elem, Ty, TypeInfo};
 use crate::values::Hops;
 
@@ -70,13 +70,16 @@ pub(crate) const BUILTINS: &[&str] = &[
     "exit",
 ];
 
-/// Static text of a string literal or f-string (interpolations become `{}`), see
-/// [`crate::literal::static_text`].
-pub fn static_text(e: &Expr) -> Option<String> {
-    crate::literal::static_text(e)
+/// Positional argument `i` or keyword `kw` of a call.
+/// The argument values of `c` (positional and keyword).
+fn call_reads(c: &ast::ExprCall) -> Vec<&Expr> {
+    c.arguments
+        .args
+        .iter()
+        .chain(c.arguments.keywords.iter().map(|k| &k.value))
+        .collect()
 }
 
-/// Positional argument `i` or keyword `kw` of a call.
 pub fn call_arg<'e>(call: &'e ast::ExprCall, i: usize, kw: &str) -> Option<&'e Expr> {
     if let Some(k) = call
         .arguments
@@ -117,6 +120,56 @@ pub fn is_logger_name(name: &str) -> bool {
     n == "log" || n == "logger" || n == "logging" || n.ends_with("_logger") || n.ends_with("_log")
 }
 
+/// A name a Databricks notebook defines before the first cell runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotebookGlobal {
+    pub name: &'static str,
+    pub ty: Ty,
+    /// Only the platform defines it (IPython has a builtin `display` of its own), so
+    /// using it undefined says the code runs with a live session.
+    pub platform_only: bool,
+}
+
+/// The notebook globals (name -> type): the one list type inference, the
+/// session-already-running evidence and the notebook-context rules read.
+pub const NOTEBOOK_GLOBALS: &[NotebookGlobal] = &[
+    NotebookGlobal {
+        name: "spark",
+        ty: Ty::SparkSession,
+        platform_only: true,
+    },
+    NotebookGlobal {
+        name: "sc",
+        ty: Ty::SparkContext,
+        platform_only: true,
+    },
+    NotebookGlobal {
+        name: "sqlContext",
+        ty: Ty::SqlContext,
+        platform_only: true,
+    },
+    NotebookGlobal {
+        name: "dbutils",
+        ty: Ty::DbUtils,
+        platform_only: true,
+    },
+    NotebookGlobal {
+        name: "displayHTML",
+        ty: Ty::Function,
+        platform_only: true,
+    },
+    NotebookGlobal {
+        name: "display",
+        ty: Ty::Function,
+        platform_only: false,
+    },
+];
+
+/// The notebook global called `name`, if there is one.
+pub fn notebook_global(name: &str) -> Option<&'static NotebookGlobal> {
+    NOTEBOOK_GLOBALS.iter().find(|g| g.name == name)
+}
+
 impl<'a> SemanticModel<'a> {
     /// The canonical qualified name an expression refers to, if it resolves to an
     /// import (or a builtin), e.g. `F.col` → `pyspark.sql.functions.col`.
@@ -129,7 +182,7 @@ impl<'a> SemanticModel<'a> {
                     if BUILTINS.contains(&name) {
                         return Some(format!("builtins.{name}"));
                     }
-                    if matches!(name, "display" | "displayHTML") {
+                    if notebook_global(name).is_some_and(|g| g.ty == Ty::Function) {
                         return Some(format!("databricks.{name}"));
                     }
                     if self.star_functions && api::api().function(name).is_some() {
@@ -365,14 +418,9 @@ impl<'a> SemanticModel<'a> {
         if let Some((_, t)) = self.opts.known_globals.iter().find(|(n, _)| n == name) {
             return TypeInfo::certain(*t);
         }
-        let nb = match name {
-            "spark" => Some(Ty::SparkSession),
-            "sc" => Some(Ty::SparkContext),
-            "sqlContext" => Some(Ty::SqlContext),
-            "dbutils" => Some(Ty::DbUtils),
-            _ => None,
-        };
-        if let Some(t) = nb {
+        let global = notebook_global(name);
+        // The display helpers are callables wherever they are defined.
+        if let Some(t) = global.map(|g| g.ty).filter(|t| *t != Ty::Function) {
             if self.opts.is_notebook {
                 return TypeInfo::certain(t);
             }
@@ -380,7 +428,7 @@ impl<'a> SemanticModel<'a> {
                 return TypeInfo::likely(t);
             }
         }
-        if BUILTINS.contains(&name) || matches!(name, "display" | "displayHTML") {
+        if BUILTINS.contains(&name) || global.is_some_and(|g| g.ty == Ty::Function) {
             return TypeInfo::certain(Ty::Function);
         }
         TypeInfo::UNKNOWN
@@ -464,7 +512,11 @@ impl<'a> SemanticModel<'a> {
                 // `df[["a", "b"]]`: the frame's facts, but other columns.
                 Expr::List(_) | Expr::Tuple(_) => TypeInfo {
                     facts: Facts {
-                        columns: Columns::Unknown,
+                        columns: self.made_columns(
+                            s.range,
+                            self.receiver_columns(&s.value, v.facts.columns),
+                            &[&s.slice],
+                        ),
                         ..v.facts
                     },
                     ..v
@@ -504,6 +556,8 @@ impl<'a> SemanticModel<'a> {
             }
             // `pdf["x"]`, `pdf[mask]`, `pdf.loc[...]`, `arr[0]`: still pandas / numpy.
             t if t.is_local_data() => non_spark(v),
+            // `col["k"]` / `col[0]` (getItem / getField) and `col[1:3]` (substr): a Column.
+            Ty::Column => TypeInfo::certain(Ty::Column).with_confidence(v.confidence),
             Ty::Dict | Ty::Row | Ty::Tuple => TypeInfo::UNKNOWN,
             _ => TypeInfo::UNKNOWN,
         }
@@ -793,6 +847,11 @@ impl<'a> SemanticModel<'a> {
                         reduced: mi.returns == Ty::DataFrame,
                         ..kept
                     };
+                    // The aggregate's (or `pivot`'s) own columns.
+                    if matches!(mi.returns, Ty::DataFrame | Ty::GroupedData) {
+                        t.facts.columns =
+                            self.made_columns(c.range(), recv.facts.columns, &call_reads(c));
+                    }
                     t
                 }
                 None => TypeInfo::UNKNOWN,
@@ -906,7 +965,8 @@ impl<'a> SemanticModel<'a> {
     /// The [`Step`] a transformation row `r`, called as `c`, is: a cache, a join /
     /// union / zip with the first argument's facts, a limit (its bound read from the
     /// arguments), an aggregate, a describe, a reduction, the pairs' values, a
-    /// rows-only step, or another step.
+    /// rows-only step, a step changing the columns its constant arguments name, or
+    /// another step.
     fn row_step(&self, r: &Transform, c: &ast::ExprCall) -> Step {
         let args = &c.arguments.args;
         if r.cache.is_some() {
@@ -916,7 +976,7 @@ impl<'a> SemanticModel<'a> {
             (Some(k @ (Combine::Join | Combine::Union | Combine::Zip)), _) => Step::Combine {
                 union: k == Combine::Union,
                 other: args.first().map(|a| self.ty_of(a).facts),
-                keeps_columns: r.keeps_columns(self, c),
+                keeps_columns: r.keeps_columns(self, Some(c)),
             },
             (_, Rows::Limit) => Step::Limit(
                 args.first()
@@ -928,8 +988,8 @@ impl<'a> SemanticModel<'a> {
             (_, Rows::Describe) => Step::Describe,
             (_, Rows::Reduce) => Step::Reduce,
             (_, Rows::Values) => Step::Values,
-            (_, Rows::Other) if r.cols == Cols::Keep => Step::Keep,
-            (_, Rows::Other) => Step::Other,
+            (_, Rows::Other) if r.keeps_columns(self, Some(c)) => Step::Keep,
+            (_, Rows::Other) => r.derived_shape(self, c).map_or(Step::Other, Step::Derive),
         }
     }
 
@@ -1019,10 +1079,23 @@ impl<'a> SemanticModel<'a> {
             "first" => return rows(Ty::Row, Some(1)),
             "toPandas" => return rows(Ty::PandasFrame, recv.facts.bounded),
             "transform" => {
-                if let Some(Expr::Name(n)) = args.first()
-                    && let [b] = self.reaching(n)
-                    && let Some(s) = self.binding(*b).def_scope
-                    && let Some(t) = self.local_function_return(s)
+                // What the function in the callback slot returns: a same-file def's
+                // return type, or the body of an inline lambda (its parameter is the
+                // receiver, see `crate::callback`).
+                let (i, kw) = crate::callback::TRANSFORM.slot;
+                let func = call_arg(c, i, kw);
+                let returned = match func {
+                    Some(Expr::Name(n)) => match self.reaching(n) {
+                        [b] => self
+                            .binding(*b)
+                            .def_scope
+                            .and_then(|s| self.local_function_return(s)),
+                        _ => None,
+                    },
+                    Some(Expr::Lambda(l)) => Some(self.ty_of(&l.body)),
+                    _ => None,
+                };
+                if let Some(t) = returned
                     && t.is_dataframe()
                 {
                     return t;
@@ -1058,6 +1131,13 @@ impl<'a> SemanticModel<'a> {
             // `df.writeTo(t)`: a fresh builder.
             if mi.returns.is_io_builder() {
                 t.facts.fresh_builder = Facts::FRESH_BUILDER.fresh_builder;
+            }
+            // `df.groupBy(..)`: the frames its aggregates make start from here.
+            if mi.returns == Ty::GroupedData
+                && let Expr::Attribute(a) = &*c.func
+            {
+                let recv_cols = self.receiver_columns(&a.value, recv.facts.columns);
+                t.facts.columns = self.made_columns(c.range(), recv_cols, &call_reads(c));
             }
             return t;
         }
@@ -1097,7 +1177,10 @@ impl<'a> SemanticModel<'a> {
             recv.facts.columns = self.receiver_columns(&a.value, recv.facts.columns);
         }
 
-        let facts = recv.facts.after(&step);
+        let mut facts = recv.facts.after(&step);
+        if facts.columns == Columns::Unknown {
+            facts.columns = self.made_columns(c.range(), recv.facts.columns, &call_reads(c));
+        }
         TypeInfo::certain(Ty::DataFrame)
             .with_confidence(conf)
             .with_facts(facts)

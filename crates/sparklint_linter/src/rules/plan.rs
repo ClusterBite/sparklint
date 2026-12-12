@@ -26,6 +26,7 @@ use super::msg::Msg;
 use super::plan_facts::small_side;
 use crate::checker::{Checker, Node};
 use crate::diagnostic::{Edit, Fix, Severity};
+use crate::fix_text::Named;
 use crate::msg;
 
 /// PRF004/012/015/022/023/024/025/026/027/032/035/036 (see [`super::Rule`]).
@@ -254,7 +255,7 @@ const PRF022: Msg = Msg::new(
 
 /// `a` or its in-a-loop twin `b`, as `expr` repeats in a loop.
 fn loop_variant(ch: &Checker, expr: &Expr, a: &'static Msg, b: &'static Msg) -> &'static Msg {
-    if ch.model.in_repeating_loop(expr) {
+    if ch.model.runs(expr.start()).repeats() {
         b
     } else {
         a
@@ -521,12 +522,15 @@ pub fn collect_dedup_redundant(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr)
         &PRF015_SET
     };
     let mut d = msg!(v, expr.range());
-    // Fix: only for `<mod>.collect_list(...)` so the replacement name resolves.
-    if let Expr::Attribute(fa) = &*inner.func {
-        let module = ch.slice(fa.value.range());
+    // Fix: only where a name for `collect_set` reaches (an import of it or its module).
+    let collect_set = ch.fix_text().name_for(
+        Named::Function("pyspark.sql.functions.collect_set"),
+        expr.range(),
+    );
+    if let Some(collect_set) = collect_set {
         let args = ch.slice(inner.arguments.range);
         let over_src = over.map(|r| ch.slice(r)).unwrap_or("");
-        let text = format!("{module}.collect_set{args}{over_src}");
+        let text = format!("{collect_set}{args}{over_src}");
         // An ordered window keeps collect_list order; collect_set does not.
         let order_sensitive =
             kind == "collect_list" && (over.is_some() || order_sensitive_parent(ch, expr));
@@ -643,7 +647,7 @@ pub fn cube_many_columns(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     let Some(cube) = msg else {
         return;
     };
-    let in_loop = ch.model.in_repeating_loop(expr);
+    let in_loop = ch.model.runs(expr.start()).repeats();
     let d = match cube {
         Cube::Single { sql, op, n, sets } => {
             let v = match (sql, in_loop) {

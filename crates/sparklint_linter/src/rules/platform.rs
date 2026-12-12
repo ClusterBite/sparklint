@@ -2,7 +2,7 @@
 //! DBX003 input-file-name, DBX016 list-tables-existence-check.
 
 use ruff_python_ast::{self as ast, Expr, ExprContext, OperatorPrecedence, Stmt};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use sparklint_semantic::chain::{End, Tree, Walk};
 use sparklint_semantic::columns::ColumnRefs;
 use sparklint_semantic::pulled::Holds;
@@ -15,8 +15,9 @@ use super::helpers::*;
 use super::msg::Msg;
 use crate::checker::{Checker, Node};
 use crate::diagnostic::{Diagnostic, Edit, Fix, Severity};
-use crate::fix_text::{fresh_name, one_line};
+use crate::fix_text::{Named, fresh_name, one_line};
 use crate::msg;
+use crate::rewrites;
 
 /// DBX001/002/003/016 (see [`super::Rule`]).
 pub const RULES: &[Rule] = &[
@@ -108,14 +109,26 @@ fn context_use_fix(ch: &Checker, session: Option<&str>) -> Option<Fix> {
     let Some(Node::Expr(Expr::Attribute(pa))) = ch.parent() else {
         return None;
     };
+    if pa.ctx != ExprContext::Load {
+        return None;
+    }
     match pa.attr.as_str() {
-        "applicationId" => {
+        // Read-only properties the session answers itself: `SparkContext.version`
+        // is the session's `version`, `appName` / `applicationId` are conf reads.
+        "version" | "appName" | "applicationId" => {
             let s = session?;
-            let text = format!("{s}.conf.get(\"spark.app.id\")");
-            Some(Fix::unsafe_(
-                format!("Replace with `{text}`"),
-                vec![Edit::replace(pa.range, text)],
-            ))
+            let (row, text) = match pa.attr.as_str() {
+                "version" => (rewrites::SESSION_VERSION, format!("{s}.version")),
+                "appName" => (
+                    rewrites::SESSION_APP_NAME,
+                    format!("{s}.conf.get(\"spark.app.name\")"),
+                ),
+                _ => (
+                    rewrites::SESSION_APP_ID,
+                    format!("{s}.conf.get(\"spark.app.id\")"),
+                ),
+            };
+            row.fix(ch, pa.range, text, false)
         }
         "setLogLevel" => {
             let Some(Node::Expr(Expr::Call(c))) = ch.ancestor(1) else {
@@ -181,7 +194,9 @@ pub fn spark_context_access(ch: &mut Checker, expr: &Expr) {
         }
         Expr::Name(n) if n.ctx == ExprContext::Load => {
             let name = n.id.as_str();
-            if !matches!(name, "sc" | "sqlContext") {
+            if !sparklint_semantic::notebook_global(name)
+                .is_some_and(|g| matches!(g.ty, Ty::SparkContext | Ty::SqlContext))
+            {
                 return;
             }
             if !ch.model.use_site(n).is_some_and(|u| u.reaching.is_empty()) {
@@ -194,8 +209,11 @@ pub fn spark_context_access(ch: &mut Checker, expr: &Expr) {
             if context_guarded(ch, n.range, GLOBAL_ERRORS) {
                 return;
             }
+            // `sc` is the notebook session's context: its reads become the session's,
+            // spelled by whatever name holds that session here (none: no rewrite).
             let fix = if name == "sc" && ch.is_notebook() {
-                context_use_fix(ch, Some("spark"))
+                let session = ch.fix_text().name_for(Named::Session, n.range);
+                context_use_fix(ch, session.as_deref())
             } else {
                 None
             };
@@ -233,12 +251,14 @@ pub fn rdd_access(ch: &mut Checker, a: &ast::ExprAttribute, expr: &Expr) {
         && pc.func.range() == pa.range
     {
         match pa.attr.as_str() {
-            "isEmpty" if has_no_args(pc) && ch.settings.spark_version >= (3, 3) => {
-                let text = format!("{base}.isEmpty()");
-                fix = Some(Fix::unsafe_(
-                    format!("Replace with `{text}`"),
-                    vec![Edit::replace(pc.range(), text)],
-                ));
+            // ACT006's edit, with its safety: the frame is written at the site.
+            "isEmpty" if has_no_args(pc) => {
+                fix = rewrites::rdd_is_empty_fix(ch, expr, pc.range());
+            }
+            // Same count as the RDD's: the frame's own action, without pickling rows.
+            "count" if has_no_args(pc) => {
+                let text = format!("{base}.count()");
+                fix = rewrites::FRAME_COUNT.fix(ch, pc.range(), text, false);
             }
             "map" | "flatMap" => {
                 if let [Expr::Lambda(l)] = pc.arguments.args.as_slice()
@@ -247,15 +267,20 @@ pub fn rdd_access(ch: &mut Checker, a: &ast::ExprAttribute, expr: &Expr) {
                     && params.len() == 1
                     && let Some(p) = params.iter_non_variadic_params().next()
                     && let Some(Node::Expr(Expr::Attribute(ca))) = ch.ancestor(2)
-                    && ca.attr.as_str() == "collect"
+                    && (ca.attr.as_str() == "collect"
+                        || (ca.attr.as_str() == "collectAsMap" && pa.attr.as_str() == "map"))
                     && let Some(Node::Expr(Expr::Call(cc))) = ch.ancestor(3)
                     && cc.func.range() == ca.range
                     && has_no_args(cc)
                 {
                     let body = ch.slice(l.body.range());
                     let pname = p.parameter.name.as_str();
-                    // `flatMap` flattens what the lambda returns: one more `for`.
-                    let text = if pa.attr.as_str() == "map" {
+                    // `flatMap` flattens what the lambda returns: one more `for`;
+                    // `collectAsMap` builds a dict from the (key, value) pairs.
+                    let text = if ca.attr.as_str() == "collectAsMap" {
+                        let pair = ch.fix_text().at_least(&l.body, OperatorPrecedence::Or);
+                        Some(format!("dict({pair} for {pname} in {base}.collect())"))
+                    } else if pa.attr.as_str() == "map" {
                         Some(format!("[{body} for {pname} in {base}.collect()]"))
                     } else {
                         fresh_name(body, &[pname], FLAT_NAMES).map(|v| {
@@ -266,10 +291,7 @@ pub fn rdd_access(ch: &mut Checker, a: &ast::ExprAttribute, expr: &Expr) {
                     if one_line(&[body])
                         && let Some(text) = text
                     {
-                        fix = Some(Fix::unsafe_(
-                            format!("Replace with `{text}`"),
-                            vec![Edit::replace(cc.range(), text)],
-                        ));
+                        fix = rewrites::FRAME_COLLECT.fix(ch, cc.range(), text, false);
                     }
                 }
             }
@@ -312,8 +334,11 @@ pub fn input_file_name(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
             continue;
         }
         let mut d = file_func_msg(func, field, expr.range());
-        if let Expr::Attribute(fa) = &*c.func {
-            let text = format!("{}.col(\"_metadata.{field}\")", ch.slice(fa.value.range()));
+        let col = ch
+            .fix_text()
+            .name_for(Named::Function("pyspark.sql.functions.col"), expr.range());
+        if let Some(col) = col {
+            let text = format!("{col}(\"_metadata.{field}\")");
             d = d.with_fix(Fix::unsafe_(
                 format!("Replace with `{text}`"),
                 vec![Edit::replace(expr.range(), text)],
@@ -520,7 +545,13 @@ fn comp_targets(t: &Expr) -> Vec<&str> {
     }
 }
 
-fn report_listing_lookup(ch: &mut Checker, kind: Listed, range: TextRange) {
+/// Reports the listing at `range` for a lookup at `at`. A listing held in a name and
+/// looked up inside a loop that does not repeat the listing itself (listed once, many
+/// lookups) is not reported.
+fn report_listing_lookup(ch: &mut Checker, kind: Listed, range: TextRange, at: TextSize) {
+    if ch.model.runs_since(at, range.start()).repeats() {
+        return;
+    }
     let what = match kind {
         Listed::Tables => "table",
         Listed::Schemas => "schema",
@@ -528,7 +559,7 @@ fn report_listing_lookup(ch: &mut Checker, kind: Listed, range: TextRange) {
     let api = exists_api(kind);
     // The listing call is a comprehension's iterable (evaluated once), so only
     // enclosing loops count.
-    let d = if ch.model.in_repeating_loop(&range) {
+    let d = if ch.model.runs(range.start()).repeats() {
         msg!(DBX016_LOOP, range, what, api).with_severity(Severity::Warning)
     } else {
         msg!(DBX016, range, what, api)
@@ -569,7 +600,7 @@ pub fn list_tables_existence_check(ch: &mut Checker, expr: &Expr) {
             if has_name_equality(elt, &targets)
                 || g.ifs.iter().any(|i| has_name_equality(i, &targets))
             {
-                report_listing_lookup(ch, kind, range);
+                report_listing_lookup(ch, kind, range, g.iter.start());
             }
         }
         // x in [t.name for t in spark.catalog.listTables(db)]
@@ -591,19 +622,23 @@ pub fn list_tables_existence_check(ch: &mut Checker, expr: &Expr) {
                     // The comprehension itself already reports an equality lookup.
                     let own = g.ifs.iter().any(|i| has_name_equality(i, &targets))
                         || has_name_equality(elt.as_ref(), &targets);
-                    (!own && is_name_ref(elt.as_ref(), &targets)).then_some((k, r))
+                    (!own && is_name_ref(elt.as_ref(), &targets)).then_some((k, r, g.iter.start()))
                 }),
-                _ => listing(ch, rhs),
+                _ => listing(ch, rhs).map(|(k, r)| (k, r, rhs.start())),
             };
-            if let Some((kind, range)) = hit {
-                report_listing_lookup(ch, kind, range);
+            if let Some((kind, range, at)) = hit {
+                report_listing_lookup(ch, kind, range, at);
             }
         }
         _ => {}
     }
 }
 
-/// `for t in spark.catalog.listTables(db): if t.name == x: ...`
+/// `for t in spark.catalog.listTables(db): if t.name == x: ...`. The loop body must do
+/// nothing but name tests: every statement is an `if` / `elif` / `else` chain whose
+/// branches either test a name with `==` or only `continue` / `pass` (skipping
+/// temporary views). Any other work per row (an `else` that processes the rest, a
+/// statement after the test) means the loop handles every table, not one.
 pub fn list_tables_existence_loop(ch: &mut Checker, stmt: &Stmt) {
     let Stmt::For(f) = stmt else { return };
     let Some((kind, range)) = listing(ch, &f.iter) else {
@@ -613,18 +648,28 @@ pub fn list_tables_existence_loop(ch: &mut Checker, stmt: &Stmt) {
     if targets.is_empty() {
         return;
     }
-    let hit = f.body.iter().any(|s| match s {
-        Stmt::If(i) => {
-            has_name_equality(&i.test, &targets)
-                || i.elif_else_clauses
-                    .iter()
-                    .filter_map(|c| c.test.as_ref())
-                    .any(|t| has_name_equality(t, &targets))
+    let skips = |body: &[Stmt]| {
+        body.iter()
+            .all(|s| matches!(s, Stmt::Continue(_) | Stmt::Pass(_)))
+    };
+    let mut hit = false;
+    for s in &f.body {
+        let Stmt::If(i) = s else { return };
+        let clauses = std::iter::once((Some(&*i.test), i.body.as_slice())).chain(
+            i.elif_else_clauses
+                .iter()
+                .map(|c| (c.test.as_ref(), c.body.as_slice())),
+        );
+        for (test, body) in clauses {
+            if test.is_some_and(|t| has_name_equality(t, &targets)) {
+                hit = true;
+            } else if !skips(body) {
+                return;
+            }
         }
-        _ => false,
-    });
+    }
     if hit {
-        report_listing_lookup(ch, kind, range);
+        report_listing_lookup(ch, kind, range, f.iter.start());
     }
 }
 
@@ -637,7 +682,7 @@ pub fn show_tables_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     if !sc.is_dataframe() {
         return;
     }
-    let Some((kind, _)) = show_listing(ch, sc.receiver) else {
+    let Some((kind, listed)) = show_listing(ch, sc.receiver) else {
         return;
     };
     let sites = ch.model.sql_sites(expr);
@@ -659,7 +704,11 @@ pub fn show_tables_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
         })
     };
     if hit {
-        report_listing_lookup(ch, kind, method_range(expr));
+        // Reported on the filter; the loop check asks where the listing ran.
+        if ch.model.runs_since(expr.start(), listed.start()).repeats() {
+            return;
+        }
+        report_listing_lookup(ch, kind, method_range(expr), expr.start());
     }
 }
 

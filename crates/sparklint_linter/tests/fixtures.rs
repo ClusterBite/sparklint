@@ -7,7 +7,9 @@
 //! and no other line may produce it. Each code may carry checks that every diagnostic of
 //! that code on the line must pass (see [`parse_expect`]):
 //! `# expect: ACT004[info] ~"rows from df.collect()" !~"Inside a loop" help~"limit("`
-//! = severity, message contains / does not contain, help contains (`"` or `'` quotes). If `<name>.py.fixed` (`<name>.ipynb.fixed`) exists, applying the safe
+//! = severity, message contains / does not contain, help contains (`"` or `'` quotes);
+//! `later~"set back"` = the config-value finding carries that `later` note (any case) (a later
+//! write in the file sets it back or replaces it; the note is not part of the variant). If `<name>.py.fixed` (`<name>.ipynb.fixed`) exists, applying the safe
 //! fixes to `<name>.py` must give exactly that text (for `.ipynb`: the notebook JSON);
 //! likewise `<name>.py.unsafe-fixed` for safe + unsafe fixes (`--unsafe-fixes`).
 //!
@@ -50,6 +52,9 @@ struct Expect {
     lacks: Vec<String>,
     /// Fragments the help text must contain.
     help: Vec<String>,
+    /// Fragments the finding's `later` note must contain, ignoring case (`later~"set back"`: the
+    /// finding must carry a note, see `sparklint_linter::diagnostic::Later`).
+    later: Vec<String>,
 }
 
 impl Expect {
@@ -81,6 +86,20 @@ impl Expect {
         {
             return Some(format!("help lacks {f:?}: {help}"));
         }
+        // case-insensitive: `later~"set back"` reads like the note's own words
+        let note = d.later.note().unwrap_or_default();
+        let lower = note.to_lowercase();
+        if let Some(f) = self
+            .later
+            .iter()
+            .find(|f| d.later.note().is_none() || !lower.contains(&f.to_lowercase()))
+        {
+            return Some(format!(
+                "later {} ({note:?}) lacks {f:?}: {}",
+                d.later.id(),
+                d.message
+            ));
+        }
         None
     }
 }
@@ -101,19 +120,9 @@ fn variant_mismatch(d: &Diagnostic) -> Option<String> {
             "variant `{id}` is not declared on the rule's table entry"
         ));
     };
-    // config-value rows add one shared note when the key is set back later (or, for a
-    // launch-time key, set again on the same builder / SparkConf)
-    let set_back = [
-        sparklint_linter::rules::conf::SET_BACK_NOTE,
-        sparklint_linter::rules::conf::REPLACED_NOTE,
-    ]
-    .iter()
-    .any(|note| {
-        d.message
-            .strip_suffix(note)
-            .is_some_and(|base| m.matches(base))
-    });
-    if !m.matches(&d.message) && !set_back {
+    // a config-value finding's `later` note (set back / replaced later in the file) is
+    // not part of the variant's text
+    if !m.matches(d.variant_message()) {
         return Some(format!(
             "message is not variant `{id}` ({:?}): {}",
             m.text, d.message
@@ -129,7 +138,7 @@ fn variant_mismatch(d: &Diagnostic) -> Option<String> {
 }
 
 /// Parses the text after `# expect:`: comma-separated entries
-/// `CODE [ '[' severity ']' ] { ~"msg" | !~"msg" | help~"text" }` (fragments in `"` or
+/// `CODE [ '[' severity ']' ] { ~"msg" | !~"msg" | help~"text" | later~"note" }` (fragments in `"` or
 /// `'` quotes, no escapes; commas inside quotes are part of the fragment).
 fn parse_expect(text: &str) -> Result<Vec<Expect>, String> {
     let mut out = Vec::new();
@@ -159,6 +168,8 @@ fn parse_expect(text: &str) -> Result<Vec<Expect>, String> {
                 (&mut e.lacks, r)
             } else if let Some(r) = rest.strip_prefix("help~") {
                 (&mut e.help, r)
+            } else if let Some(r) = rest.strip_prefix("later~") {
+                (&mut e.later, r)
             } else if let Some(r) = rest.strip_prefix('~') {
                 (&mut e.contains, r)
             } else {
@@ -230,6 +241,8 @@ fn expect_syntax() {
     assert_eq!(es[0].contains, ["rows from df.collect()"]);
     assert_eq!(es[0].lacks, ["Inside, a loop"]);
     assert_eq!(es[0].help, ["x"]);
+    let later = parse_expect(" CFG012[info] later~\"set back\"").unwrap();
+    assert_eq!(later[0].later, ["set back"]);
     assert_eq!(es[1].code, "ACT002");
     assert!(es[1].severity.is_none() && es[1].contains.is_empty());
     let plain = parse_expect(" ACT002, PRF001").unwrap();
@@ -243,6 +256,7 @@ fn expect_syntax() {
         " ACT002 ~\"open",
         " ACT002,",
         " ACT002 ~x",
+        " CFG012 later~set",
         "",
     ] {
         assert!(parse_expect(bad).is_err(), "{bad:?}");

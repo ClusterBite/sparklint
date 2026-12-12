@@ -15,6 +15,9 @@
 //!   of a tighter operator (`x.isEmpty()`, `~x`), parenthesised where needed.
 //! - [`one_line`] / [`FixText::spans_lines`]: refuse multi-line spans.
 //! - [`fresh_name`]: a name the copied text does not use.
+//! - [`FixText::name_for`]: how to spell the session or a qualified function at a
+//!   site (an import alias, a direct import, a binding typed `SparkSession`, a
+//!   notebook global), `None` rather than a guess when no name surely reaches it.
 //!
 //! Never rebuild a multi-operand node from operand slices joined by new text (that
 //! drops comments between operands): edit the operator tokens and insert parentheses.
@@ -22,6 +25,9 @@
 use ruff_python_ast::token::{TokenKind, Tokens, parenthesized_range};
 use ruff_python_ast::{AnyNodeRef, Expr, ExprRef, OperatorPrecedence};
 use ruff_text_size::{Ranged, TextRange};
+use sparklint_semantic::{
+    Binding, BindingKind, MODULE_SCOPE, ScopeKind, SemanticModel, Ty, notebook_global,
+};
 
 use crate::checker::Node;
 use crate::diagnostic::Edit;
@@ -31,12 +37,53 @@ use crate::diagnostic::Edit;
 pub struct FixText<'a> {
     source: &'a str,
     tokens: &'a Tokens,
+    model: Option<&'a SemanticModel<'a>>,
+}
+
+/// What a fix needs to name at its site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Named<'q> {
+    /// The active `SparkSession`.
+    Session,
+    /// A function by its canonical qualified name (`pyspark.sql.functions.col`).
+    Function(&'q str),
 }
 
 impl<'a> FixText<'a> {
     /// `source` must be the text `tokens` were lexed from.
     pub fn new(source: &'a str, tokens: &'a Tokens) -> Self {
-        Self { source, tokens }
+        Self {
+            source,
+            tokens,
+            model: None,
+        }
+    }
+
+    /// Answer name questions ([`Self::name_for`]) from `model` (built from `source`).
+    pub fn with_model(mut self, model: &'a SemanticModel<'a>) -> Self {
+        self.model = Some(model);
+        self
+    }
+
+    /// How to spell `what` in code inserted at `site`: a name (or `module.func`) that
+    /// surely refers to it there, `None` when none does (a shadowed or ambiguous
+    /// name is never guessed).
+    ///
+    /// - Function: an import of its module (`F.col`, `pyspark.sql.functions.col`)
+    ///   before a direct import (`col`, `c` for `import col as c`), in import order.
+    /// - Session: `spark`, then any other name, bound to a certain `SparkSession`;
+    ///   an unbound name counts when it is a notebook global (or a configured
+    ///   known global) of that type.
+    ///
+    /// A name "surely refers" when every binding of it in the scope Python resolves
+    /// it from at `site` qualifies (at module level outside loops, only bindings
+    /// written before the site count).
+    pub fn name_for(&self, what: Named, site: TextRange) -> Option<String> {
+        let model = self.model?;
+        match what {
+            Named::Function(q) => function_name(model, q, site),
+            Named::Session => session_name(model, site),
+        }
     }
 
     /// The range of `e` including the parentheses that belong to it (the outermost
@@ -142,6 +189,109 @@ impl<'a> FixText<'a> {
             .is_some_and(|t| t.kind() == TokenKind::Rpar);
         lpar && rpar
     }
+}
+
+/// The bindings of `name` that may be what it holds at `site`: those of the scope
+/// Python resolves it from (class bodies are skipped from nested scopes). `None`
+/// when no enclosing scope binds it there (a global / builtin).
+fn visible_bindings<'m>(
+    model: &'m SemanticModel<'_>,
+    name: &str,
+    site: TextRange,
+) -> Option<Vec<&'m Binding<'m>>> {
+    let start = model.scope_at(site.start());
+    let mut scope = Some(start);
+    while let Some(id) = scope {
+        let sc = model.scope(id);
+        if id == start || sc.kind != ScopeKind::Class {
+            let mut found: Vec<&Binding> = model
+                .bindings()
+                .iter()
+                .filter(|b| b.scope == id && b.name == name && b.kind != BindingKind::CacheMarker)
+                .collect();
+            if id == MODULE_SCOPE
+                && model.function_scope_at(site.start()) == MODULE_SCOPE
+                && !model.runs(site.start()).repeats()
+            {
+                // Top-level code runs once, in order: later bindings are not seen yet.
+                found.retain(|b| b.stmt_range.start() < site.start());
+            }
+            if !found.is_empty() {
+                return Some(found);
+            }
+        }
+        scope = sc.parent;
+    }
+    None
+}
+
+/// The name of an import of `q` (or of a module above it) that reaches `site`.
+fn function_name(model: &SemanticModel, q: &str, site: TextRange) -> Option<String> {
+    let mut modules: Vec<(&str, &str, String)> = Vec::new();
+    let mut direct: Vec<(&str, &str, String)> = Vec::new();
+    for b in model.bindings() {
+        let Some(bq) = b
+            .qualified
+            .as_deref()
+            .filter(|_| b.kind == BindingKind::Import)
+        else {
+            continue;
+        };
+        if bq == q {
+            direct.push((&b.name, bq, b.name.clone()));
+        } else if let Some(rest) = q.strip_prefix(bq).and_then(|r| r.strip_prefix('.')) {
+            modules.push((&b.name, bq, format!("{}.{rest}", b.name)));
+        }
+    }
+    // The closest module import first: `F.col` from `import pyspark.sql.functions as F`
+    // before `pyspark.sql.functions.col` from a top-level `import pyspark` (stable, so
+    // binding order decides between equally close imports).
+    modules.sort_by_key(|(_, bq, _)| std::cmp::Reverse(bq.matches('.').count()));
+    modules
+        .into_iter()
+        .chain(direct)
+        .find_map(|(name, bq, text)| {
+            let bs = visible_bindings(model, name, site)?;
+            bs.iter()
+                .all(|b| b.kind == BindingKind::Import && b.qualified.as_deref() == Some(bq))
+                .then_some(text)
+        })
+}
+
+/// A name that holds the active `SparkSession` at `site`.
+fn session_name(model: &SemanticModel, site: TextRange) -> Option<String> {
+    let is_session = |b: &Binding| b.ty.ty == Ty::SparkSession && b.ty.is_certain();
+    let mut names: Vec<&str> = vec!["spark"];
+    let known = &model.options().known_globals;
+    let bound = model.bindings().iter().filter(|b| is_session(b));
+    let globals = known.iter().filter(|(_, t)| *t == Ty::SparkSession);
+    for n in bound
+        .map(|b| b.name.as_str())
+        .chain(globals.map(|(n, _)| n.as_str()))
+    {
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    names
+        .into_iter()
+        .find(|n| match visible_bindings(model, n, site) {
+            Some(bs) => bs.iter().all(|b| is_session(b)),
+            None => global_type(model, n) == Some(Ty::SparkSession),
+        })
+        .map(str::to_string)
+}
+
+/// The type of an unbound name the environment surely defines: a configured known
+/// global, or a notebook global in a notebook.
+fn global_type(model: &SemanticModel, name: &str) -> Option<Ty> {
+    let opts = model.options();
+    if let Some((_, t)) = opts.known_globals.iter().find(|(n, _)| n == name) {
+        return Some(*t);
+    }
+    notebook_global(name)
+        .filter(|_| opts.is_notebook)
+        .map(|g| g.ty)
 }
 
 /// Expressions that never need parentheses when used as a receiver / operand.
@@ -364,6 +514,154 @@ mod tests {
             let ft = FixText::new(src, parsed.tokens());
             let (e, _) = find(parsed.syntax(), src, needle)[0];
             assert_eq!(ft.operand(e), *want, "{src:?}");
+        }
+    }
+
+    /// `name_for` at the site `SITE`: (notebook, source, what, expected name).
+    #[test]
+    fn names_at_sites() {
+        use sparklint_semantic::{NoSummaries, SemanticOptions, build_model};
+        const COL: Named = Named::Function("pyspark.sql.functions.col");
+        const S: Named = Named::Session;
+        let cases: &[(bool, &str, Named, Option<&str>)] = &[
+            // functions: module imports first, then direct imports
+            (
+                false,
+                "import pyspark.sql.functions as F\nSITE\n",
+                COL,
+                Some("F.col"),
+            ),
+            (
+                false,
+                "from pyspark.sql import functions as sf\nSITE\n",
+                COL,
+                Some("sf.col"),
+            ),
+            (
+                false,
+                "import pyspark.sql.functions\nSITE\n",
+                COL,
+                Some("pyspark.sql.functions.col"),
+            ),
+            (
+                false,
+                "from pyspark.sql.functions import col as c\nSITE\n",
+                COL,
+                Some("c"),
+            ),
+            (
+                false,
+                "from pyspark.sql.functions import col\nimport pyspark.sql.functions as F\nSITE\n",
+                COL,
+                Some("F.col"),
+            ),
+            (
+                false,
+                "from pyspark.sql.functions import lit\nSITE\n",
+                COL,
+                None,
+            ),
+            // the closest module import wins over a top-level `import pyspark`
+            (
+                false,
+                "import pyspark\nimport pyspark.sql.functions as F\nSITE\n",
+                COL,
+                Some("F.col"),
+            ),
+            (
+                false,
+                "import pyspark\nfrom pyspark.sql import functions as sf\nSITE\n",
+                COL,
+                Some("sf.col"),
+            ),
+            (
+                false,
+                "import pyspark\nimport pyspark.sql.functions as F\ndef f(F):\n    SITE\n",
+                COL,
+                Some("pyspark.sql.functions.col"),
+            ),
+            // a parameter shadows the import
+            (
+                false,
+                "import pyspark.sql.functions as F\ndef f(F):\n    SITE\n",
+                COL,
+                None,
+            ),
+            (
+                false,
+                "import pyspark.sql.functions as F\ndef f(F):\n    pass\nSITE\n",
+                COL,
+                Some("F.col"),
+            ),
+            // a later rebinding: not yet at top level, maybe in a function
+            (
+                false,
+                "import pyspark.sql.functions as F\nSITE\nF = 1\n",
+                COL,
+                Some("F.col"),
+            ),
+            (
+                false,
+                "import pyspark.sql.functions as F\ndef f():\n    SITE\nF = 1\n",
+                COL,
+                None,
+            ),
+            (
+                false,
+                "import pyspark.sql.functions as F\nfor i in x:\n    SITE\n    F = 1\n",
+                COL,
+                None,
+            ),
+            // the session: notebook global, typed bindings, never a shadowed `spark`
+            (true, "SITE\n", S, Some("spark")),
+            (false, "SITE\n", S, None),
+            (true, "spark = {\"env\": \"dev\"}\nSITE\n", S, None),
+            (true, "SITE\nspark = {\"env\": \"dev\"}\n", S, Some("spark")),
+            (true, "def report(spark):\n    SITE\n", S, None),
+            (true, "def report():\n    SITE\nspark = {}\n", S, None),
+            (
+                true,
+                "from pyspark.sql import SparkSession\ndef report(spark: SparkSession):\n    SITE\n",
+                S,
+                Some("spark"),
+            ),
+            (
+                false,
+                "from pyspark.sql import SparkSession\nss = SparkSession.builder.getOrCreate()\nSITE\n",
+                S,
+                Some("ss"),
+            ),
+            (
+                true,
+                "from pyspark.sql import SparkSession\nspark = {}\nsession = SparkSession.builder.getOrCreate()\nSITE\n",
+                S,
+                Some("session"),
+            ),
+        ];
+        for (notebook, src, what, want) in cases {
+            let parsed = parse_module(src).unwrap();
+            let opts = SemanticOptions {
+                is_notebook: *notebook,
+                ..SemanticOptions::default()
+            };
+            let module = parsed.syntax();
+            let model = build_model(
+                module,
+                ruff_text_size::TextSize::of(*src),
+                opts,
+                &NoSummaries,
+            );
+            let at = src.find("SITE").unwrap();
+            let site = TextRange::at(
+                ruff_text_size::TextSize::from(at as u32),
+                ruff_text_size::TextSize::from(4),
+            );
+            let ft = FixText::new(src, parsed.tokens()).with_model(&model);
+            assert_eq!(
+                ft.name_for(*what, site).as_deref(),
+                *want,
+                "{what:?} in {src:?}"
+            );
         }
     }
 

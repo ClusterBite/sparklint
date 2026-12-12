@@ -2,7 +2,8 @@
 //! [`FrameColumns`](crate::facts::FrameColumns) fact.
 //!
 //! The fact row says what each DataFrame step does to a frame's columns (rows-only
-//! steps keep them, a `select` of a readable list sets them, anything else forgets
+//! steps keep them, a `select` of a readable list sets them, a step that adds, drops or
+//! renames columns by constant names derives a shape from them, anything else forgets
 //! them) and how two paths merge. A frame whose columns nobody spelled out (a table
 //! read, a parameter, a helper's result) is identified by where it came from: the
 //! expression that made it, the bindings a name reaches, or the dotted text of a plain
@@ -22,9 +23,9 @@ const NAME_HOPS: u32 = crate::values::NAME_HOPS;
 
 impl SemanticModel<'_> {
     /// The columns of the frame `e` evaluates to: [`Columns::Known`] for a `select` of a
-    /// readable list, otherwise [`Columns::SameAs`] the frame it was derived from by
-    /// rows-only steps (its own origin when nothing is known). Never
-    /// [`Columns::Unknown`].
+    /// readable list, [`Columns::Derived`] after steps changing columns by constant
+    /// names, otherwise [`Columns::SameAs`] the frame it was derived from by rows-only
+    /// steps (its own origin when nothing is known). Never [`Columns::Unknown`].
     pub fn frame_columns(&self, e: &Expr) -> Columns {
         self.columns_at(e, None, 0)
     }
@@ -39,8 +40,8 @@ impl SemanticModel<'_> {
         if let Expr::Name(n) = e {
             return self.name_columns(n, hops);
         }
-        if let Some(path) = plain_path(e) {
-            return Columns::SameAs(Origin::path(path));
+        if let Some((root, path)) = plain_path(e) {
+            return Columns::SameAs(Origin::path(path, &self.binding_ranges(root)));
         }
         match known.unwrap_or_else(|| self.ty_of(e).facts.columns) {
             Columns::Unknown => Columns::SameAs(Origin::Expr(e.range())),
@@ -73,6 +74,83 @@ impl SemanticModel<'_> {
         }
         let ranges: Vec<TextRange> = reaching.iter().map(|b| self.binding(*b).range).collect();
         Columns::SameAs(Origin::bindings(n.id.as_str(), &ranges))
+    }
+
+    /// The target ranges of the bindings reaching `n`.
+    fn binding_ranges(&self, n: &ast::ExprName) -> Vec<TextRange> {
+        self.reaching(n)
+            .iter()
+            .map(|b| self.binding(*b).range)
+            .collect()
+    }
+
+    /// Every frame of the iterable `items` has the same columns in the same order as
+    /// the others, by construction: a list / tuple literal whose frames agree
+    /// ([`Self::frame_columns`]), a comprehension whose element's columns do not rest
+    /// on anything the comprehension binds or makes per iteration
+    /// (`[df.filter(c == i).withColumn("fold", F.lit(i)) for i in ..]`: rows-only steps
+    /// and column values may read its variables, column names may not), a slice of
+    /// either, or a name every reaching binding of which is a plain assignment of
+    /// either and never filled in place (each path's list is judged on its own).
+    /// `false` otherwise (`[spark.table(t) for t in names]`, `[df.select(c) for c in
+    /// cols]`, an empty literal, a list filled with `append`).
+    pub fn items_agree(&self, items: &Expr) -> bool {
+        self.items_at(items, 0)
+    }
+
+    fn items_at(&self, e: &Expr, hops: u32) -> bool {
+        match e {
+            Expr::Subscript(s) if s.slice.is_slice_expr() => self.items_at(&s.value, hops),
+            Expr::Name(n) if hops < NAME_HOPS => {
+                let reaching = self.reaching(n);
+                !reaching.is_empty()
+                    && reaching.iter().all(|b| match self.plain_value(*b) {
+                        Some(v) if !self.mutated(*b) && v.range() != n.range => {
+                            self.items_at(v, hops + 1)
+                        }
+                        _ => false,
+                    })
+            }
+            Expr::List(l) => self.literal_items(&l.elts),
+            Expr::Tuple(t) => self.literal_items(&t.elts),
+            Expr::ListComp(c) => !self.frame_columns(&c.elt).rests_within(c.range),
+            Expr::Generator(g) => !self.frame_columns(&g.elt).rests_within(g.range),
+            _ => false,
+        }
+    }
+
+    /// The literal's frames all have the same columns.
+    fn literal_items(&self, elts: &[Expr]) -> bool {
+        let Some((first, rest)) = elts.split_first() else {
+            return false;
+        };
+        if elts.iter().any(Expr::is_starred_expr) {
+            return false;
+        }
+        let first = self.frame_columns(first);
+        rest.iter().all(|x| first.agrees(self.frame_columns(x)))
+    }
+
+    /// The columns of the frame a step at `made` makes from a receiver with columns
+    /// `recv` when no fact row says which they are: its own origin, anchored at the
+    /// latest of the receiver's anchor (the step itself when the receiver's is unknown)
+    /// and the bindings of the names its arguments `reads` (not the ones bound inside
+    /// them: a lambda's parameters, a nested comprehension's variables).
+    pub(crate) fn made_columns(&self, made: TextRange, recv: Columns, reads: &[&Expr]) -> Columns {
+        let mut at = recv.anchor().unwrap_or(Some(made.start()));
+        for r in reads {
+            let mut names = Vec::new();
+            collect_names(r, &mut names);
+            for n in names {
+                for b in self.reaching(n) {
+                    let range = self.binding(*b).range;
+                    if !r.range().contains_range(range) {
+                        at = at.max(Some(range.start()));
+                    }
+                }
+            }
+        }
+        Columns::SameAs(Origin::Made { range: made, at })
     }
 
     /// The value of a plain `name = value` (or `name: T = value`) binding: not tuple
@@ -133,9 +211,24 @@ impl SemanticModel<'_> {
     }
 }
 
-/// The parts of an attribute chain with no calls (`self.df` -> `self`, `df`); `None`
-/// for anything else (a plain name included).
-fn plain_path(e: &Expr) -> Option<Vec<&str>> {
+/// Every name read in `e`.
+fn collect_names<'e>(e: &'e Expr, out: &mut Vec<&'e ast::ExprName>) {
+    use ruff_python_ast::visitor::{self, Visitor};
+    struct Names<'e, 'o>(&'o mut Vec<&'e ast::ExprName>);
+    impl<'e> Visitor<'e> for Names<'e, '_> {
+        fn visit_expr(&mut self, e: &'e Expr) {
+            match e {
+                Expr::Name(n) if n.ctx.is_load() => self.0.push(n),
+                _ => visitor::walk_expr(self, e),
+            }
+        }
+    }
+    Names(out).visit_expr(e);
+}
+
+/// The first name and the parts of an attribute chain with no calls (`self.df` ->
+/// `self`, `self`, `df`); `None` for anything else (a plain name included).
+fn plain_path(e: &Expr) -> Option<(&ast::ExprName, Vec<&str>)> {
     let Expr::Attribute(a) = e else {
         return None;
     };
@@ -150,7 +243,7 @@ fn plain_path(e: &Expr) -> Option<Vec<&str>> {
             Expr::Name(n) => {
                 parts.push(n.id.as_str());
                 parts.reverse();
-                return Some(parts);
+                return Some((n, parts));
             }
             _ => return None,
         }
@@ -173,6 +266,7 @@ spark = SparkSession.builder.getOrCreate()
 a = spark.table("a")
 b = spark.table("b")
 cols = ["x", "y"]
+k = "z"
 flag = cols[0] == "x"
 if flag:
     m = a.filter("x > 1")
@@ -208,10 +302,21 @@ u.union(v)
 h.union(a)
 a[["x", "y"]].union(a)
 spark.table("a").union(spark.table("a"))
+a.withColumn("z", F.lit(1)).union(a.withColumn("z", F.lit(2)))
+a.withColumn(k, F.lit(1)).union(a.withColumn(colName="z", col=F.col("x")))
+a.withColumn("z", F.lit(1)).union(a.withColumn("w", F.lit(1)))
+a.withColumn("z", F.lit(1)).union(b.withColumn("z", F.lit(1)))
+a.withColumn(cols, F.lit(1)).union(a.withColumn(cols, F.lit(1)))
+a.drop("t").union(a.filter("x > 1").drop("t"))
+a.drop("t").union(a.drop("t").withColumn("t", F.lit(0)))
+a.toDF("p", "q").union(a.limit(2).toDF("p", "q"))
+a.withColumnRenamed("x", "y").union(a.withColumnRenamed(existing="x", new="y"))
+a.withColumnRenamed("x", "y").union(a.withColumnRenamed("y", "x"))
 "#;
         let want = [
             true, true, true, true, false, true, true, false, true, false, true, false, false,
-            true, false, false, true, false, false,
+            true, false, false, true, false, false, true, true, false, false, false, true, false,
+            true, true, false,
         ];
         let m = ruff_python_parser::parse_module(src)
             .expect("valid test source")

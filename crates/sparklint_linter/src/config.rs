@@ -406,7 +406,7 @@ impl Configuration {
             base.driver_loop_small_max = n;
         }
         if let Some(v) = &file.broadcast_threshold_max {
-            match crate::rules::conf::parse_bytes(v) {
+            match sparklint_source::spark_conf::bytes(v) {
                 Some(n) if n >= 0 => base.broadcast_threshold_max = n as u64,
                 _ => {
                     return Err(ConfigError::Value {

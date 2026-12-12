@@ -3,16 +3,17 @@
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::Ranged;
 use sparklint_semantic::fold::{Fold, FoldStep};
-use sparklint_semantic::transform::{Cols, Narrow};
+use sparklint_semantic::transform::Narrow;
 use sparklint_semantic::{Hops, Partitioning, SqlText, Ty, call_arg};
 
 use super::Rule;
 use super::helpers::*;
 use super::msg::Msg;
 use crate::checker::Checker;
-use crate::diagnostic::{Edit, Fix, Severity};
+use crate::diagnostic::{Fix, Severity};
 use crate::fix_text::one_line;
 use crate::msg;
+use crate::rewrites;
 
 /// PRF001/002/003/005/029/031 (see [`super::Rule`]).
 pub const RULES: &[Rule] = &[
@@ -165,7 +166,7 @@ pub fn withcolumn_in_loop(ch: &mut Checker, fold: &Fold) {
 }
 
 fn withcolumns_fix(ch: &Checker, fold: &Fold) -> Option<Fix> {
-    if ch.settings.spark_version < (3, 3) {
+    if !rewrites::WITH_COLUMNS.available(ch) {
         return None;
     }
     let rw = fold.loop_rewrite()?;
@@ -182,10 +183,7 @@ fn withcolumns_fix(ch: &Checker, fold: &Fold) -> Option<Fix> {
     }
     let name = rw.target.id.as_str();
     let text = format!("{name} = {name}.withColumns({{{key}: {val} for {tgt} in {iter}}})");
-    Some(Fix::unsafe_(
-        "Rewrite the loop as a single withColumns()",
-        vec![Edit::replace(rw.for_stmt.range, text)],
-    ))
+    rewrites::WITH_COLUMNS.fix(ch, rw.for_stmt.range, text, false)
 }
 
 // ------------------------------------------------------------------ PRF002
@@ -195,11 +193,11 @@ fn withcolumns_fix(ch: &Checker, fold: &Fold) -> Option<Fix> {
 /// transformation row's `Narrow::Project` minus the receiver-keeping `alias`;
 /// `withColumn` is PRF001's), a fill (`fillna` / `na.fill`, `replace`) or a null
 /// drop (`dropna` / `na.drop`, batched with `subset=`).
-fn column_op(s: &FoldStep) -> bool {
+fn column_op(ch: &Checker, s: &FoldStep) -> bool {
     let Some(r) = s.row else { return false };
     s.on_frame
         && match r.narrow {
-            Some(Narrow::Project) => r.cols != Cols::Keep && r.method != "withColumn",
+            Some(Narrow::Project) => !r.keeps_columns(ch.model, s.call) && r.method != "withColumn",
             Some(Narrow::Fill) => true,
             Some(Narrow::Filter) => r.method == "dropna",
             _ => false,
@@ -207,7 +205,7 @@ fn column_op(s: &FoldStep) -> bool {
 }
 
 pub fn column_op_in_loop(ch: &mut Checker, fold: &Fold) {
-    let Some(step) = fold.steps.iter().find(|s| column_op(s)) else {
+    let Some(step) = fold.steps.iter().find(|s| column_op(ch, s)) else {
         return;
     };
     let rep = fold.repetition;
@@ -231,26 +229,26 @@ fn column_op_fix(ch: &Checker, fold: &Fold) -> Option<Fix> {
     let name = rw.target.id.as_str();
     let tgt = ch.slice(f.target.range());
     let iter = ch.slice(f.iter.range());
-    let text = match (m, rw.call.arguments.args.as_slice()) {
-        ("withColumnRenamed", [old, new]) if ch.settings.spark_version >= (3, 4) => {
+    let (row, text) = match (m, rw.call.arguments.args.as_slice()) {
+        ("withColumnRenamed", [old, new]) if rewrites::WITH_COLUMNS_RENAMED.available(ch) => {
             let (o, n) = (ch.slice(old.range()), ch.slice(new.range()));
             if !one_line(&[o, n]) {
                 return None;
             }
-            format!("{name} = {name}.withColumnsRenamed({{{o}: {n} for {tgt} in {iter}}})")
+            (
+                rewrites::WITH_COLUMNS_RENAMED,
+                format!("{name} = {name}.withColumnsRenamed({{{o}: {n} for {tgt} in {iter}}})"),
+            )
         }
         ("drop", [Expr::Name(col)]) if matches!(&*f.target, Expr::Name(t) if t.id == col.id) => {
-            format!("{name} = {name}.drop(*{iter})")
+            (rewrites::DROP_ALL, format!("{name} = {name}.drop(*{iter})"))
         }
         _ => return None,
     };
     if !one_line(&[&text]) {
         return None;
     }
-    Some(Fix::unsafe_(
-        format!("Rewrite the loop as a single {m}() call"),
-        vec![Edit::replace(f.range, text)],
-    ))
+    row.fix(ch, f.range, text, false)
 }
 
 /// `functools.reduce(lambda d, c: d.withColumn(...), cols, df)`.
@@ -285,7 +283,7 @@ pub fn column_op_reduce(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     let Some(fold) = model.reduce_fold(c) else {
         return;
     };
-    let Some(step) = fold.steps.iter().find(|s| column_op(s)) else {
+    let Some(step) = fold.steps.iter().find(|s| column_op(ch, s)) else {
         return;
     };
     let mut d = msg!(PRF002_REDUCE, expr.range(), method = step.method).with_site(fold.range);
@@ -471,7 +469,7 @@ pub fn replicated_storage_level(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr
     } else {
         format!("{n} times")
     };
-    let v = if ch.model.in_repeating_loop(expr) {
+    let v = if ch.model.runs(expr.start()).repeats() {
         &PRF029_LOOP
     } else {
         &PRF029

@@ -177,9 +177,11 @@ pub enum Rows {
     Values,
 }
 
-/// Which columns, in which order, the result has.
+/// Which columns, in which order, the result has. Private to the row table: callers
+/// ask [`Transform::keeps_columns`] (and the other questions below), which also read
+/// the call's arguments where the row alone cannot tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Cols {
+pub(crate) enum Cols {
     /// Exactly the receiver's columns, in order (rows only: `filter`, `orderBy`,
     /// `cache`, `union`).
     Keep,
@@ -196,6 +198,20 @@ pub enum Cols {
     UnionByName,
     /// Something else (added, dropped, renamed or aggregated columns).
     Change,
+}
+
+/// Which arguments name the columns a column-changing step adds, drops or renames
+/// (their values aside). Private to the row table: callers ask
+/// [`Transform::derived_shape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameArgs {
+    /// No argument names a column the step changes (or the row does not say).
+    None,
+    /// The leading arguments, by position or by these keywords (`withColumn`'s
+    /// `colName`, `withColumnRenamed`'s `existing` and `new`).
+    Lead(&'static [&'static str]),
+    /// Every argument, all positional (`drop(*cols)`, `toDF(*cols)`).
+    All,
 }
 
 /// Whether a filter on columns the step does not create commutes with it.
@@ -220,7 +236,8 @@ pub struct Transform {
     pub effect: Option<Effect>,
     pub narrow: Option<Narrow>,
     pub rows: Rows,
-    pub cols: Cols,
+    cols: Cols,
+    names: NameArgs,
     pub commutes: Commutes,
     /// The result has the receiver's partition count: every narrow step, and the
     /// per-partition steps that are not [`Narrow`] (`sample`, `mapInPandas`,
@@ -286,6 +303,12 @@ impl Transform {
         matches!(self.cols, Cols::Select | Cols::Named)
     }
 
+    /// Combines two frames by position: a union that keeps the receiver's columns
+    /// (`union`, `unionAll`; not `unionByName`).
+    pub fn combines_by_position(&self) -> bool {
+        self.combine == Some(Combine::Union) && self.cols == Cols::Keep
+    }
+
     /// A projection-only step (or a per-partition sort) that does no work worth a
     /// shuffle of its own.
     pub fn cheap(&self) -> bool {
@@ -294,16 +317,23 @@ impl Transform {
 
     /// The result has exactly the receiver's columns, in the same order: a rows-only
     /// step, a `left_semi` / `left_anti` join (`how=` or the third argument, a
-    /// constant), a `unionByName` without `allowMissingColumns=True`.
-    pub fn keeps_columns(&self, model: &SemanticModel, call: &ast::ExprCall) -> bool {
+    /// constant), a `unionByName` without `allowMissingColumns=True`. The ONE answer
+    /// to "does this step keep the frame's columns?": a new column-keeping case is an
+    /// edit here.
+    ///
+    /// `call` is the call of the method; `None` when the method is called with its
+    /// frame arguments only (a function given to `reduce`: `DataFrame.join` is then an
+    /// inner join, `DataFrame.unionByName` keeps the receiver's columns).
+    pub fn keeps_columns(&self, model: &SemanticModel, call: Option<&ast::ExprCall>) -> bool {
         match self.cols {
             Cols::Keep => true,
             Cols::Join => {
-                let how = call
-                    .arguments
-                    .find_keyword("how")
-                    .map(|k| &k.value)
-                    .or_else(|| call.arguments.args.get(2));
+                let how = call.and_then(|call| {
+                    call.arguments
+                        .find_keyword("how")
+                        .map(|k| &k.value)
+                        .or_else(|| call.arguments.args.get(2))
+                });
                 how.and_then(|h| model.const_str(h)).is_some_and(|h| {
                     matches!(
                         h.to_ascii_lowercase().replace('_', "").as_str(),
@@ -311,10 +341,45 @@ impl Transform {
                     )
                 })
             }
-            Cols::UnionByName => call_arg(call, 1, "allowMissingColumns")
+            Cols::UnionByName => call
+                .and_then(|call| call_arg(call, 1, "allowMissingColumns"))
                 .is_none_or(|a| matches!(a, Expr::BooleanLiteral(b) if !b.value)),
             Cols::Select | Cols::Named | Cols::Change => false,
         }
+    }
+
+    /// The shape of the step's result relative to its receiver, when the row says which
+    /// arguments name the columns it changes and every such name is a constant string
+    /// (`withColumn("fold", F.lit(i))`: the name, not the value): a hash of the method
+    /// and the names, the same for every call that changes the same columns the same
+    /// way. `None` for any other step, a name that is not a constant, or arguments
+    /// that cannot be read one by one (`*names`, `**kwargs`).
+    pub fn derived_shape(&self, model: &SemanticModel, call: &ast::ExprCall) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let args = &call.arguments;
+        if args.args.iter().any(Expr::is_starred_expr)
+            || args.keywords.iter().any(|k| k.arg.is_none())
+        {
+            return None;
+        }
+        let names: Vec<&str> = match self.names {
+            NameArgs::None => return None,
+            NameArgs::Lead(kws) => kws
+                .iter()
+                .enumerate()
+                .map(|(i, kw)| call_arg(call, i, kw).and_then(|a| model.const_str(a)))
+                .collect::<Option<_>>()?,
+            NameArgs::All if !args.keywords.is_empty() => return None,
+            NameArgs::All => args
+                .args
+                .iter()
+                .map(|a| model.const_str(a))
+                .collect::<Option<_>>()?,
+        };
+        let mut h = std::hash::DefaultHasher::new();
+        self.method.hash(&mut h);
+        names.hash(&mut h);
+        Some(h.finish())
     }
 
     /// Whether a filter on other columns commutes with this call.
@@ -343,6 +408,7 @@ const fn t(recv: Ty, method: &'static str) -> Transform {
         narrow: None,
         rows: Rows::Other,
         cols: Cols::Change,
+        names: NameArgs::None,
         commutes: Commutes::Never,
         keeps_count: false,
     }
@@ -386,6 +452,11 @@ impl Transform {
     }
     const fn cols(mut self, c: Cols) -> Self {
         self.cols = c;
+        self
+    }
+    /// These arguments name the columns the step changes.
+    const fn names(mut self, n: NameArgs) -> Self {
+        self.names = n;
         self
     }
     /// Keeps the receiver's columns.
@@ -560,13 +631,20 @@ pub const ROWS: &[Transform] = &[
     t(DF, "selectExpr")
         .narrow(Narrow::Project)
         .cols(Cols::Named),
-    t(DF, "withColumn").narrow(Narrow::Project),
+    t(DF, "withColumn")
+        .narrow(Narrow::Project)
+        .names(NameArgs::Lead(&["colName"])),
     t(DF, "withColumns").narrow(Narrow::Project),
-    t(DF, "withColumnRenamed").narrow(Narrow::Project),
+    t(DF, "withColumnRenamed")
+        .narrow(Narrow::Project)
+        .names(NameArgs::Lead(&["existing", "new"])),
     t(DF, "withColumnsRenamed").narrow(Narrow::Project),
     t(DF, "withMetadata").narrow(Narrow::Project),
-    t(DF, "toDF").narrow(Narrow::Project),
-    t(DF, "drop").narrow(Narrow::Project).commutes(Always),
+    t(DF, "toDF").narrow(Narrow::Project).names(NameArgs::All),
+    t(DF, "drop")
+        .narrow(Narrow::Project)
+        .names(NameArgs::All)
+        .commutes(Always),
     t(DF, "alias")
         .narrow(Narrow::Project)
         .keep()

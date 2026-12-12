@@ -27,6 +27,11 @@
 //!   a dict literal used only there; the terminal's keyword arguments, `load(format=)`
 //!   / `start(format=)` / `save(format=)`, positional `schema` / `format` / jdbc
 //!   arguments, and the jdbc `properties` dict;
+//! - each setting remembers where it was written ([`Origin`]): a builder option, a
+//!   terminal parameter, or the jdbc `properties` dict. [`params`] marks the
+//!   parameters Spark has no option for (`jdbc(.., predicates=)`): such a key takes
+//!   effect only as the terminal's argument ([`Chain::argument`],
+//!   [`Chain::in_effect`]), never as `.option(..)` or a `properties` key;
 //! - completeness: `**kwargs` we cannot see, `.options(d)`, a non-constant option key,
 //!   the stored builder configured by a separate statement (`r.option(..)` /
 //!   `r.schema(..)` on its own line: builders mutate in place), a loop-carried builder,
@@ -141,6 +146,88 @@ pub const AUTO_LOADER: &str = "cloudfiles";
 /// The option naming the files' format under [`AUTO_LOADER`] (lower-case).
 pub const AUTO_LOADER_FORMAT_OPTION: &str = "cloudfiles.format";
 
+/// Spark's older provider names and implementing class names of its built-in formats,
+/// lower-cased, with the short name each resolves to (`DataSource.lookupDataSource`:
+/// its `backwardCompatibilityMap`, the Databricks spark-avro replacement, and a class
+/// name loaded directly).
+const FORMAT_ALIASES: &[(&str, &str)] = &[
+    ("com.databricks.spark.csv", "csv"),
+    (
+        "org.apache.spark.sql.execution.datasources.csv.csvfileformat",
+        "csv",
+    ),
+    ("org.apache.spark.sql.json", "json"),
+    ("org.apache.spark.sql.json.defaultsource", "json"),
+    ("org.apache.spark.sql.execution.datasources.json", "json"),
+    (
+        "org.apache.spark.sql.execution.datasources.json.defaultsource",
+        "json",
+    ),
+    (
+        "org.apache.spark.sql.execution.datasources.json.jsonfileformat",
+        "json",
+    ),
+    ("com.databricks.spark.xml", "xml"),
+    ("org.apache.spark.sql.execution.datasources.xml", "xml"),
+    (
+        "org.apache.spark.sql.execution.datasources.xml.xmlfileformat",
+        "xml",
+    ),
+    ("org.apache.spark.sql.parquet", "parquet"),
+    ("org.apache.spark.sql.parquet.defaultsource", "parquet"),
+    (
+        "org.apache.spark.sql.execution.datasources.parquet",
+        "parquet",
+    ),
+    (
+        "org.apache.spark.sql.execution.datasources.parquet.defaultsource",
+        "parquet",
+    ),
+    (
+        "org.apache.spark.sql.execution.datasources.parquet.parquetfileformat",
+        "parquet",
+    ),
+    ("org.apache.spark.sql.hive.orc", "orc"),
+    ("org.apache.spark.sql.hive.orc.defaultsource", "orc"),
+    ("org.apache.spark.sql.hive.orc.orcfileformat", "orc"),
+    ("org.apache.spark.sql.execution.datasources.orc", "orc"),
+    (
+        "org.apache.spark.sql.execution.datasources.orc.defaultsource",
+        "orc",
+    ),
+    (
+        "org.apache.spark.sql.execution.datasources.orc.orcfileformat",
+        "orc",
+    ),
+    (
+        "org.apache.spark.sql.execution.datasources.text.textfileformat",
+        "text",
+    ),
+    ("com.databricks.spark.avro", "avro"),
+    ("org.apache.spark.sql.avro.avrofileformat", "avro"),
+    ("org.apache.spark.sql.jdbc", "jdbc"),
+    ("org.apache.spark.sql.jdbc.defaultsource", "jdbc"),
+    ("org.apache.spark.sql.execution.datasources.jdbc", "jdbc"),
+    (
+        "org.apache.spark.sql.execution.datasources.jdbc.defaultsource",
+        "jdbc",
+    ),
+    (
+        "org.apache.spark.sql.execution.datasources.jdbc.jdbcrelationprovider",
+        "jdbc",
+    ),
+];
+
+/// A format name as written, lower-cased, with Spark's older provider names and class
+/// names resolved to the short name (`com.databricks.spark.csv` -> `csv`).
+pub fn format_name(written: &str) -> String {
+    let lower = written.to_ascii_lowercase();
+    FORMAT_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == lower)
+        .map_or(lower, |(_, name)| (*name).to_string())
+}
+
 /// The row of a format name (any case).
 pub fn format(name: &str) -> Option<&'static Format> {
     FORMATS.iter().find(|f| f.name.eq_ignore_ascii_case(name))
@@ -186,34 +273,95 @@ fn is_writer(t: Ty) -> bool {
     )
 }
 
-/// Terminal parameters by position, as an option key (`table` → `dbtable`) or one of
-/// the special names `path` / `format` / `schema` / `properties` / `target` / `mode`.
-pub fn params(class: Ty, method: &str) -> &'static [&'static str] {
+/// One terminal parameter ([`params`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Param {
+    /// The option key it sets (`table` → `dbtable`) or one of the special names `path`
+    /// / `format` / `schema` / `properties` / `target` / `mode`.
+    pub key: &'static str,
+    /// Spark has no option of this name: the parameter takes effect only as the
+    /// terminal's argument (`jdbc(.., predicates=[..])`); `.option(key, ..)` or a
+    /// `properties` key of that name does nothing.
+    pub argument_only: bool,
+}
+
+/// A parameter that sets the option of its name ([`Param`]).
+const fn p(key: &'static str) -> Param {
+    Param {
+        key,
+        argument_only: false,
+    }
+}
+
+/// A parameter Spark has no option for ([`Param::argument_only`]).
+const fn arg_only(key: &'static str) -> Param {
+    Param {
+        key,
+        argument_only: true,
+    }
+}
+
+/// Terminal parameters by position ([`Param`]).
+pub fn params(class: Ty, method: &str) -> &'static [Param] {
     let reader = is_reader(class);
     match method {
-        "load" if reader => &["path", "format", "schema"],
-        "csv" | "json" | "xml" if reader => &["path", "schema"],
-        "jdbc" if reader => &[
-            "url",
-            "dbtable",
-            "partitioncolumn",
-            "lowerbound",
-            "upperbound",
-            "numpartitions",
-            "predicates",
-            "properties",
-        ],
-        "jdbc" => &["url", "dbtable", "mode", "properties"],
-        "save" => &["path", "format", "mode", "partitionby"],
-        "saveAsTable" => &["target", "format", "mode", "partitionby"],
-        "insertInto" => &["target", "overwrite"],
-        "start" => &["path", "format", "outputmode", "partitionby", "queryname"],
-        "toTable" => &["target", "format", "outputmode", "partitionby", "queryname"],
-        "table" => &["target"],
-        "parquet" | "orc" | "text" | "avro" if reader => &["path"],
-        _ if class == Ty::DataFrameWriter && format_method(method).is_some() => &["path", "mode"],
+        "load" if reader => const { &[p("path"), p("format"), p("schema")] },
+        "csv" | "json" | "xml" if reader => const { &[p("path"), p("schema")] },
+        "jdbc" if reader => {
+            const {
+                &[
+                    p("url"),
+                    p("dbtable"),
+                    p("partitioncolumn"),
+                    p("lowerbound"),
+                    p("upperbound"),
+                    p("numpartitions"),
+                    arg_only("predicates"),
+                    p("properties"),
+                ]
+            }
+        }
+        "jdbc" => const { &[p("url"), p("dbtable"), p("mode"), p("properties")] },
+        "save" => const { &[p("path"), p("format"), p("mode"), p("partitionby")] },
+        "saveAsTable" => const { &[p("target"), p("format"), p("mode"), p("partitionby")] },
+        "insertInto" => const { &[p("target"), p("overwrite")] },
+        "start" => {
+            const {
+                &[
+                    p("path"),
+                    p("format"),
+                    p("outputmode"),
+                    p("partitionby"),
+                    p("queryname"),
+                ]
+            }
+        }
+        "toTable" => {
+            const {
+                &[
+                    p("target"),
+                    p("format"),
+                    p("outputmode"),
+                    p("partitionby"),
+                    p("queryname"),
+                ]
+            }
+        }
+        "table" => const { &[p("target")] },
+        "parquet" | "orc" | "text" | "avro" if reader => const { &[p("path")] },
+        _ if class == Ty::DataFrameWriter && format_method(method).is_some() => {
+            const { &[p("path"), p("mode")] }
+        }
         _ => &[],
     }
+}
+
+/// Whether `key` (lower-case) is a parameter Spark has no option for
+/// ([`Param::argument_only`]) in the `method` terminal of a `class` chain.
+pub fn argument_only(class: Ty, method: &str, key: &str) -> bool {
+    params(class, method)
+        .iter()
+        .any(|p| p.argument_only && p.key == key)
 }
 
 /// Keyword spelling of a terminal parameter.
@@ -252,21 +400,22 @@ pub fn format_arg<'e>(class: Ty, m: &str, c: &'e ast::ExprCall) -> Option<&'e Ex
         "format" => call_arg(c, 0, "source"),
         "using" => call_arg(c, 0, "provider"),
         _ => {
-            let i = params(class, m).iter().position(|p| *p == "format")?;
+            let i = params(class, m).iter().position(|p| p.key == "format")?;
             call_arg(c, i, "format")
         }
     }
 }
 
 /// The format one call of a `class` chain sets, lower-cased: a format-named method
-/// (`csv(..)`), else the constant [`format_arg`] (`None` is not given).
+/// (`csv(..)`), else the constant [`format_arg`] through [`format_name`] (`None` is not
+/// given).
 pub fn step_format(model: &SemanticModel, class: Ty, m: &str, c: &ast::ExprCall) -> Option<String> {
     if let Some(f) = format_method(m) {
         return Some(f.name.to_string());
     }
     format_arg(class, m, c)
         .and_then(|e| model.const_str(e))
-        .map(str::to_ascii_lowercase)
+        .map(format_name)
 }
 
 // ------------------------------------------------------------------- chain reading
@@ -283,6 +432,30 @@ fn method_call(e: &Expr) -> Option<(&ast::ExprCall, &Expr, &str)> {
         return None;
     };
     Some((c, &a.value, a.attr.as_str()))
+}
+
+/// Where a setting of a chain was written ([`Chain::origin`]). The session-wide
+/// twin of a setting (`spark.conf.set(..)`) is not part of the chain: the linter's
+/// reader/writer settings adapter answers it next to the call's own setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// A builder call: `.option(k, v)`, `.options(k=v)`, `.options(**{..})`, or a
+    /// terminal keyword pyspark forwards as an option (`load(p, header=True)`, a
+    /// terminal `**{..}`).
+    Option,
+    /// A parameter of the terminal ([`params`]), positional or keyword
+    /// (`jdbc(url, t, column=..)`, `csv(p)`).
+    Argument,
+    /// A key of the jdbc `properties` dict.
+    Properties,
+}
+
+/// One gathered setting: its value (`None`: `option(k)` without a value, or values
+/// the paths disagree on) and where it was written.
+#[derive(Debug, Clone, Copy)]
+struct Setting<'e> {
+    value: Option<&'e Expr>,
+    origin: Origin,
 }
 
 /// What one reader/writer terminal call ends up configured with.
@@ -305,8 +478,8 @@ pub struct Chain<'e> {
     /// The chain was followed through a variable.
     pub indirect: bool,
     format: Option<String>,
-    /// lower-cased key → value (`None`: `option(k)` without a value).
-    options: FxHashMap<String, Option<&'e Expr>>,
+    /// lower-cased key → value and origin.
+    options: FxHashMap<String, Setting<'e>>,
     schema: bool,
     complete: bool,
     /// `writeTo(table)` argument.
@@ -372,7 +545,8 @@ impl<'e> Chain<'e> {
     }
 
     /// The source/sink format, lower-cased: the terminal's name (`csv(..)`), its
-    /// `format=` argument, or the `.format()`/`.using()` call closest to it.
+    /// `format=` argument, or the `.format()`/`.using()` call closest to it; older provider
+    /// and class names resolve to the short name ([`format_name`]).
     pub fn format(&self) -> Option<&str> {
         self.format.as_deref()
     }
@@ -402,12 +576,42 @@ impl<'e> Chain<'e> {
 
     /// The value expression of option `key` (lower-case).
     pub fn option(&self, key: &str) -> Option<&'e Expr> {
-        self.options.get(key).copied().flatten()
+        self.options.get(key).and_then(|s| s.value)
+    }
+
+    /// Where setting `key` (lower-case) was written; `None` when not set.
+    pub fn origin(&self, key: &str) -> Option<Origin> {
+        self.options.get(key).map(|s| s.origin)
+    }
+
+    /// The value of terminal parameter `key` (lower-case, a [`params`] key) when the
+    /// terminal is given it as an argument (`jdbc(url, t, predicates=[..])`); not an
+    /// option or `properties` key of that name.
+    pub fn argument(&self, key: &str) -> Option<&'e Expr> {
+        self.options
+            .get(key)
+            .filter(|s| s.origin == Origin::Argument)
+            .and_then(|s| s.value)
+    }
+
+    /// Whether setting `key` (lower-case) is set where Spark reads it: an
+    /// argument-only parameter ([`Param::argument_only`] for the terminal, or for the
+    /// method named after the chain's format: `format("jdbc")...load()`) only as the
+    /// terminal's argument, any other key however it is written.
+    pub fn in_effect(&self, key: &str) -> bool {
+        let Some(s) = self.options.get(key) else {
+            return false;
+        };
+        let only = argument_only(self.class, self.method, key)
+            || self
+                .format()
+                .is_some_and(|f| argument_only(self.class, f, key));
+        s.origin == Origin::Argument || !only
     }
 
     /// Every option set: lower-case key and value expression (`None`: no value).
     pub fn options(&self) -> impl Iterator<Item = (&str, Option<&'e Expr>)> + '_ {
-        self.options.iter().map(|(k, v)| (k.as_str(), *v))
+        self.options.iter().map(|(k, s)| (k.as_str(), s.value))
     }
 
     /// Constant text of option `key` (`True` → `"true"`, a name bound to a constant).
@@ -475,7 +679,7 @@ impl<'e> Chain<'e> {
         let model = self.model;
         let at = params(self.class, self.method)
             .iter()
-            .position(|p| *p == "mode");
+            .position(|p| p.key == "mode");
         let arg = match at {
             Some(i) => call_arg(self.call, i, "mode"),
             None => self
@@ -497,12 +701,12 @@ impl<'e> Chain<'e> {
 
     // ---------------------------------------------------------------- building
 
-    fn set(&mut self, key: &str, value: Option<&'e Expr>) {
+    fn set(&mut self, key: &str, value: Option<&'e Expr>, origin: Origin) {
         // Walking from the terminal backwards: the first value seen is the one Spark
         // uses (a later `.option(k, ..)` overrides an earlier one).
         self.options
             .entry(key.to_ascii_lowercase())
-            .or_insert(value);
+            .or_insert(Setting { value, origin });
     }
 
     /// A format argument (a string constant; `None` is not given).
@@ -510,15 +714,15 @@ impl<'e> Chain<'e> {
         if self.format.is_none()
             && let Some(f) = e.and_then(|e| self.model.const_str(e))
         {
-            self.format = Some(f.to_ascii_lowercase());
+            self.format = Some(format_name(f));
         }
     }
 
     /// Keys of a dict literal (`options(**{..})`, jdbc `properties`).
-    fn dict(&mut self, d: &'e ast::ExprDict, strict: bool) {
+    fn dict(&mut self, d: &'e ast::ExprDict, strict: bool, origin: Origin) {
         for it in &d.items {
             match it.key.as_ref().and_then(|k| self.model.const_str(k)) {
-                Some(k) => self.set(k, Some(&it.value)),
+                Some(k) => self.set(k, Some(&it.value), origin),
                 None if strict => self.complete = false,
                 None => {}
             }
@@ -528,7 +732,7 @@ impl<'e> Chain<'e> {
     /// `**e` in an `options()` call or the terminal.
     fn splat(&mut self, e: &'e Expr) {
         match splat_dict(self.model, e) {
-            Some(d) => self.dict(d, true),
+            Some(d) => self.dict(d, true, Origin::Option),
             None => self.complete = false,
         }
     }
@@ -542,12 +746,13 @@ impl<'e> Chain<'e> {
         let ps = params(class, m);
         let mut used: Vec<&str> = Vec::new();
         for (i, p) in ps.iter().enumerate() {
+            let p = p.key;
             let kw = keyword(class, m, p);
             let Some(v) = call_arg(c, i, kw) else {
                 continue;
             };
             used.push(kw);
-            match *p {
+            match p {
                 "format" => self.set_format(Some(v)),
                 "schema" => self.schema |= model.given(v).is_some(),
                 "target" | "mode" | "overwrite" | "partitionby" | "outputmode" | "queryname" => {}
@@ -558,7 +763,7 @@ impl<'e> Chain<'e> {
                     self.complete &= complete;
                     for (p, _) in values {
                         match p {
-                            Expr::Dict(d) => self.dict(d, true),
+                            Expr::Dict(d) => self.dict(d, true, Origin::Properties),
                             Expr::NoneLiteral(_) => {}
                             _ => self.complete = false,
                         }
@@ -568,7 +773,7 @@ impl<'e> Chain<'e> {
                 // `jdbc(column=None)` reads on one connection): not given.
                 key => {
                     if model.given(v).is_some() {
-                        self.set(key, Some(v));
+                        self.set(key, Some(v), Origin::Argument);
                     }
                 }
             }
@@ -582,7 +787,7 @@ impl<'e> Chain<'e> {
                     "format" => self.set_format(Some(&k.value)),
                     other => {
                         if model.given(&k.value).is_some() {
-                            self.set(other, Some(&k.value));
+                            self.set(other, Some(&k.value), Origin::Option);
                         }
                     }
                 },
@@ -598,7 +803,7 @@ impl<'e> Chain<'e> {
             "schema" => self.schema = true,
             "option" => match call_arg(c, 0, "key") {
                 Some(k) => match self.model.const_str(k) {
-                    Some(k) => self.set(k, call_arg(c, 1, "value")),
+                    Some(k) => self.set(k, call_arg(c, 1, "value"), Origin::Option),
                     None => self.complete = false,
                 },
                 None => self.complete = false,
@@ -610,7 +815,7 @@ impl<'e> Chain<'e> {
                 for k in &c.arguments.keywords {
                     match &k.arg {
                         None => self.splat(&k.value),
-                        Some(a) => self.set(a.as_str(), Some(&k.value)),
+                        Some(a) => self.set(a.as_str(), Some(&k.value), Origin::Option),
                     }
                 }
             }
@@ -800,12 +1005,15 @@ impl<'e> Chain<'e> {
         keys.sort();
         keys.dedup();
         for k in keys {
-            let v0 = first.options.get(k).copied().flatten();
+            let s0 = paths.iter().find_map(|p| p.options.get(k)).copied();
+            let v0 = first.options.get(k).and_then(|s| s.value);
             let agreed = paths
                 .iter()
-                .all(|p| p.options.get(k).is_some_and(|v| same(*v, v0)));
+                .all(|p| p.options.get(k).is_some_and(|s| same(s.value, v0)));
             let k = k.clone();
-            self.set(&k, if agreed { v0 } else { None });
+            // A path is builder calls only: every setting on it is an option.
+            let origin = s0.map_or(Origin::Option, |s| s.origin);
+            self.set(&k, if agreed { v0 } else { None }, origin);
         }
         self.schema |= paths.iter().any(|p| p.schema);
         self.complete &= paths.iter().all(|p| p.complete);
@@ -855,6 +1063,193 @@ mod tests {
         assert!(!is_read_terminal("format") && !is_read_terminal("save"));
     }
 
+    /// Read the chain of the last statement's call (`f` of it).
+    fn with_chain<T>(body: &str, f: impl FnOnce(&Chain) -> T) -> T {
+        let src = format!(
+            "from pyspark.sql import SparkSession\nspark = SparkSession.builder.getOrCreate()\ndf = spark.table('t')\nurl = 'jdbc:x'\nP = ['a=1']\n{body}\n"
+        );
+        let module = ruff_python_parser::parse_module(&src)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &module,
+            TextSize::of(src.as_str()),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let Some(Stmt::Expr(last)) = module.body.last() else {
+            panic!("{body}: last statement is no expression");
+        };
+        let sc = model.spark_call(&last.value).expect(body);
+        let chain = Chain::read(&model, &sc).expect(body);
+        f(&chain)
+    }
+
+    /// The params table marks the parameters Spark has no option for.
+    #[test]
+    fn argument_only_params() {
+        let marked: Vec<(Ty, &str, &str)> = [
+            (Ty::DataFrameReader, "jdbc"),
+            (Ty::DataFrameWriter, "jdbc"),
+            (Ty::DataFrameReader, "load"),
+            (Ty::DataFrameWriter, "save"),
+            (Ty::DataStreamWriter, "start"),
+        ]
+        .into_iter()
+        .flat_map(|(t, m)| {
+            params(t, m)
+                .iter()
+                .filter(|p| p.argument_only)
+                .map(move |p| (t, m, p.key))
+        })
+        .collect();
+        assert_eq!(marked, [(Ty::DataFrameReader, "jdbc", "predicates")]);
+        let jdbc = params(Ty::DataFrameReader, "jdbc");
+        assert_eq!(jdbc.iter().position(|p| p.key == "predicates"), Some(6));
+        assert!(argument_only(Ty::DataFrameReader, "jdbc", "predicates"));
+        assert!(!argument_only(
+            Ty::DataFrameReader,
+            "jdbc",
+            "partitioncolumn"
+        ));
+    }
+
+    /// (statement, key, origin, set where Spark reads it): where each setting was
+    /// written, and whether an argument-only parameter takes effect.
+    #[test]
+    fn origins() {
+        use Origin as O;
+        type Row<'a> = (&'a str, &'a str, Option<Origin>, bool);
+        let rows: &[Row] = &[
+            // builder options, terminal parameters, a terminal keyword forwarded as an
+            // option, the jdbc properties dict
+            (
+                "spark.read.option('header', True).csv('/p')",
+                "header",
+                Some(O::Option),
+                true,
+            ),
+            (
+                "spark.read.options(sep=';').csv('/p')",
+                "sep",
+                Some(O::Option),
+                true,
+            ),
+            (
+                "spark.read.options(**{'sep': ';'}).csv('/p')",
+                "sep",
+                Some(O::Option),
+                true,
+            ),
+            ("spark.read.csv('/p')", "path", Some(O::Argument), true),
+            (
+                "spark.read.load('/p', header=True)",
+                "header",
+                Some(O::Option),
+                true,
+            ),
+            (
+                "spark.read.load('/p', **{'header': True})",
+                "header",
+                Some(O::Option),
+                true,
+            ),
+            (
+                "spark.read.jdbc(url, 't', column='id', lowerBound=0, upperBound=9, numPartitions=4)",
+                "partitioncolumn",
+                Some(O::Argument),
+                true,
+            ),
+            (
+                "spark.read.jdbc(url, 't', properties={'user': 'u'})",
+                "user",
+                Some(O::Properties),
+                true,
+            ),
+            (
+                "spark.read.format('jdbc').option('partitionColumn', 'id').load()",
+                "partitioncolumn",
+                Some(O::Option),
+                true,
+            ),
+            // predicates: only the jdbc() argument takes effect (positional, keyword,
+            // a constant); `None` is not given
+            (
+                "spark.read.jdbc(url, 't', predicates=P)",
+                "predicates",
+                Some(O::Argument),
+                true,
+            ),
+            (
+                "spark.read.jdbc(url, 't', None, None, None, None, ['a=1'])",
+                "predicates",
+                Some(O::Argument),
+                true,
+            ),
+            (
+                "spark.read.jdbc(url, 't', predicates=None)",
+                "predicates",
+                None,
+                false,
+            ),
+            (
+                "spark.read.option('predicates', 'a=1').jdbc(url, 't')",
+                "predicates",
+                Some(O::Option),
+                false,
+            ),
+            (
+                "spark.read.options(predicates=P).jdbc(url, 't', predicates=None)",
+                "predicates",
+                Some(O::Option),
+                false,
+            ),
+            (
+                "spark.read.jdbc(url, 't', properties={'predicates': 'a=1'})",
+                "predicates",
+                Some(O::Properties),
+                false,
+            ),
+            (
+                "spark.read.format('jdbc').option('predicates', 'a=1').load()",
+                "predicates",
+                Some(O::Option),
+                false,
+            ),
+            (
+                "spark.read.load(format='jdbc', url=url, dbtable='t', predicates='a=1')",
+                "predicates",
+                Some(O::Option),
+                false,
+            ),
+            // the argument wins over an option set before it
+            (
+                "spark.read.option('predicates', 'x').jdbc(url, 't', predicates=P)",
+                "predicates",
+                Some(O::Argument),
+                true,
+            ),
+            // a name bound on several paths: builder options
+            (
+                "if df:\n    r = spark.read.option('a', 1)\nelse:\n    r = spark.read\nr.csv('/p')",
+                "a",
+                Some(O::Option),
+                true,
+            ),
+        ];
+        let mut bad = Vec::new();
+        for &(body, key, origin, effect) in rows {
+            let got = with_chain(body, |c| {
+                (c.origin(key), c.in_effect(key), c.argument(key).is_some())
+            });
+            let want = (origin, effect, origin == Some(O::Argument));
+            if got != want {
+                bad.push(format!("{body}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     /// (statement, chain format, scanned format, plan behind it expensive): every way
     /// a reader/writer chain names its format, read by [`Chain::read`] and asked by the
     /// plan cost ([`SemanticModel::upstream_expensive`], readers only).
@@ -893,6 +1288,44 @@ mod tests {
                 "spark.read.format('delta').load('/p')",
                 Some("delta"),
                 Some("delta"),
+                Some(false),
+            ),
+            // older provider and class names resolve to the short name
+            (
+                "spark.read.format('com.databricks.spark.csv').load('/p')",
+                Some("csv"),
+                Some("csv"),
+                Some(true),
+            ),
+            (
+                "spark.read.format('org.apache.spark.sql.json').load('/p')",
+                Some("json"),
+                Some("json"),
+                Some(true),
+            ),
+            (
+                "spark.read.format('com.databricks.spark.xml').load('/p')",
+                Some("xml"),
+                Some("xml"),
+                Some(true),
+            ),
+            (
+                "spark.read.format('org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat').load('/p')",
+                Some("parquet"),
+                Some("parquet"),
+                Some(false),
+            ),
+            (
+                "spark.read.load('/p', format='com.databricks.spark.avro')",
+                Some("avro"),
+                Some("avro"),
+                Some(false),
+            ),
+            // a third-party provider keeps its name
+            (
+                "spark.read.format('com.example.Source').load('/p')",
+                Some("com.example.source"),
+                Some("com.example.source"),
                 Some(false),
             ),
             // format(source=..): the keyword spelling

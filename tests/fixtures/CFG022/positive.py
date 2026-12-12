@@ -20,17 +20,17 @@ DDL = "ALTER TABLE t SET TBLPROPERTIES (\"delta.targetFileSize\" = \"512kb\")"
 spark.sql(DDL)  # expect: CFG022
 
 # Session default for new tables.
-spark.conf.set("spark.databricks.delta.properties.defaults.targetFileSize", "8mb")  # expect: CFG022
-spark.conf.set("spark.databricks.delta.properties.defaults.targetFileSize", 4194304)  # expect: CFG022
-spark.sql("SET spark.databricks.delta.properties.defaults.targetFileSize = 1mb")  # expect: CFG022
+spark.conf.set("spark.databricks.delta.properties.defaults.targetFileSize", "8mb")  # expect: CFG022 later~"set back"
+spark.conf.set("spark.databricks.delta.properties.defaults.targetFileSize", 4194304)  # expect: CFG022 later~"set back"
+spark.sql("SET spark.databricks.delta.properties.defaults.targetFileSize = 1mb")  # expect: CFG022 later~"set back"
 SMALL = "10mb"
-spark.conf.set("spark.databricks.delta.properties.defaults.targetFileSize", SMALL)  # expect: CFG022
+spark.conf.set("spark.databricks.delta.properties.defaults.targetFileSize", SMALL)  # expect: CFG022 later~"set back"
 session = (
     SparkSession.builder.appName("job")
-    .config("spark.databricks.delta.properties.defaults.targetFileSize", "8m")  # expect: CFG022
+    .config("spark.databricks.delta.properties.defaults.targetFileSize", "8m")  # expect: CFG022 later~"set back"
     .getOrCreate()
 )
-conf = SparkConf().set("spark.databricks.delta.properties.defaults.targetFileSize", "15mb")  # expect: CFG022
+conf = SparkConf().set("spark.databricks.delta.properties.defaults.targetFileSize", "15mb")  # expect: CFG022 later~"set back"
 
 
 def setup(spark: SparkSession, name: str):
@@ -38,6 +38,6 @@ def setup(spark: SparkSession, name: str):
 
 
 # Set back later in the file: still reported (as info).
-spark.conf.set("spark.databricks.delta.properties.defaults.targetFileSize", "4mb")  # expect: CFG022
+spark.conf.set("spark.databricks.delta.properties.defaults.targetFileSize", "4mb")  # expect: CFG022 later~"set back"
 spark.sql("CREATE TABLE small_files (a INT)")
 spark.conf.unset("spark.databricks.delta.properties.defaults.targetFileSize")

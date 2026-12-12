@@ -2,9 +2,7 @@
 //! STM001 stream-missing-checkpoint, STM002 trigger-once-deprecated,
 //! STM010 kafka-stream-uncapped-batch, STM011 heap-state-store-explicit.
 
-use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr};
-use ruff_text_size::{Ranged, TextRange, TextSize};
 use sparklint_semantic::reader::SinkKind;
 use sparklint_semantic::{SqlText, Ty};
 
@@ -13,9 +11,12 @@ use super::conf::{Conf, Finding, Setting, Via};
 use super::helpers::method_range;
 use super::io_settings::IoSettings;
 use super::msg::Msg;
+use super::settings::timeline;
 use crate::checker::Checker;
-use crate::diagnostic::{Edit, Fix, Severity};
+use crate::diagnostic::Severity;
+use crate::rewrites;
 use crate::{finding, msg};
+use sparklint_source::spark_settings::Kind;
 
 /// IOD002, CFG003, STM001/002/010/011 (see [`super::Rule`]).
 pub const RULES: &[Rule] = &[
@@ -121,7 +122,7 @@ fn is_heap_provider(v: &str) -> bool {
 }
 
 fn heap_state_store_explicit(s: &Setting) -> Option<Finding> {
-    is_heap_provider(s.value).then(|| finding!(STM011).info())
+    is_heap_provider(s.value.text()?).then(|| finding!(STM011).info())
 }
 
 // ------------------------------------------------------------------ IOD002
@@ -142,7 +143,10 @@ pub fn jdbc_read_unpartitioned(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr
     if io.format() != Some("jdbc") || !io.complete() {
         return;
     }
-    if io.has("partitioncolumn") || io.has("predicates") {
+    // `predicates` splits a read only as the `jdbc()` argument (argument-only in the
+    // chain's params table): `.option("predicates", ..)` or a `predicates` key
+    // elsewhere does nothing, which `in_effect` already answers.
+    if io.in_effect("partitioncolumn") || io.in_effect("predicates") {
         return;
     }
     // A subquery that filters or limits its rows reads a deliberate (likely
@@ -178,10 +182,12 @@ pub(crate) fn jdbc_pushdown_disabled(ch: &mut Checker, _c: &ast::ExprCall, expr:
     let Some(io) = IoSettings::of(ch, &sc) else {
         return;
     };
+    // The option has no session twin: read as a Spark switch (the catalogue's kind).
     let disabled = io.format() == Some("jdbc")
         && io
             .text("pushdownpredicate")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+            .and_then(|v| Kind::Bool.parse(&v))
+            .is_some_and(|v| v.is_false());
     if disabled {
         ch.report(msg!(CFG008_JDBC, method_range(expr)));
     }
@@ -189,120 +195,26 @@ pub(crate) fn jdbc_pushdown_disabled(ch: &mut Checker, _c: &ast::ExprCall, expr:
 
 // ------------------------------------------------------------------ CFG003
 
-/// What a notebook file says about its Spark session already running.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SessionEvidence {
-    /// `spark` / `sc` / `sqlContext` / `dbutils` / `displayHTML` used without the file
-    /// ever defining them: the platform provides them, with a live session.
-    implicit_session: bool,
-    /// First use of the undefined `display` global. IPython has a builtin `display`
-    /// too, so it only counts before the session is built AND with
-    /// [`Self::databricks_paths`].
-    first_display: Option<TextSize>,
-    /// A string literal naming a Databricks-only storage location (`dbfs:/`, `/dbfs/`,
-    /// `/Volumes/`, `/Workspace/`): the notebook was written for Databricks.
-    databricks_paths: bool,
-    /// End of the first `….getOrCreate()` call.
-    first_get_or_create: Option<TextSize>,
-}
-
-fn session_evidence(ch: &Checker) -> SessionEvidence {
-    struct V<'c, 'a> {
-        ch: &'c Checker<'a>,
-        ev: SessionEvidence,
-    }
-    impl<'b> Visitor<'b> for V<'_, '_> {
-        fn visit_expr(&mut self, e: &'b Expr) {
-            match e {
-                // A load of a name no binding reaches (assignment targets have no use site).
-                Expr::Name(n)
-                    if self
-                        .ch
-                        .model
-                        .use_site(n)
-                        .is_some_and(|u| u.reaching.is_empty()) =>
-                {
-                    match n.id.as_str() {
-                        "spark" | "sc" | "sqlContext" | "dbutils" | "displayHTML" => {
-                            self.ev.implicit_session = true;
-                        }
-                        "display" => {
-                            self.ev.first_display.get_or_insert(n.start());
-                        }
-                        _ => {}
-                    }
+/// The config writes of this call that take no effect (the settings timeline's
+/// `Entry::effect`: settings catalogue owner + how it is written + session already
+/// running, the one decision shared with the config-value rules).
+pub fn static_conf_at_runtime(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
+    let diags: Vec<_> = timeline(ch)
+        .at_call(method_range(expr))
+        .filter(|e| !e.effect)
+        .map(|e| {
+            let w = &e.write;
+            let key = &w.name;
+            match w.via {
+                Via::RuntimeConf | Via::Sql => msg!(CFG003_RUNTIME, w.at, key),
+                Via::Builder => msg!(CFG003_BUILDER, w.at, key).with_severity(Severity::Warning),
+                Via::SparkConf => {
+                    msg!(CFG003_SPARK_CONF, w.at, key).with_severity(Severity::Warning)
                 }
-                Expr::StringLiteral(s) if is_databricks_path(s.value.to_str()) => {
-                    self.ev.databricks_paths = true;
-                }
-                Expr::Call(c) => {
-                    if let Expr::Attribute(a) = &*c.func
-                        && a.attr.as_str() == "getOrCreate"
-                    {
-                        let end = self
-                            .ev
-                            .first_get_or_create
-                            .map_or(c.end(), |p| p.min(c.end()));
-                        self.ev.first_get_or_create = Some(end);
-                    }
-                }
-                _ => {}
             }
-            visitor::walk_expr(self, e);
-        }
-    }
-    let mut v = V {
-        ch,
-        ev: SessionEvidence::default(),
-    };
-    v.visit_body(&ch.module.body);
-    v.ev
-}
-
-/// Storage paths that only exist on Databricks compute.
-fn is_databricks_path(s: &str) -> bool {
-    const PREFIXES: &[&str] = &["dbfs:/", "/dbfs/", "/Volumes/", "/Workspace/"];
-    let s = s.trim_start();
-    PREFIXES.iter().any(|p| s.starts_with(p))
-}
-
-/// Whether the session already runs when the builder / `SparkConf` code at `at`
-/// executes, so a static setting made there is ignored. True in a Databricks notebook
-/// (and when the user forces notebook mode on a module); in any other notebook (plain
-/// Jupyter, where `SparkSession.builder` normally *creates* the session) only with
-/// evidence in the file: the platform globals used without a definition, an
-/// earlier `getOrCreate()`, or an earlier `display(..)` in a notebook that also names
-/// Databricks storage paths (IPython's own `display` alone proves nothing).
-pub(crate) fn session_already_running(ch: &mut Checker, at: TextRange) -> bool {
-    if ch.source.is_databricks() || !ch.source.is_notebook() {
-        return true;
-    }
-    let ev = match ch.state.session_evidence {
-        Some(ev) => ev,
-        None => {
-            let ev = session_evidence(ch);
-            ch.state.session_evidence = Some(ev);
-            ev
-        }
-    };
-    ev.implicit_session
-        || (ev.databricks_paths && ev.first_display.is_some_and(|d| d < at.start()))
-        || ev.first_get_or_create.is_some_and(|g| g <= at.start())
-}
-
-pub fn static_conf_at_runtime(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
-    for w in super::conf::writes(ch, c, expr) {
-        // The one effect decision (settings catalogue owner + how it is written +
-        // session already running), shared with the config-value rules.
-        if super::conf::takes_effect(ch, &w) {
-            continue;
-        }
-        let key = &w.name;
-        let d = match w.via {
-            Via::RuntimeConf | Via::Sql => msg!(CFG003_RUNTIME, w.at, key),
-            Via::Builder => msg!(CFG003_BUILDER, w.at, key).with_severity(Severity::Warning),
-            Via::SparkConf => msg!(CFG003_SPARK_CONF, w.at, key).with_severity(Severity::Warning),
-        };
+        })
+        .collect();
+    for d in diags {
         ch.report(d);
     }
 }
@@ -317,19 +229,16 @@ pub fn stream_missing_checkpoint(ch: &mut Checker, _c: &ast::ExprCall, expr: &Ex
         return;
     }
     let m = sc.method;
-    if super::conf::in_force(
-        ch,
-        sparklint_source::spark_settings::Meaning::StreamingCheckpointLocation,
-        expr.range(),
-    )
-    .is_set()
-    {
-        return; // a session-level default is in force when the query starts
-    }
     let Some(io) = IoSettings::of(ch, &sc) else {
         return;
     };
-    if !io.complete() || io.has("checkpointlocation") {
+    // The query's own `checkpointLocation`, else a session-level default in force
+    // when it starts; a chain not fully visible may set it unseen.
+    if io.effective(
+        ch,
+        sparklint_source::spark_settings::Meaning::StreamingCheckpointLocation,
+    ) != super::io_settings::Effective::Default
+    {
         return;
     }
     if io.sink_kind() != SinkKind::Stored {
@@ -430,11 +339,11 @@ pub fn trigger_once_deprecated(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr)
         .args
         .iter()
         .any(|a| a.is_starred_expr() || ch.model.given(a).is_some());
-    if ch.settings.spark_version >= (3, 3) && !other_trigger {
-        d = d.with_fix(Fix::safe(
-            "Replace with `availableNow=True`",
-            vec![Edit::replace(kw.range, "availableNow=True")],
-        ));
+    if !other_trigger
+        && let Some(fix) =
+            rewrites::AVAILABLE_NOW.fix(ch, kw.range, "availableNow=True".into(), false)
+    {
+        d = d.with_fix(fix);
     }
     ch.report(d);
 }

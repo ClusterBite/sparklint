@@ -41,8 +41,10 @@ together, module names relative to the subdirectory (`from readers import f` res
 - no other line may produce it;
 - each code may carry checks that every diagnostic of that code on the line must pass:
   an optional `[severity]` (`info` / `warning` / `error`), then any number of
-  `~"fragment"` (the message contains it), `!~"fragment"` (it does not) and
-  `help~"fragment"` (the help text contains it); fragments are quoted with `"` or `'`
+  `~"fragment"` (the message contains it), `!~"fragment"` (it does not),
+  `help~"fragment"` (the help text contains it) and `later~"fragment"` (a config-value
+  finding carries that `later` note, any case: `later~"set back"`, `later~"replaced"`;
+  the note is not part of the message variant); fragments are quoted with `"` or `'`
   (no escapes), commas inside quotes belong to the fragment:
 
   ```python
@@ -71,13 +73,21 @@ registry's `implemented` flag, the enabled check and the dispatch come from the 
 
 A rule about the value a Spark config key is set to (most `CFG` rules) is a row, not a
 hook: add `Rule::new("CODE").conf(&Conf::new(&["spark.sql.someKey", ..], verdict))` to
-`rules/conf.rs` `RULES` (keys in their usual casing; add `.table(&["delta.someProperty"],
-table_verdict)` if the same setting can be a `TBLPROPERTIES` entry) and write
+`rules/conf.rs` `RULES` (keys in their usual casing) and write
 `fn verdict(s: &Setting) -> Option<Finding>` (`s.key` is the display name, `s.value` the
-constant value text, `s.via` how it was written, `s.settings` the linter settings). Do
+value read by the key's kind, `s.via` how it was written,
+`s.settings` the linter settings, `s.sibling(meaning)` another setting in force next to
+it). If the same setting can be a Delta table property, give the catalogue a
+`delta.someProperty` row with the same meaning: the row then also judges table
+properties (`TBLPROPERTIES`, `tableProperty`, Delta builder `property`, Lakeflow
+`table_properties`) with the same verdict, which picks its message by the key's catalogue
+row (table property, table default or session switch). Do
 not call `writes()` or write a casing helper / finish hook: matching, the "set back later
-in this file" downgrade to info and reporting are the module's. Add table tests on the
-verdict in `conf.rs` (its `verdict()` / `sev()` / `table()` helpers look the row up by code)
+in this file" downgrade to info and reporting are the module's (the finding carries it as
+`Diagnostic::later`; the note text is declared once on `diagnostic::Later` and listed in
+`spec/rules.json` under `later_notes`). Add table tests on the
+verdict in `conf.rs` (its `verdict()` / `sev()` / `statement()` helpers look the row up by
+code; `verdict()` takes a table property key too)
 plus the fixture directory.
 
 Rule metadata lives in `docs/RULES_CATALOG.md`; regenerate `spec/rules.json` with

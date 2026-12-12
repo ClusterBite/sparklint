@@ -799,7 +799,7 @@ impl<'a> SemanticModel<'a> {
                 continue;
             };
             // `for r in data: rows.append(r)`: as many as the loop runs.
-            if self.in_loop_not_containing(at, bound)
+            if self.runs_since(at, bound).repeats()
                 || self.function_scope_at(at) != self.function_scope_at(bound)
             {
                 return Count::Unknown;

@@ -102,6 +102,50 @@ impl Fix {
     }
 }
 
+/// What a later write in the same file does to a config-value finding: the value
+/// it reports is kept, set back (so it only covers part of the job) or, for a
+/// launch-time setting, replaced on the same configuration before the session
+/// starts. A finding that is not kept is info and its message ends with the
+/// declared [`Later::note`] (appended once, by [`Diagnostic::with_later`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Later {
+    /// Nothing undoes it.
+    #[default]
+    Kept,
+    /// A later write sets the setting back (scoped to part of the job).
+    SetBack,
+    /// A launch-time setting written again on the same builder / `SparkConf` before
+    /// the session starts: this value is replaced.
+    Replaced,
+}
+
+impl Later {
+    /// Every value, in declaration order.
+    pub const ALL: [Later; 3] = [Later::Kept, Later::SetBack, Later::Replaced];
+
+    /// A short stable name (spec/later_notes.json, fixture expectations).
+    pub const fn id(self) -> &'static str {
+        match self {
+            Later::Kept => "kept",
+            Later::SetBack => "set-back",
+            Later::Replaced => "replaced",
+        }
+    }
+
+    /// The sentence appended to the finding's message (after one space), if any.
+    pub const fn note(self) -> Option<&'static str> {
+        match self {
+            Later::Kept => None,
+            Later::SetBack => {
+                Some("(Set back later in this file, so it is scoped to part of the job.)")
+            }
+            Later::Replaced => Some(
+                "(Set again later on the same configuration before the session starts, so this value is replaced.)",
+            ),
+        }
+    }
+}
+
 /// One finding.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Diagnostic {
@@ -121,6 +165,9 @@ pub struct Diagnostic {
     /// The rule's message variant this finding was reported through
     /// ([`crate::rules::msg::Msg::id`]). Never printed.
     pub variant: Option<&'static str>,
+    /// What a later write in the file does to the reported value (config-value
+    /// findings; [`Later::Kept`] otherwise). Already rendered into `message`.
+    pub later: Later,
 }
 
 impl Diagnostic {
@@ -139,6 +186,7 @@ impl Diagnostic {
             site: None,
             also_sites: Vec::new(),
             variant: None,
+            later: Later::Kept,
         }
     }
 
@@ -156,6 +204,28 @@ impl Diagnostic {
     /// Every overlap site: [`Self::site_range`] plus [`Diagnostic::also_sites`].
     pub fn sites(&self) -> impl Iterator<Item = TextRange> + '_ {
         std::iter::once(self.site_range()).chain(self.also_sites.iter().copied())
+    }
+
+    /// Record what a later write does to this finding: unless [`Later::Kept`], the
+    /// finding becomes info and its message gets the declared [`Later::note`]. The
+    /// one place that note text is rendered.
+    pub fn with_later(mut self, later: Later) -> Self {
+        self.later = later;
+        if let Some(note) = later.note() {
+            self.message.push(' ');
+            self.message.push_str(note);
+            self.severity = Severity::Info;
+        }
+        self
+    }
+
+    /// The message as the rule's variant rendered it, without the [`Later::note`].
+    pub fn variant_message(&self) -> &str {
+        self.later
+            .note()
+            .and_then(|n| self.message.strip_suffix(n))
+            .and_then(|m| m.strip_suffix(' '))
+            .unwrap_or(&self.message)
     }
 
     pub fn with_severity(mut self, s: Severity) -> Self {
