@@ -100,8 +100,10 @@ pub enum Step {
     Values,
     // ---- WindowSpec -> WindowSpec
     /// `partitionBy(<at least one key>)`; `call` = the call's range (its arguments are
-    /// the keys: [`crate::SemanticModel::window_keys`]).
-    PartitionBy { call: TextRange },
+    /// the keys: [`crate::SemanticModel::window_keys`]); `one_group` = every key is
+    /// the same value on every row (`partitionBy(F.lit(1))`:
+    /// [`crate::SemanticModel::one_group`]), so the window is still one partition.
+    PartitionBy { call: TextRange, one_group: bool },
     /// `orderBy(..)`.
     OrderBy,
     /// `rowsBetween` / `rangeBetween`; `growing` = starts unbounded preceding and
@@ -441,69 +443,62 @@ impl Fact for Local {
     }
 }
 
-/// WindowSpec partitioning, known on every path or not at all.
+/// The partition keys of a WindowSpec, known on every path or not at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum Partitioning {
+pub enum PartitionKeys {
     /// Origin unknown (a parameter, an annotated helper result), or partitioned on
     /// some paths only.
     #[default]
     Unknown,
     /// Built from the `Window` class and never given a non-empty `partitionBy`: a
     /// single-partition window.
-    Global,
-    /// Has `partitionBy` with at least one key.
-    Partitioned,
-}
-
-/// WindowSpec partitioning. Origin: [`Partitioning::Global`] for the `Window` class
-/// ([`Facts::WINDOW_CLASS`]). Merge: equal on both paths, else unknown. Step:
-/// `partitionBy(<keys>)` makes it partitioned, whatever the origin.
-pub struct WinPartitioning;
-impl Fact for WinPartitioning {
-    type Value = Partitioning;
-    const UNKNOWN: Partitioning = Partitioning::Unknown;
-    const KEPT_BY: &'static [Conversion] = &[];
-    fn merge(a: Partitioning, b: Partitioning) -> Partitioning {
-        if a == b { a } else { Partitioning::Unknown }
-    }
-    fn step(v: Partitioning, s: &Step) -> Partitioning {
-        match s {
-            Step::PartitionBy { .. } => Partitioning::Partitioned,
-            _ => v,
-        }
-    }
-}
-
-/// Which `partitionBy` call gave a WindowSpec its keys, known on every path or not at
-/// all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum PartitionKeys {
-    /// Origin unknown (a parameter, a helper in another file), or set by different
-    /// calls on different paths.
-    #[default]
-    Unknown,
-    /// Built from the `Window` class and never given a non-empty `partitionBy`.
     None,
+    /// Has `partitionBy` with at least one key on every path, but which call is not
+    /// known: different calls on different paths, or a helper's summary from another
+    /// file (the call is in that file).
+    Keyed,
     /// The `partitionBy(..)` call (its range) whose arguments are the keys: the last
     /// one wins, as in Spark (`w.partitionBy("a").partitionBy("b")` is keyed by `b`).
     Call(TextRange),
 }
 
+impl PartitionKeys {
+    /// The keys as a summary exported to other files sees them: the call is in this
+    /// file, so a keyed spec stays keyed without its call.
+    pub fn exported(self) -> PartitionKeys {
+        match self {
+            PartitionKeys::Call(_) => PartitionKeys::Keyed,
+            k => k,
+        }
+    }
+}
+
 /// WindowSpec partition keys ([`PartitionKeys`]). Origin: [`PartitionKeys::None`] for
-/// the `Window` class ([`Facts::WINDOW_CLASS`]). Merge: the same call on both paths,
-/// else unknown. Step: `partitionBy(<keys>)` replaces them. A summary exported to
-/// other files forgets them (the call is in this file).
+/// the `Window` class ([`Facts::WINDOW_CLASS`]). Merge: equal on both paths; two keyed
+/// specs (different calls, or a call and an unnamed one) stay keyed; else unknown.
+/// Step: `partitionBy(<keys>)` replaces them (keys that make one group leave a
+/// single-partition window: [`PartitionKeys::None`]). A summary exported to other files keeps
+/// only that they are keyed ([`PartitionKeys::exported`]). Read through
+/// [`crate::SemanticModel::window_keys`].
 pub struct WinKeys;
 impl Fact for WinKeys {
     type Value = PartitionKeys;
     const UNKNOWN: PartitionKeys = PartitionKeys::Unknown;
     const KEPT_BY: &'static [Conversion] = &[];
     fn merge(a: PartitionKeys, b: PartitionKeys) -> PartitionKeys {
-        if a == b { a } else { PartitionKeys::Unknown }
+        use PartitionKeys::{Call, Keyed, Unknown};
+        match (a, b) {
+            _ if a == b => a,
+            (Call(_) | Keyed, Call(_) | Keyed) => Keyed,
+            _ => Unknown,
+        }
     }
     fn step(v: PartitionKeys, s: &Step) -> PartitionKeys {
         match s {
-            Step::PartitionBy { call } => PartitionKeys::Call(*call),
+            Step::PartitionBy {
+                one_group: true, ..
+            } => PartitionKeys::None,
+            Step::PartitionBy { call, .. } => PartitionKeys::Call(*call),
             _ => v,
         }
     }
@@ -710,8 +705,6 @@ facts! {
     from_spark: FromSpark,
     /// See [`Local`].
     local: Local,
-    /// See [`WinPartitioning`].
-    win_partitioning: WinPartitioning,
     /// See [`WinKeys`].
     win_keys: WinKeys,
     /// See [`WinOrdered`].
@@ -737,7 +730,6 @@ impl Default for Facts {
 impl Facts {
     /// A spec built from the `Window` class: global until partitioned.
     pub const WINDOW_CLASS: Facts = Facts {
-        win_partitioning: Partitioning::Global,
         win_keys: PartitionKeys::None,
         ..Facts::NONE
     };
@@ -787,6 +779,7 @@ mod tests {
     ];
     const PARTITION_BY: Step = Step::PartitionBy {
         call: TextRange::new(TextSize::new(0), TextSize::new(0)),
+        one_group: false,
     };
     const WIN_STEPS: &[Step] = &[
         PARTITION_BY,
@@ -967,53 +960,43 @@ mod tests {
     }
 
     #[test]
-    fn win_partitioning() {
-        use Partitioning::*;
-        for (a, b, want) in [
-            (Global, Global, Global),
-            (Partitioned, Partitioned, Partitioned),
-            (Global, Partitioned, Unknown),
-            (Global, Unknown, Unknown),
-            (Partitioned, Unknown, Unknown),
-            (Unknown, Unknown, Unknown),
-        ] {
-            assert_eq!(WinPartitioning::merge(a, b), want);
-            assert_eq!(WinPartitioning::merge(b, a), want);
-        }
-        for v in [Global, Partitioned, Unknown] {
-            assert_eq!(WinPartitioning::step(v, &PARTITION_BY), Partitioned);
-            for s in [Step::OrderBy, Step::Frame { growing: true }, Step::Other] {
-                assert_eq!(WinPartitioning::step(v, &s), v);
-            }
-        }
-        assert_eq!(Facts::WINDOW_CLASS.win_partitioning, Global);
-        assert_eq!(Facts::NONE.win_partitioning, Unknown);
-    }
-
-    #[test]
     fn win_keys() {
         let at = |a: u32| TextRange::new(TextSize::new(a), TextSize::new(a + 1));
         let (c1, c2) = (PartitionKeys::Call(at(1)), PartitionKeys::Call(at(5)));
-        use PartitionKeys::{None as NoKeys, Unknown};
+        use PartitionKeys::{Keyed, None as NoKeys, Unknown};
         for (a, b, want) in [
             (NoKeys, NoKeys, NoKeys),
             (c1, c1, c1),
-            (c1, c2, Unknown),
+            (Keyed, Keyed, Keyed),
+            // Keyed on every path, by different calls.
+            (c1, c2, Keyed),
+            (c1, Keyed, Keyed),
             (NoKeys, c1, Unknown),
+            (NoKeys, Keyed, Unknown),
             (c1, Unknown, Unknown),
+            (Keyed, Unknown, Unknown),
             (Unknown, Unknown, Unknown),
         ] {
             assert_eq!(WinKeys::merge(a, b), want);
             assert_eq!(WinKeys::merge(b, a), want);
         }
-        for v in [NoKeys, c1, Unknown] {
-            assert_eq!(WinKeys::step(v, &Step::PartitionBy { call: at(5) }), c2);
+        for v in [NoKeys, c1, Keyed, Unknown] {
+            let by = |one_group| Step::PartitionBy {
+                call: at(5),
+                one_group,
+            };
+            assert_eq!(WinKeys::step(v, &by(false)), c2);
+            assert_eq!(WinKeys::step(v, &by(true)), NoKeys);
             for s in [Step::OrderBy, Step::Frame { growing: true }, Step::Other] {
                 assert_eq!(WinKeys::step(v, &s), v);
             }
         }
         assert_eq!(Facts::WINDOW_CLASS.win_keys, NoKeys);
         assert_eq!(Facts::NONE.win_keys, Unknown);
+        assert_eq!(c1.exported(), Keyed);
+        for v in [NoKeys, Keyed, Unknown] {
+            assert_eq!(v.exported(), v);
+        }
     }
 
     #[test]
@@ -1051,13 +1034,13 @@ mod tests {
             bounded: Some(2),
             cached: true,
             streaming: true,
-            win_partitioning: Partitioning::Global,
+            win_keys: PartitionKeys::None,
             ..Facts::NONE
         };
         let m = a.meet(Facts::NONE);
         assert_eq!(m.bounded, None);
         assert!(!m.cached && m.streaming);
-        assert_eq!(m.win_partitioning, Partitioning::Unknown);
+        assert_eq!(m.win_keys, PartitionKeys::Unknown);
         assert_eq!(Facts::default(), Facts::NONE);
         let b = a.after(&Step::Limit(1));
         assert_eq!(b.bounded, Some(1));
@@ -1143,7 +1126,6 @@ mod tests {
             streaming: true,
             from_spark: true,
             local: true,
-            win_partitioning: Partitioning::Global,
             win_keys: PartitionKeys::None,
             win_ordered: true,
             win_framed: true,

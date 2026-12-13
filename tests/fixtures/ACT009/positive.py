@@ -11,3 +11,4 @@ first = df.collect()[0]  # expect: ACT009
 v = df.orderBy("ts").collect()[0][0]  # expect: ACT009
 rows = df.collect()
 distinct_users = set(rows)  # expect: ACT009
+frozen_users = frozenset(df.collect())  # expect: ACT009 ~"frozenset() computed"

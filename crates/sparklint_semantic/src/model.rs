@@ -527,7 +527,7 @@ impl<'a> SemanticModel<'a> {
                 let p = f.path.clone()?;
                 let mut r = f.return_type();
                 // The window keys fact names a call of this file.
-                r.facts.win_keys = crate::facts::PartitionKeys::Unknown;
+                r.facts.win_keys = r.facts.win_keys.exported();
                 (!r.is_unknown()).then_some((p, r))
             })
             .collect()

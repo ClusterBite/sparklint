@@ -851,16 +851,32 @@ pub fn frame_use(attr: &str) -> FrameUse {
 // ------------------------------------------------------------------- window keys
 
 /// The partition keys of a window specification, from the oracle's window keys fact
-/// ([`PartitionKeys`]).
+/// ([`PartitionKeys`]). The one interface to that fact: rules ask
+/// [`WindowKeys::global`] / [`WindowKeys::partitioned`] or read the keys.
 #[derive(Debug, Clone, Copy)]
 pub enum WindowKeys<'a> {
-    /// Not known on every path (a parameter, a helper in another file, different
-    /// `partitionBy` calls on different paths).
+    /// Not a WindowSpec, or not known on every path (a parameter, partitioned on
+    /// some paths only).
     Unknown,
     /// Built from the `Window` class without `partitionBy` keys: one partition.
     Global,
+    /// Partitioned on every path, but the keys are not readable here (different
+    /// `partitionBy` calls on different paths, a helper in another file).
+    Keyed,
     /// The arguments of the `partitionBy(..)` that keyed it (the last one).
     Keys(&'a [Expr]),
+}
+
+impl WindowKeys<'_> {
+    /// A single-partition window on every path.
+    pub fn global(&self) -> bool {
+        matches!(self, WindowKeys::Global)
+    }
+
+    /// Partitioned by at least one key on every path.
+    pub fn partitioned(&self) -> bool {
+        matches!(self, WindowKeys::Keyed | WindowKeys::Keys(_))
+    }
 }
 
 impl<'a> SemanticModel<'a> {
@@ -873,11 +889,63 @@ impl<'a> SemanticModel<'a> {
         match t.facts.win_keys {
             PartitionKeys::Unknown => WindowKeys::Unknown,
             PartitionKeys::None => WindowKeys::Global,
+            PartitionKeys::Keyed => WindowKeys::Keyed,
             PartitionKeys::Call(r) => match self.partition_calls.get(&r) {
                 Some(c) => WindowKeys::Keys(&c.arguments.args),
-                None => WindowKeys::Unknown,
+                None => WindowKeys::Keyed,
             },
         }
+    }
+}
+
+// ------------------------------------------------------------------- one group
+
+/// Keys that put every row in ONE group (a grouping, a window's `partitionBy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OneGroup {
+    /// No keys: `groupBy()` / `groupBy([])` / `groupBy(())`.
+    NoKeys,
+    /// Only `F.lit(<literal>)` keys (optionally aliased): every row gets the same key.
+    Constant,
+}
+
+impl SemanticModel<'_> {
+    /// `Some` when the keys of a grouping or `partitionBy` call (`args`) make one
+    /// group. Starred or keyword arguments may carry columns, so they count as
+    /// columns; plain strings are column NAMES; one list or tuple argument holds the
+    /// keys.
+    pub fn one_group(&self, args: &ast::Arguments) -> Option<OneGroup> {
+        if !args.keywords.is_empty() {
+            return None;
+        }
+        let keys: &[Expr] = match args.args.as_ref() {
+            [Expr::List(l)] => &l.elts,
+            [Expr::Tuple(t)] => &t.elts,
+            all => all,
+        };
+        if keys.is_empty() {
+            return Some(OneGroup::NoKeys);
+        }
+        keys.iter()
+            .all(|k| self.is_constant_key(k))
+            .then_some(OneGroup::Constant)
+    }
+
+    /// `F.lit(<literal>)`, also wrapped in `.alias(..)` / `.name(..)`: the same key on
+    /// every row.
+    pub fn is_constant_key(&self, e: &Expr) -> bool {
+        let Expr::Call(c) = e else { return false };
+        if let Expr::Attribute(a) = &*c.func
+            && matches!(a.attr.as_str(), "alias" | "name")
+        {
+            return self.is_constant_key(&a.value);
+        }
+        self.is_spark_function(&c.func, "lit")
+            && c.arguments.keywords.is_empty()
+            && matches!(
+                c.arguments.args.as_ref(),
+                [Expr::StringLiteral(_) | Expr::NumberLiteral(_) | Expr::BooleanLiteral(_)]
+            )
     }
 }
 
@@ -1648,6 +1716,10 @@ w10 = Window.partitionBy(*keys)
 w11 = mk()
 w12 = top(w1)
 w13 = Window.partitionBy([])
+w14 = Window.partitionBy(F.lit(1)).orderBy('t')
+w15 = w1.partitionBy([F.lit('x').alias('g')])
+w16 = Window.partitionBy(F.lit(1), 'k')
+w17 = Window.partitionBy(())
 w1
 w2
 w3
@@ -1661,6 +1733,10 @@ w10
 w11
 w12
 w13
+w14
+w15
+w16
+w17
 df.withColumn('r', F.rank().over(w2))
 df.withColumn('r', F.rank().over())
 df.withColumn('r', F.rank().over(window=w1))
@@ -1679,6 +1755,7 @@ df.withColumn('r', F.rank().over(w3))
         let shown = |k: WindowKeys| match k {
             WindowKeys::Unknown => "?".to_string(),
             WindowKeys::Global => "global".to_string(),
+            WindowKeys::Keyed => "keyed".to_string(),
             WindowKeys::Keys(a) => a.iter().map(text).collect::<Vec<_>>().join(", "),
         };
         let exprs: Vec<&Expr> = module
@@ -1693,8 +1770,8 @@ df.withColumn('r', F.rank().over(w3))
             ("w4", "'k2'"),
             // Spark replaces the keys: the last `partitionBy` wins.
             ("w5", "'b'"),
-            // Two calls with the same text are still two calls.
-            ("w6", "?"),
+            // Two calls with the same text are still two calls: keyed, keys unread.
+            ("w6", "keyed"),
             // `orderBy` keeps the keys: the same call on both paths.
             ("w7", "'k'"),
             ("w8", "?"),
@@ -1703,6 +1780,11 @@ df.withColumn('r', F.rank().over(w3))
             ("w11", "'m'"),
             ("w12", "?"),
             ("w13", "global"),
+            // Constant keys make one partition; one real key among them does not.
+            ("w14", "global"),
+            ("w15", "global"),
+            ("w16", "F.lit(1), 'k'"),
+            ("w17", "global"),
         ];
         for (i, (name, want)) in cases.iter().enumerate() {
             assert_eq!(text(exprs[i]), *name);

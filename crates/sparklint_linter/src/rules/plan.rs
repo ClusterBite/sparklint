@@ -8,11 +8,13 @@
 use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
+use sparklint_semantic::aggregates::{self, ColumnTree, Distinct, Generator};
 use sparklint_semantic::call_run::RunKind;
 use sparklint_semantic::chain::{Walk, agreed};
 use sparklint_semantic::columns::{self, ColumnRefs, column_args, mentions_name};
 use sparklint_semantic::handle::Kind;
-use sparklint_semantic::transform;
+use sparklint_semantic::hint;
+use sparklint_semantic::transform::{self, OneGroup};
 use sparklint_semantic::{
     BindingId, Hops, SparkCall, SqlSite, SqlSiteKind, Ty, condition::Conjunct, condition::JoinCond,
     str_literal,
@@ -319,50 +321,11 @@ pub fn or_join_condition(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
 
 // ------------------------------------------------------------------ PRF012
 
-const EXPLODE_FNS: &[&str] = &[
-    "explode",
-    "explode_outer",
-    "posexplode",
-    "posexplode_outer",
-    "inline",
-    "inline_outer",
-];
-
-fn is_explode_call(ch: &Checker, e: &Expr) -> bool {
-    let mut found = false;
-    walk_exprs(e, &mut |x| {
-        if let Expr::Call(c) = x
-            && EXPLODE_FNS
-                .iter()
-                .any(|f| ch.model.is_spark_function(&c.func, f))
-        {
-            found = true;
-        }
-    });
-    found
-}
-
-/// Output column names of an explode inside `select(...)` args.
-fn select_explode_outputs(ch: &Checker, c: &ast::ExprCall) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut any = false;
-    for a in &c.arguments.args {
-        if !is_explode_call(ch, a) {
-            continue;
-        }
-        any = true;
-        // `F.explode(x).alias("n")` / `.alias("p", "c")`
-        if let Some((ac, _, "alias" | "name" | "as_")) = method_call(a) {
-            for n in &ac.arguments.args {
-                if let Some(s) = ch.model.exact_text(n) {
-                    out.push(s);
-                }
-            }
-        } else {
-            out.extend(["col", "pos", "key", "value"].map(String::from));
-        }
-    }
-    any.then_some(out)
+/// The generators in `e` that multiply rows (`explode`, `stack`; not `json_tuple`).
+fn row_generators(ch: &Checker, e: &Expr) -> Vec<Generator> {
+    let mut gens = aggregates::generators(&ColumnTree::new(ch.model, e));
+    gens.retain(|g| g.kind.multiplies);
+    gens
 }
 
 /// Column names referenced by a filter predicate; `None` when it references
@@ -412,7 +375,9 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
         .model
         .chain(recv, walk, &mut |e| {
             let sc = ch.model.spark_call(e).filter(|sc| sc.is_dataframe())?;
-            explode_outputs(ch, &sc).is_none().then_some(sc.receiver)
+            explode_outputs(ch, e, &sc)
+                .is_empty()
+                .then_some(sc.receiver)
         })
         .paths();
     // Past a name with several bindings the walk stops (the steps every path shares).
@@ -449,26 +414,30 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
         return;
     }
     let Some(root) = path.root else { return };
-    let Some(outputs) = ch
+    let outputs = ch
         .model
         .spark_call(root)
         .filter(|sc| sc.is_dataframe())
-        .and_then(|sc| explode_outputs(ch, &sc))
-    else {
+        .map(|sc| explode_outputs(ch, root, &sc))
+        .unwrap_or_default();
+    if outputs.is_empty() {
         return;
-    };
+    }
     let (explode_range, same_expr) = (method_range(root), !path.crossed);
     // Columns derived from the explode output after it.
-    let mut derived: FxHashSet<String> = outputs.into_iter().collect();
+    let mut derived: FxHashSet<String> = FxHashSet::default();
+    let made = |derived: &FxHashSet<String>, c: &str| {
+        derived.contains(c) || outputs.iter().any(|o| o.makes(c))
+    };
     for (name, v) in later.iter().rev() {
         // Over-inclusive: any expression string naming a derived column, a
         // DataFrame attribute of one, or a value we cannot read (a Column variable).
         let refs = ColumnRefs::of(ch.model, v);
-        if refs.unknown || refs.names.iter().any(|t| derived.contains(t)) {
+        if refs.unknown || refs.names.iter().any(|t| made(&derived, t)) {
             derived.insert(name.clone());
         }
     }
-    if refs.iter().any(|r| derived.contains(r)) {
+    if refs.iter().any(|r| made(&derived, r)) {
         return;
     }
     let range = if same_expr {
@@ -482,17 +451,38 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
     ch.report(msg!(PRF012, range));
 }
 
-/// The columns an explode step creates: `withColumn(name, explode(..))` with a
-/// readable name, or a `select` with explode outputs.
-fn explode_outputs(ch: &Checker, sc: &SparkCall) -> Option<Vec<String>> {
+/// What an explode step `e` creates: `withColumn(name, explode(..))` with a readable
+/// name (the generator renamed to `name`), or the row-multiplying generators among a
+/// `select`'s items (`F.expr` text included) or a `selectExpr`'s SQL items. Empty: not
+/// an explode step.
+fn explode_outputs(ch: &Checker, e: &Expr, sc: &SparkCall) -> Vec<Generator> {
+    let args = &sc.call.arguments.args;
     match sc.method {
         "withColumn" => {
-            let args = &sc.call.arguments.args;
-            let n = ch.model.exact_text(args.first()?)?;
-            is_explode_call(ch, args.get(1)?).then(|| vec![n])
+            let (Some(n), Some(v)) = (
+                args.first().and_then(|a| ch.model.exact_text(a)),
+                args.get(1),
+            ) else {
+                return Vec::new();
+            };
+            let mut gens = row_generators(ch, v);
+            gens.truncate(1);
+            for g in &mut gens {
+                g.aliases = Some(vec![n.clone()]);
+            }
+            gens
         }
-        "select" => select_explode_outputs(ch, sc.call),
-        _ => None,
+        "select" => args.iter().flat_map(|a| row_generators(ch, a)).collect(),
+        "selectExpr" => ch
+            .model
+            .sql_sites(e)
+            .into_iter()
+            .filter(|s| s.kind == SqlSiteKind::SelectExpr)
+            .filter_map(|s| s.text)
+            .flat_map(|t| t.select_list_generators())
+            .filter(|g| g.kind.multiplies)
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -744,13 +734,6 @@ pub fn not_in_subquery(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
 
 // ------------------------------------------------------------------ PRF026
 
-const DISTINCT_FNS: &[&str] = &[
-    "countDistinct",
-    "count_distinct",
-    "sumDistinct",
-    "sum_distinct",
-];
-
 /// Several exact distinct aggregates over different column sets in one aggregation
 /// (`agg(F.countDistinct("a"), F.countDistinct("b"), ...)`, `selectExpr` / `F.expr`
 /// strings, `spark.sql` SELECT lists): `RewriteDistinctAggregates` adds an Expand that
@@ -832,18 +815,18 @@ fn add_distinct_calls(
     var: Option<(&str, &str)>,
     keys: &mut FxHashSet<String>,
 ) {
-    walk_exprs(e, &mut |e| {
-        let Expr::Call(call) = e else {
-            return;
+    for d in aggregates::distinct_sets(&ColumnTree::new(ch.model, e)) {
+        let args = match d {
+            Distinct::Call(args) => args,
+            Distinct::Text(t) => {
+                keys.extend(t);
+                continue;
+            }
         };
-        if DISTINCT_FNS
-            .iter()
-            .any(|f| ch.model.is_spark_function(&call.func, f))
         {
-            let mut cols: Vec<String> = call
-                .arguments
-                .args
+            let mut cols: Vec<String> = args
                 .iter()
+                .map(|t| t.expr())
                 .map(|x| match (x, var) {
                     // The loop variable itself names the column.
                     (Expr::Name(n), Some((name, value))) if n.id.as_str() == name => {
@@ -856,14 +839,12 @@ fn add_distinct_calls(
                 })
                 .collect();
             if cols.is_empty() {
-                return;
+                continue;
             }
             cols.sort();
             keys.insert(cols.join(","));
-        } else if let Some(t) = f_expr_site(ch, e).and_then(|s| s.text) {
-            keys.extend(t.distinct_aggregates().into_iter().flatten());
         }
-    });
+    }
 }
 
 /// `[<elt> for v in <literal list>]` (or a generator), inline or a name bound once to
@@ -1048,15 +1029,18 @@ pub fn keyless_grouped_pandas(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr)
         return;
     };
     let g = &groups[0];
-    if groups.iter().any(|g| grouping_keys(ch, g.call).is_none()) {
+    if groups
+        .iter()
+        .any(|g| ch.model.one_group(&g.call.arguments).is_none())
+    {
         return;
     }
-    let Some(keys) = grouping_keys(ch, g.call) else {
+    let Some(keys) = ch.model.one_group(&g.call.arguments) else {
         return;
     };
     let grouping = match keys {
-        GroupKeys::None => format!("{}() with no columns", g.method),
-        GroupKeys::Constant => format!("{}() on only a constant F.lit() key", g.method),
+        OneGroup::NoKeys => format!("{}() with no columns", g.method),
+        OneGroup::Constant => format!("{}() on only a constant F.lit() key", g.method),
     };
     let v = if STATEFUL_FNS.contains(&sc.method) {
         loop_variant(ch, expr, &PRF035_STATEFUL, &PRF035_STATEFUL_LOOP)
@@ -1066,55 +1050,10 @@ pub fn keyless_grouped_pandas(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr)
     ch.report(msg!(v, method_range(expr), grouping, method = sc.method));
 }
 
-/// A grouping that makes one global group.
-#[derive(Debug, PartialEq)]
-enum GroupKeys {
-    /// `groupBy()` / `groupBy([])` / `groupBy(())`.
-    None,
-    /// Only `F.lit(..)` keys (optionally aliased): every row gets the same key.
-    Constant,
-}
-
-/// `Some` when the grouping call makes one global group. Starred or keyword arguments
-/// may carry columns, so they count as columns; plain strings are column NAMES.
-fn grouping_keys(ch: &Checker, c: &ast::ExprCall) -> Option<GroupKeys> {
-    let args = &c.arguments;
-    if !args.keywords.is_empty() {
-        return None;
-    }
-    let keys: &[Expr] = match args.args.as_ref() {
-        [Expr::List(l)] => &l.elts,
-        [Expr::Tuple(t)] => &t.elts,
-        all => all,
-    };
-    if keys.is_empty() {
-        return Some(GroupKeys::None);
-    }
-    keys.iter()
-        .all(|k| is_constant_key(ch, k))
-        .then_some(GroupKeys::Constant)
-}
-
-/// `F.lit(<literal>)`, also wrapped in `.alias(..)` / `.name(..)`.
-fn is_constant_key(ch: &Checker, e: &Expr) -> bool {
-    let Expr::Call(c) = e else { return false };
-    if let Expr::Attribute(a) = &*c.func
-        && matches!(a.attr.as_str(), "alias" | "name")
-    {
-        return is_constant_key(ch, &a.value);
-    }
-    ch.model.is_spark_function(&c.func, "lit")
-        && c.arguments.keywords.is_empty()
-        && matches!(
-            c.arguments.args.as_ref(),
-            [Expr::StringLiteral(_) | Expr::NumberLiteral(_) | Expr::BooleanLiteral(_)]
-        )
-}
-
 // ------------------------------------------------------------------ PRF036
 
 /// The join strategy hint that forces a shuffle-and-replicate nested-loop join.
-const NL_HINT: &str = "SHUFFLE_REPLICATE_NL";
+const NL_HINT: hint::Kind = hint::Kind::Join(hint::Join::ShuffleReplicateNl);
 
 /// `df.hint("shuffle_replicate_nl")` or `/*+ SHUFFLE_REPLICATE_NL(t) */` in `spark.sql`:
 /// the hint forces a cartesian product filtered afterwards, even for equi-joins a hash
@@ -1124,24 +1063,21 @@ pub fn forced_nested_loop_join_hint(ch: &mut Checker, c: &ast::ExprCall, expr: &
         return;
     };
     let what = match sc.method {
-        "hint" if sc.is_dataframe() => {
-            let Some(name) = sc.arg(0, "name").and_then(|a| ch.model.exact_text(a)) else {
+        "hint" => {
+            let Some(h) = ch.model.frame_hint(expr).filter(|h| h.kind == NL_HINT) else {
                 return;
             };
-            if !name.trim().eq_ignore_ascii_case(NL_HINT) {
-                return;
-            }
-            format!("hint(\"{}\")", name.trim())
+            format!("hint(\"{}\")", h.name)
         }
         "sql" if sc.class().is_session() => {
             if !ch
                 .model
                 .sql_query(c)
-                .is_some_and(|q| q.hints().iter().any(|h| h == NL_HINT))
+                .is_some_and(|q| q.hints().iter().any(|h| h.kind == Some(NL_HINT)))
             {
                 return;
             }
-            format!("SQL /*+ {NL_HINT} */ hint")
+            "SQL /*+ SHUFFLE_REPLICATE_NL */ hint".to_string()
         }
         _ => return,
     };

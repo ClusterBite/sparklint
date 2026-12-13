@@ -141,7 +141,7 @@ impl<'e> Under<'e> {
 impl<'a> SemanticModel<'a> {
     /// `e` itself as a handle of one of `kinds` taken of a DataFrame (no names).
     pub fn handle_step<'e>(&self, e: &'e Expr, kinds: &[Kind]) -> Option<(Kind, &'e Expr)> {
-        step(e).filter(|(k, f)| kinds.contains(k) && self.is_dataframe(f))
+        self.handle_at(e, kinds, true)
     }
 
     /// The handle of one of `kinds` behind `e` on every path (names and branches
@@ -164,9 +164,43 @@ impl<'a> SemanticModel<'a> {
     where
         'a: 'e,
     {
+        self.handles_under(e, kinds, true, through)
+    }
+
+    /// Like [`SemanticModel::handle_through`], without asking whether the frame is a
+    /// DataFrame: for questions where the handle as spelled is the evidence (a write
+    /// terminal after `frame.write` on an unannotated parameter).
+    pub fn spelled_handle_through<'e>(
+        &self,
+        e: &'e Expr,
+        kinds: &[Kind],
+        through: &mut impl FnMut(&'e Expr) -> Option<&'e Expr>,
+    ) -> Option<Under<'e>>
+    where
+        'a: 'e,
+    {
+        self.handles_under(e, kinds, false, through)
+    }
+
+    /// `e` itself as a handle of one of `kinds`; with `typed`, only one taken of a
+    /// DataFrame.
+    fn handle_at<'e>(&self, e: &'e Expr, kinds: &[Kind], typed: bool) -> Option<(Kind, &'e Expr)> {
+        step(e).filter(|(k, f)| kinds.contains(k) && (!typed || self.is_dataframe(f)))
+    }
+
+    fn handles_under<'e>(
+        &self,
+        e: &'e Expr,
+        kinds: &[Kind],
+        typed: bool,
+        through: &mut impl FnMut(&'e Expr) -> Option<&'e Expr>,
+    ) -> Option<Under<'e>>
+    where
+        'a: 'e,
+    {
         let paths = self
             .chain(e, Walk::DEFAULT, &mut |x| {
-                if self.handle_step(x, kinds).is_some() {
+                if self.handle_at(x, kinds, typed).is_some() {
                     return None;
                 }
                 through(x)
@@ -177,7 +211,7 @@ impl<'a> SemanticModel<'a> {
             .iter()
             .map(|p| {
                 let root = p.root?;
-                let (kind, frame) = self.handle_step(root, kinds)?;
+                let (kind, frame) = self.handle_at(root, kinds, typed)?;
                 Some(Handle {
                     kind,
                     frame,

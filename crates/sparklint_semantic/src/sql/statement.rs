@@ -8,8 +8,8 @@
 //! `DROP`, `ALTER`), a catalog read (`SHOW`, `DESCRIBE`) or a session setting (`SET`,
 //! `USE`). The statement's [`Statement::verb`] is the key of its row in
 //! [`crate::call_run`], which says what `spark.sql(..)` runs for it; the other head
-//! questions (`explain`, `catalog_metadata`, `catalog_listing`, `repairs_partitions`,
-//! `write_statement`, `cluster_by_target`) are queries over the same reading. A new
+//! questions (`explain`, `catalog_metadata`, `catalog_listing`, `repairs_partitions`;
+//! a write's target is [`Statement::write`]) are queries over the same reading. A new
 //! statement shape is one arm here plus a `statement::tests::table` case.
 //!
 //! A DML statement after common table expressions (`WITH s AS (..) INSERT INTO t ..`)

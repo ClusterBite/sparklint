@@ -34,6 +34,7 @@ use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::model::{BindingId, BindingKind, SemanticModel};
+use crate::returns::{self, Items as BuiltinItems};
 
 /// How many names a lookup follows in a row (`a = b; b = c; c = [..]`).
 pub const NAME_HOPS: u32 = 4;
@@ -730,34 +731,29 @@ impl<'a> SemanticModel<'a> {
     /// [`Self::item_count`] of a call: builtin wrappers keep their argument's items
     /// (`zip` the shortest), `x.items()` / `.keys()` / `.values()` those of `x`.
     fn call_count(&self, c: &ast::ExprCall, h: Hops) -> Count {
-        if let Some(q) = self.qualified_name(&c.func) {
-            match q.as_str() {
-                "builtins.enumerate" | "builtins.sorted" | "builtins.reversed"
-                | "builtins.list" | "builtins.tuple" | "builtins.iter" => {
-                    return c
-                        .arguments
-                        .args
-                        .first()
-                        .map_or(Count::Unknown, |a| self.item_count(a, h));
-                }
-                "builtins.set" => {
-                    return c
-                        .arguments
-                        .args
-                        .first()
-                        .map_or(Count::Unknown, |a| self.item_count(a, h).loose());
-                }
-                "builtins.zip" => {
-                    return c
-                        .arguments
-                        .args
-                        .iter()
-                        .map(|a| self.item_count(a, h))
-                        .reduce(Count::shortest)
-                        .unwrap_or(Count::Unknown);
-                }
-                _ => {}
+        // The builtin table's items column.
+        let items = self
+            .qualified_name(&c.func)
+            .map_or(BuiltinItems::No, |q| returns::items_of(&q));
+        let first = || {
+            c.arguments
+                .args
+                .first()
+                .map_or(Count::Unknown, |a| self.item_count(a, h))
+        };
+        match items {
+            BuiltinItems::Keep | BuiltinItems::KeepIter | BuiltinItems::Pairs => return first(),
+            BuiltinItems::Loose => return first().loose(),
+            BuiltinItems::Shortest => {
+                return c
+                    .arguments
+                    .args
+                    .iter()
+                    .map(|a| self.item_count(a, h))
+                    .reduce(Count::shortest)
+                    .unwrap_or(Count::Unknown);
             }
+            BuiltinItems::No | BuiltinItems::Reduce => {}
         }
         match &*c.func {
             Expr::Attribute(a) if matches!(a.attr.as_str(), "items" | "keys" | "values") => {
@@ -1234,6 +1230,10 @@ mod tests {
             ("d = {'a': 1, 'b': 2}\nx = d.items()\nx", Exact(2)),
             ("x = sorted([3, 1])\nx", Exact(2)),
             ("x = set([1, 1])\nx", AtMost(2)),
+            ("x = frozenset([1, 1])\nx", AtMost(2)),
+            ("x = tuple([1, 2])\nx", Exact(2)),
+            ("x = iter([1, 2])\nx", Exact(2)),
+            ("x = enumerate([1, 2])\nx", Exact(2)),
             ("x = zip([1, 2, 3], (4, 5))\nx", Exact(2)),
             ("x = [y for y in [1, 2]]\nx", Exact(2)),
             ("x = [y for y in [1, 2] if y]\nx", Unknown),

@@ -30,3 +30,12 @@ def per_user(frame: ps.DataFrame) -> ps.DataFrame:
 
 def from_df(df: DataFrame):
     return df.pandas_api().cumsum()  # expect: PDS006
+
+
+# pyspark.pandas fills, interpolate and autocorr use the same unpartitioned window.
+filled = psdf["amount"].ffill()  # expect: PDS006
+back = psdf.bfill()  # expect: PDS006
+padded = psdf["amount"].pad()  # expect: PDS006
+backfilled = psdf["amount"].backfill(limit=2)  # expect: PDS006
+smooth = psdf["amount"].interpolate()  # expect: PDS006
+ac = psdf["amount"].autocorr(lag=1)  # expect: PDS006

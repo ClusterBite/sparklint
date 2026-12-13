@@ -8,6 +8,7 @@ customers = spark.read.table("customers")
 KIND = "shuffle_replicate"
 j1 = orders.join(customers.hint(KIND + "_nl"), "customer_id")  # expect: PRF036
 j2 = orders.join(customers.hint(f"{KIND}_nl"), "customer_id")  # expect: PRF036
+j4 = orders.join(customers.hint(name="shuffle_replicate_nl"), "customer_id")  # expect: PRF036
 
 
 # A hole holding a parameter is unknown.

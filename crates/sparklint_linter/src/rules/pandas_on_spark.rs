@@ -3,7 +3,7 @@
 
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::Ranged;
-use sparklint_semantic::{Const, Ty, call_arg};
+use sparklint_semantic::{Const, Ty, call_arg, pandas_api};
 
 use super::Rule;
 use super::conf::{Conf, Finding, Setting};
@@ -26,7 +26,7 @@ pub const RULES: &[Rule] = &[
         .msgs(&[PDS005]),
     Rule::new("PDS006")
         .call(single_partition_op)
-        .msgs(&[PDS006]),
+        .msgs(&[PDS006, PDS006_NO_GROUP]),
 ];
 
 const PDS006: Msg = Msg::new(
@@ -35,6 +35,15 @@ const PDS006: Msg = Msg::new(
     "{method}() on an un-grouped pandas-on-Spark frame runs over a window with no partition: all rows move to a single partition.",
 )
 .help("Group first (psdf.groupby(key).{method}()) or use a Spark Window.partitionBy(...); fine on small frames (# noqa: PDS006).");
+
+/// `interpolate` / `autocorr` have no grouped form in pandas-on-Spark (the
+/// `pandas_api` row's `grouped_form`).
+const PDS006_NO_GROUP: Msg = Msg::new(
+    "PDS006",
+    "single-partition-no-group",
+    "{method}() on an un-grouped pandas-on-Spark frame runs over a window with no partition: all rows move to a single partition.",
+)
+.help("Compute it per key with a Spark Window.partitionBy(...); fine on small frames (# noqa: PDS006).");
 
 fn pds005_stmt(ch: &mut Checker, stmt: &Stmt) {
     if let Stmt::Assign(a) = stmt {
@@ -57,12 +66,20 @@ const PDS005: Msg = Msg::new(
 .help("Keep the default (False) and combine the data explicitly once (merge/join, or ps.concat), so the cost is visible.");
 
 fn pds005(ch: &mut Checker, range: ruff_text_size::TextRange) {
-    ch.report(msg!(PDS005, range));
+    if !on_by_default(ch.settings.spark_version) {
+        ch.report(msg!(PDS005, range));
+    }
+}
+
+/// Spark 4.0 turned the option on by default (PySpark upgrade guide), so setting it
+/// to true changes nothing there.
+fn on_by_default(spark_version: (u32, u32)) -> bool {
+    spark_version >= (4, 0)
 }
 
 /// `pandas_on_Spark.compute.ops_on_diff_frames` set to true through the Spark conf.
 fn ops_on_diff_conf(s: &Setting) -> Option<Finding> {
-    s.value.is_true().then(|| finding!(PDS005))
+    (s.value.is_true() && !on_by_default(s.settings.spark_version)).then(|| finding!(PDS005))
 }
 
 fn is_true(ch: &Checker, e: &Expr) -> bool {
@@ -112,22 +129,13 @@ pub fn ops_on_diff_frames_assign(ch: &mut Checker, a: &ast::StmtAssign) {
 
 // ------------------------------------------------------------------ PDS006
 
-const SINGLE_PARTITION_OPS: &[&str] = &[
-    "rank",
-    "shift",
-    "diff",
-    "pct_change",
-    "cumsum",
-    "cumprod",
-    "cummax",
-    "cummin",
-];
-
 /// `psdf.cumsum()` / `psdf["x"].shift(1)` on an un-grouped pandas-on-Spark frame: a
 /// Spark Window without a partition spec, so every row goes through one task.
 /// `psdf.groupby(k)...` results are not frames to the oracle and are never reported.
+/// The ops are the `pandas_api` rows with a `window` column.
 pub fn single_partition_op(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
-    let Some(sc) = ch.model.spark_call_named(expr, SINGLE_PARTITION_OPS) else {
+    let single = |m: &str| pandas_api::single_partition(m).is_some();
+    let Some(sc) = ch.model.spark_call_where(expr, single) else {
         return;
     };
     if sc.class() != Ty::PandasOnSparkFrame || !sc.is_certain() {
@@ -137,10 +145,12 @@ pub fn single_partition_op(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr)
     // `psdf.shift(1).cumsum()`: report the innermost op only (one shuffle to one task).
     if ch
         .model
-        .spark_call_named(recv, SINGLE_PARTITION_OPS)
+        .spark_call_where(recv, single)
         .is_some_and(|inner| inner.class() == Ty::PandasOnSparkFrame)
     {
         return;
     }
-    ch.report(msg!(PDS006, method_range(expr), method = m));
+    let grouped = pandas_api::single_partition(m).is_some_and(|w| w.grouped_form);
+    let msg = if grouped { PDS006 } else { PDS006_NO_GROUP };
+    ch.report(msg!(msg, method_range(expr), method = m));
 }

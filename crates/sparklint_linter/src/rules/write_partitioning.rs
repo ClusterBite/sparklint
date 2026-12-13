@@ -6,9 +6,9 @@
 //! steps set the partitioning (method or hint, count) is decided here once.
 
 use ruff_python_ast::{self as ast, Expr};
-use sparklint_semantic::call_arg;
 use sparklint_semantic::chain::Walk;
 use sparklint_semantic::transform::{self, Transform};
+use sparklint_semantic::{call_arg, hint};
 
 use crate::checker::Checker;
 
@@ -203,8 +203,8 @@ fn read<'e>(ch: &Checker<'e>, steps: Vec<DfStep<'e>>, pass: Pass) -> Reading<'e>
 
 /// `s` as a step that sets the partitioning: `coalesce` / `repartition` /
 /// `repartitionByRange` (count `numPartitions=` or the first argument), or a
-/// `hint(name, n, ..)` with a constant partitioning hint name (count = the first
-/// parameter).
+/// `hint(name, n, ..)` with a partitioning hint name (`sparklint_semantic::hint`;
+/// count = the first parameter).
 fn setting<'e>(ch: &Checker<'e>, s: &DfStep<'e>) -> Option<Set<'e>> {
     let (how, hint, count) = match s.method {
         "coalesce" => (How::Coalesce, false, call_arg(s.call, 0, "numPartitions")),
@@ -219,19 +219,18 @@ fn setting<'e>(ch: &Checker<'e>, s: &DfStep<'e>) -> Option<Set<'e>> {
             call_arg(s.call, 0, "numPartitions"),
         ),
         "hint" => {
-            let name = call_arg(s.call, 0, "name")
-                .and_then(|a| ch.model.const_str(a))?
-                .trim()
-                .to_ascii_lowercase();
-            let how = match name.as_str() {
-                "coalesce" => How::Coalesce,
-                "repartition" => How::Repartition,
-                "repartition_by_range" => How::RepartitionByRange,
-                "rebalance" => How::Rebalance,
-                _ => return None,
+            let h = ch.model.frame_hint(s.expr)?;
+            let how = match h.kind {
+                hint::Kind::Partition(hint::Partition::Coalesce) => How::Coalesce,
+                hint::Kind::Partition(hint::Partition::Repartition) => How::Repartition,
+                hint::Kind::Partition(hint::Partition::RepartitionByRange) => {
+                    How::RepartitionByRange
+                }
+                hint::Kind::Partition(hint::Partition::Rebalance) => How::Rebalance,
+                hint::Kind::Join(_) => return None,
             };
             // `hint(name, *parameters)`: the count is the first parameter.
-            (how, true, call_arg(s.call, 1, ""))
+            (how, true, h.parameter(0))
         }
         _ => return None,
     };
@@ -334,6 +333,12 @@ mod tests {
                 &["hint Rebalance/h/Absent"],
             ),
             ("df.hint('broadcast')", Unshuffled, &["hint -"]),
+            (
+                "df.hint('Re' + 'partition', 8)",
+                Unshuffled,
+                &["hint Repartition/h/Const(8)"],
+            ),
+            ("df.hint(' coalesce', 4)", Unshuffled, &["hint -"]),
             // Passing policies.
             (
                 "df.coalesce(1).sample(0.1)",

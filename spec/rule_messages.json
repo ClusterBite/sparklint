@@ -797,6 +797,11 @@
       "help": "Group first (psdf.groupby(key).{method}()) or use a Spark Window.partitionBy(...); fine on small frames (# noqa: PDS006).",
       "id": "single-partition",
       "message": "{method}() on an un-grouped pandas-on-Spark frame runs over a window with no partition: all rows move to a single partition."
+    },
+    {
+      "help": "Compute it per key with a Spark Window.partitionBy(...); fine on small frames (# noqa: PDS006).",
+      "id": "single-partition-no-group",
+      "message": "{method}() on an un-grouped pandas-on-Spark frame runs over a window with no partition: all rows move to a single partition."
     }
   ],
   "PRF001": [

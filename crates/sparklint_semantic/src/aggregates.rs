@@ -1,6 +1,7 @@
 //! Aggregate functions: one catalogue of function names (aggregate / generator /
-//! user code / row-wise) and one "one value per group" judgement over an expression
-//! tree.
+//! user code / row-wise) and the questions asked over an expression tree: "one value
+//! per group" ([`per_group`]), "which generators, and do they multiply rows"
+//! ([`generators`]) and "which exact distinct aggregates" ([`distinct_sets`]).
 //!
 //! The judgement is spelling-free: an adapter reads its own syntax into [`Node`]s
 //! (the Column-tree adapter [`ColumnTree`] for `F.round(F.avg("x"), 2)`, the SQL
@@ -17,10 +18,14 @@ use crate::sql::SqlText;
 /// What a function does to the rows it reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FnKind {
-    /// One value per group (`sum`, `count`, `collect_list`).
-    Aggregate,
-    /// Several rows per input row (`explode`, `stack`, `inline`).
-    Generator,
+    /// One value per group (`sum`, `count`, `collect_list`). `distinct`: an exact
+    /// distinct spelling (`countDistinct`, `sum_distinct`): Spark expands the input
+    /// once per distinct argument set (RewriteDistinctAggregates). `collects`: the
+    /// value is an array that grows with the group (`collect_list`, `collect_set`,
+    /// `array_agg`), so a running window copies O(N²) elements.
+    Aggregate { distinct: bool, collects: bool },
+    /// A table-generating function (`explode`, `stack`, `json_tuple`).
+    Generator(Gen),
     /// User code whose shape is not known (`udf`, `pandas_udf`).
     Opaque,
     /// One value per input row: every function not in the catalogue (`round`,
@@ -28,7 +33,70 @@ pub enum FnKind {
     RowWise,
 }
 
-use FnKind::{Aggregate as A, Generator as G, Opaque as O};
+/// What a generator makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gen {
+    /// Several rows per input row (`explode`, `stack`); `json_tuple` yields one.
+    pub multiplies: bool,
+    /// Spark's output column names when the call has no alias.
+    pub outputs: Outputs,
+}
+
+/// A generator's default output column names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outputs {
+    /// These names (`explode`: `col`, or `key` / `value` over a map; the element
+    /// type is not known, so every spelling is listed).
+    Named(&'static [&'static str]),
+    /// The prefix followed by a position (`stack`: `col0`, `col1`, ..).
+    Numbered(&'static str),
+}
+
+impl Outputs {
+    /// Whether column `col` is one of these outputs.
+    pub fn makes(&self, col: &str) -> bool {
+        match self {
+            Outputs::Named(ns) => ns.contains(&col),
+            Outputs::Numbered(p) => col
+                .strip_prefix(p)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+        }
+    }
+}
+
+const A: FnKind = FnKind::Aggregate {
+    distinct: false,
+    collects: false,
+};
+const AD: FnKind = FnKind::Aggregate {
+    distinct: true,
+    collects: false,
+};
+/// An aggregate whose array value grows with the group.
+const AC: FnKind = FnKind::Aggregate {
+    distinct: false,
+    collects: true,
+};
+/// `explode` / `posexplode` / `inline` (+ `_outer`): array elements, map entries or
+/// struct fields; the element type is not known, so every default name counts
+/// (`inline`'s struct fields are not read).
+const EXPLODE: FnKind = FnKind::Generator(Gen {
+    multiplies: true,
+    outputs: Outputs::Named(&["col", "pos", "key", "value"]),
+});
+const STACK: FnKind = FnKind::Generator(Gen {
+    multiplies: true,
+    outputs: Outputs::Numbered("col"),
+});
+const JSON_TUPLE: FnKind = FnKind::Generator(Gen {
+    multiplies: false,
+    outputs: Outputs::Numbered("c"),
+});
+const VARIANT_EXPLODE: FnKind = FnKind::Generator(Gen {
+    multiplies: true,
+    outputs: Outputs::Named(&["pos", "key", "value"]),
+});
+use FnKind::Opaque as O;
 
 /// The catalogue: lower-case names, matched ASCII case-insensitively (SQL is
 /// case-insensitive; the pyspark spellings `countDistinct`, `sumDistinct`,
@@ -42,7 +110,7 @@ const CATALOGUE: &[(&str, FnKind)] = &[
     ("approx_count_distinct", A),
     ("approxcountdistinct", A),
     ("approx_percentile", A),
-    ("array_agg", A),
+    ("array_agg", AC),
     ("avg", A),
     ("bit_and", A),
     ("bit_or", A),
@@ -52,12 +120,12 @@ const CATALOGUE: &[(&str, FnKind)] = &[
     ("bitmap_or_agg", A),
     ("bool_and", A),
     ("bool_or", A),
-    ("collect_list", A),
-    ("collect_set", A),
+    ("collect_list", AC),
+    ("collect_set", AC),
     ("corr", A),
     ("count", A),
-    ("count_distinct", A),
-    ("countdistinct", A),
+    ("count_distinct", AD),
+    ("countdistinct", AD),
     ("count_if", A),
     ("count_min_sketch", A),
     ("covar_pop", A),
@@ -111,8 +179,8 @@ const CATALOGUE: &[(&str, FnKind)] = &[
     ("string_agg", A),
     ("string_agg_distinct", A),
     ("sum", A),
-    ("sum_distinct", A),
-    ("sumdistinct", A),
+    ("sum_distinct", AD),
+    ("sumdistinct", AD),
     ("theta_intersection_agg", A),
     ("theta_sketch_agg", A),
     ("theta_union_agg", A),
@@ -127,16 +195,16 @@ const CATALOGUE: &[(&str, FnKind)] = &[
     ("var_pop", A),
     ("var_samp", A),
     ("variance", A),
-    ("explode", G),
-    ("explode_outer", G),
-    ("inline", G),
-    ("inline_outer", G),
-    ("json_tuple", G),
-    ("posexplode", G),
-    ("posexplode_outer", G),
-    ("stack", G),
-    ("variant_explode", G),
-    ("variant_explode_outer", G),
+    ("explode", EXPLODE),
+    ("explode_outer", EXPLODE),
+    ("inline", EXPLODE),
+    ("inline_outer", EXPLODE),
+    ("json_tuple", JSON_TUPLE),
+    ("posexplode", EXPLODE),
+    ("posexplode_outer", EXPLODE),
+    ("stack", STACK),
+    ("variant_explode", VARIANT_EXPLODE),
+    ("variant_explode_outer", VARIANT_EXPLODE),
     ("pandas_udf", O),
     ("udf", O),
 ];
@@ -149,8 +217,13 @@ pub fn kind(name: &str) -> FnKind {
         .map_or(FnKind::RowWise, |(_, k)| *k)
 }
 
+/// Whether `name` is an aggregate whose value is an array that grows with the group
+/// (`collect_list`, `collect_set`, `array_agg`; ASCII case-insensitive).
+pub fn collects(name: &str) -> bool {
+    matches!(kind(name), FnKind::Aggregate { collects: true, .. })
+}
+
 /// One node of an expression tree, as an adapter reads it.
-#[derive(Debug)]
 pub enum Node<T> {
     /// A value that reads no column: a literal, `F.lit(1)`.
     Constant,
@@ -158,10 +231,13 @@ pub enum Node<T> {
     Call { name: String, args: Vec<T> },
     /// An operator over its operands (arithmetic, comparison, `CASE`).
     Operator(Vec<T>),
-    /// Passes its one operand through (alias, cast, unary minus, parentheses).
+    /// Passes its one operand through (cast, unary minus, parentheses).
     Same(T),
-    /// A verdict the adapter already knows (the text of `F.expr("..")`).
-    Judged(PerGroup),
+    /// Names its one operand (`.alias("a")`, `AS a`, `AS (k, v)`): the names that
+    /// could be read.
+    Alias(T, Vec<String>),
+    /// SQL text read as a select list (the text of `F.expr("..")`).
+    Text(Box<SqlText>),
     /// Anything else: a column, a window, a subquery, an unread shape.
     Other,
 }
@@ -204,13 +280,13 @@ impl PerGroup {
 pub fn per_group<T: Tree>(t: &T) -> PerGroup {
     match t.node() {
         Node::Constant => PerGroup::Constant,
-        Node::Same(x) => per_group(&x),
-        Node::Judged(v) => v,
+        Node::Same(x) | Node::Alias(x, _) => per_group(&x),
+        Node::Text(t) => t.select_list_per_group(),
         Node::Other => PerGroup::Varies,
         Node::Operator(xs) => PerGroup::combine(xs.iter().map(per_group)),
         Node::Call { name, args } => match kind(&name) {
-            FnKind::Aggregate => PerGroup::Aggregate,
-            FnKind::Generator | FnKind::Opaque => PerGroup::Varies,
+            FnKind::Aggregate { .. } => PerGroup::Aggregate,
+            FnKind::Generator(_) | FnKind::Opaque => PerGroup::Varies,
             FnKind::RowWise => PerGroup::combine(args.iter().map(per_group)),
         },
     }
@@ -227,10 +303,126 @@ pub fn list_per_group<T: Tree>(items: impl IntoIterator<Item = T>) -> PerGroup {
     if any { out } else { PerGroup::Varies }
 }
 
+// ------------------------------------------------------------------ Generators
+
+/// One generator call in an expression tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generator {
+    /// The function name as spelled (`explode`, `STACK`).
+    pub name: String,
+    /// What the catalogue row says it makes.
+    pub kind: Gen,
+    /// The alias names when the call is named (`.alias("k", "v")`, `AS item`);
+    /// `None`: Spark's default names ([`Gen::outputs`]).
+    pub aliases: Option<Vec<String>>,
+}
+
+impl Generator {
+    /// Whether the generator creates column `col`.
+    pub fn makes(&self, col: &str) -> bool {
+        match &self.aliases {
+            Some(names) => names.iter().any(|n| n == col),
+            None => self.kind.outputs.makes(col),
+        }
+    }
+}
+
+/// Every generator call in `t` (SQL text included), outermost first.
+pub fn generators<T: Tree>(t: &T) -> Vec<Generator> {
+    let mut out = Vec::new();
+    add_generators(t, None, &mut out);
+    out
+}
+
+fn add_generators<T: Tree>(t: &T, alias: Option<Vec<String>>, out: &mut Vec<Generator>) {
+    match t.node() {
+        Node::Alias(x, names) => add_generators(&x, Some(names), out),
+        Node::Same(x) => add_generators(&x, alias, out),
+        Node::Operator(xs) => xs.iter().for_each(|x| add_generators(x, None, out)),
+        Node::Call { name, args } => {
+            if let FnKind::Generator(kind) = kind(&name) {
+                out.push(Generator {
+                    name,
+                    kind,
+                    aliases: alias,
+                });
+            }
+            args.iter().for_each(|x| add_generators(x, None, out));
+        }
+        Node::Text(s) => out.extend(s.select_list_generators()),
+        Node::Constant | Node::Other => {}
+    }
+}
+
+// ------------------------------------------------------------------ Distinct sets
+
+/// One exact distinct aggregate in an expression tree.
+pub enum Distinct<T> {
+    /// A distinct call (`F.countDistinct(a, b)`): its argument trees.
+    Call(Vec<T>),
+    /// The argument sets of the distinct aggregates in SQL text
+    /// (`F.expr("count(DISTINCT a)")`), each `a,b` (sorted, lower-case).
+    Text(Vec<String>),
+}
+
+/// Every exact distinct aggregate in `t`, outermost first.
+pub fn distinct_sets<T: Tree>(t: &T) -> Vec<Distinct<T>> {
+    let mut out = Vec::new();
+    add_distinct(t, &mut out);
+    out
+}
+
+fn add_distinct<T: Tree>(t: &T, out: &mut Vec<Distinct<T>>) {
+    match t.node() {
+        Node::Alias(x, _) | Node::Same(x) => add_distinct(&x, out),
+        Node::Operator(xs) => xs.iter().for_each(|x| add_distinct(x, out)),
+        Node::Call { name, args } => {
+            let nested =
+                |out: &mut Vec<Distinct<T>>| args.iter().for_each(|x| add_distinct(x, out));
+            if kind(&name) == AD {
+                let mut inner = Vec::new();
+                nested(&mut inner);
+                out.push(Distinct::Call(args));
+                out.extend(inner);
+            } else {
+                nested(out);
+            }
+        }
+        Node::Text(s) => {
+            let keys: Vec<String> = s.distinct_aggregates().into_iter().flatten().collect();
+            if !keys.is_empty() {
+                out.push(Distinct::Text(keys));
+            }
+        }
+        Node::Constant | Node::Other => {}
+    }
+}
+
 // ------------------------------------------------------------------ Column trees
 
+/// Row-wise Column methods read as an operator over the receiver and the arguments
+/// (`F.when(c, v).otherwise(w)` is SQL's `CASE`); `over` (a window) is not one.
+const COLUMN_OPERATORS: &[&str] = &[
+    "when",
+    "otherwise",
+    "isNull",
+    "isNotNull",
+    "isin",
+    "between",
+    "eqNullSafe",
+    "getItem",
+    "getField",
+    "like",
+    "rlike",
+    "ilike",
+    "contains",
+    "startswith",
+    "endswith",
+    "substr",
+];
+
 /// A Column expression (`F.round(F.avg("x"), 2).alias("a")`) read as a [`Tree`].
-pub(crate) struct ColumnTree<'m, 'a, 'e> {
+pub struct ColumnTree<'m, 'a, 'e> {
     model: &'m SemanticModel<'a>,
     e: &'e Expr,
     /// A select item itself, where a string is a column name (`select("x")`);
@@ -239,12 +431,18 @@ pub(crate) struct ColumnTree<'m, 'a, 'e> {
 }
 
 impl<'m, 'a, 'e> ColumnTree<'m, 'a, 'e> {
-    pub(crate) fn new(model: &'m SemanticModel<'a>, e: &'e Expr) -> Self {
+    /// Select item (or column argument) `e`.
+    pub fn new(model: &'m SemanticModel<'a>, e: &'e Expr) -> Self {
         ColumnTree {
             model,
             e,
             item: true,
         }
+    }
+
+    /// The expression this node reads.
+    pub fn expr(&self) -> &'e Expr {
+        self.e
     }
 
     fn inner(&self, e: &'e Expr) -> Self {
@@ -283,7 +481,33 @@ impl Tree for ColumnTree<'_, '_, '_> {
                     && matches!(a.attr.as_str(), "alias" | "cast" | "name" | "astype")
                     && m.ty_of(&a.value).is_column()
                 {
-                    return Node::Same(self.same(&a.value));
+                    let x = self.same(&a.value);
+                    return match a.attr.as_str() {
+                        "alias" | "name" => Node::Alias(
+                            x,
+                            c.arguments
+                                .args
+                                .iter()
+                                .filter_map(|n| m.exact_text(n))
+                                .collect(),
+                        ),
+                        _ => Node::Same(x),
+                    };
+                }
+                // A row-wise Column method (`CASE` parts, predicates, field access):
+                // an operator over the receiver and its arguments, as in SQL.
+                if let Expr::Attribute(a) = &*c.func
+                    && COLUMN_OPERATORS.contains(&a.attr.as_str())
+                    && m.ty_of(&a.value).is_column()
+                {
+                    return Node::Operator(
+                        std::iter::once(&a.value)
+                            .map(|v| &**v)
+                            .chain(c.arguments.args.iter())
+                            .chain(c.arguments.keywords.iter().map(|k| &k.value))
+                            .map(|x| self.inner(x))
+                            .collect(),
+                    );
                 }
                 let Some(q) = m.qualified_name(&c.func) else {
                     return Node::Other;
@@ -297,7 +521,7 @@ impl Tree for ColumnTree<'_, '_, '_> {
                     "col" | "column" => Node::Other,
                     // SQL text: the select-item reading of the same expression.
                     "expr" => match call_arg(c, 0, "str").and_then(|t| m.resolve_text(t)) {
-                        Some(text) => Node::Judged(SqlText::new(&text).select_list_per_group()),
+                        Some(text) => Node::Text(Box::new(SqlText::new(&text))),
                         None => Node::Other,
                     },
                     _ => Node::Call {
@@ -323,13 +547,24 @@ mod tests {
 
     #[test]
     fn catalogue() {
-        assert_eq!(kind("COUNT"), FnKind::Aggregate);
-        assert_eq!(kind("countDistinct"), FnKind::Aggregate);
-        assert_eq!(kind("try_sum"), FnKind::Aggregate);
-        assert_eq!(kind("explode"), FnKind::Generator);
+        assert_eq!(kind("COUNT"), A);
+        assert_eq!(kind("countDistinct"), AD);
+        assert_eq!(kind("try_sum"), A);
+        assert_eq!(kind("explode"), EXPLODE);
+        assert!(matches!(kind("json_tuple"), FnKind::Generator(g) if !g.multiplies));
+        assert!(matches!(kind("STACK"), FnKind::Generator(g) if g.multiplies));
         assert_eq!(kind("udf"), FnKind::Opaque);
         assert_eq!(kind("round"), FnKind::RowWise);
         assert_eq!(kind("aggregate"), FnKind::RowWise);
+        assert_eq!(kind("collect_list"), AC);
+        let growing: Vec<_> = CATALOGUE
+            .iter()
+            .filter(|(n, _)| collects(n))
+            .map(|(n, _)| *n)
+            .collect();
+        assert_eq!(growing, ["array_agg", "collect_list", "collect_set"]);
+        assert!(collects("COLLECT_SET") && collects("Array_Agg"));
+        assert!(!collects("count") && !collects("explode") && !collects("round"));
         let names: Vec<_> = CATALOGUE.iter().map(|(n, _)| *n).collect();
         let mut sorted = names.clone();
         sorted.sort_unstable();
@@ -418,10 +653,150 @@ mod tests {
                 "max(x) OVER (PARTITION BY k)",
                 false,
             ),
+            (
+                r#"F.when(F.sum("x") > 0, 1).otherwise(0)"#,
+                "CASE WHEN sum(x) > 0 THEN 1 ELSE 0 END",
+                true,
+            ),
+            (r#"F.max("x").isNull()"#, "max(x) IS NULL", true),
             (r#"F.lit(1)"#, "1", false),
             (r#"F.round("x", 2)"#, "round(x, 2)", false),
         ] {
             assert_eq!(one_row(py, sql), [want; 3], "{py} / {sql}");
+        }
+    }
+
+    /// The Python items of `df.select(<py>)` and the SQL items of
+    /// `F.expr("<sql>")` read by `f`, in that order.
+    fn both<R>(py: &str, sql: &str, f: impl Fn(&[ColumnTree]) -> R) -> [R; 2] {
+        let src = format!(
+            "from pyspark.sql import SparkSession\n\
+             from pyspark.sql import functions as F\n\
+             spark = SparkSession.builder.getOrCreate()\n\
+             df = spark.table('t')\n\
+             a = df.select({py})\n\
+             b = df.select(F.expr(\"{sql}\"))\n"
+        );
+        let m = ruff_python_parser::parse_module(&src)
+            .expect("valid test source")
+            .into_syntax();
+        let model = crate::build_model(
+            &m,
+            ruff_text_size::TextSize::of(src.as_str()),
+            crate::SemanticOptions::default(),
+            &crate::NoSummaries,
+        );
+        let at = |i: usize| {
+            let ruff_python_ast::Stmt::Assign(a) = &m.body[i] else {
+                panic!("assignment {i}")
+            };
+            let Expr::Call(c) = &*a.value else {
+                panic!("call {i}")
+            };
+            let items: Vec<_> = c
+                .arguments
+                .args
+                .iter()
+                .map(|e| ColumnTree::new(&model, e))
+                .collect();
+            f(&items)
+        };
+        [at(4), at(5)]
+    }
+
+    /// Generators: name (lower-cased), multiplies rows, a column it makes.
+    #[test]
+    fn generator_table() {
+        let gens = |items: &[ColumnTree]| -> Vec<(String, bool, Vec<String>)> {
+            items
+                .iter()
+                .flat_map(generators)
+                .map(|g| {
+                    let made = [
+                        "col", "pos", "key", "value", "col0", "col1", "c0", "item", "k", "v",
+                    ]
+                    .into_iter()
+                    .filter(|c| g.makes(c))
+                    .map(String::from)
+                    .collect();
+                    (g.name.to_lowercase(), g.kind.multiplies, made)
+                })
+                .collect()
+        };
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for (py, sql, want) in [
+            (
+                r#""id", F.explode("items")"#,
+                "id, explode(items)",
+                vec![("explode", true, v(&["col", "pos", "key", "value"]))],
+            ),
+            (
+                r#"F.explode("items").alias("item")"#,
+                "explode(items) AS item",
+                vec![("explode", true, v(&["item"]))],
+            ),
+            (
+                r#"F.posexplode("m").alias("k", "v")"#,
+                "posexplode(m) AS (k, v)",
+                vec![("posexplode", true, v(&["k", "v"]))],
+            ),
+            (
+                r#"F.explode_outer("items").cast("string")"#,
+                "CAST(explode_outer(items) AS STRING)",
+                vec![("explode_outer", true, v(&["col", "pos", "key", "value"]))],
+            ),
+            (
+                r#"F.stack(F.lit(2), "a", "b")"#,
+                "stack(2, a, b)",
+                vec![("stack", true, v(&["col0", "col1"]))],
+            ),
+            (
+                r#"F.json_tuple("js", "a")"#,
+                "json_tuple(js, 'a')",
+                vec![("json_tuple", false, v(&["c0"]))],
+            ),
+            (r#"F.upper("x"), F.sum("y")"#, "upper(x), sum(y)", vec![]),
+        ] {
+            let want: Vec<_> = want
+                .into_iter()
+                .map(|(n, m, c)| (n.to_string(), m, c))
+                .collect();
+            assert_eq!(both(py, sql, gens), [want.clone(), want], "{py} / {sql}");
+        }
+    }
+
+    /// Distinct sets: the Python call's argument count, or the SQL keys.
+    #[test]
+    fn distinct_table() {
+        let sets = |items: &[ColumnTree]| -> Vec<String> {
+            items
+                .iter()
+                .flat_map(distinct_sets)
+                .flat_map(|d| match d {
+                    Distinct::Call(args) => vec![format!("{} args", args.len())],
+                    Distinct::Text(keys) => keys,
+                })
+                .collect()
+        };
+        for (py, sql, want) in [
+            (
+                r#"F.countDistinct("a"), F.count_distinct("b", "c")"#,
+                "count(DISTINCT a), count(DISTINCT c, b)",
+                [vec!["1 args", "2 args"], vec!["a", "b,c"]],
+            ),
+            (
+                r#"F.round(F.sumDistinct("a") / 2)"#,
+                "round(sum(DISTINCT a) / 2)",
+                [vec!["1 args"], vec!["a"]],
+            ),
+            (
+                r#"F.approx_count_distinct("a"), F.count("b")"#,
+                "approx_count_distinct(a), count(b)",
+                [vec![], vec![]],
+            ),
+        ] {
+            let want = want.map(|w| w.into_iter().map(String::from).collect::<Vec<_>>());
+            assert_eq!(both(py, sql, sets), want, "{py} / {sql}");
         }
     }
 }

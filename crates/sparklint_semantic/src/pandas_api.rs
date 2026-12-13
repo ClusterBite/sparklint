@@ -9,7 +9,8 @@
 //! - `api.rs` (the pandas-on-Spark rows of the API model: [`spark_typed`]);
 //! - `call_run` (pandas-on-Spark pulls: [`ps_run_row`]);
 //! - `pulled` (path steps over driver-side pandas values: [`on_pandas`]);
-//! - `evidence` (pandas-only uses: [`pandas_only`]).
+//! - `evidence` (pandas-only uses: [`pandas_only`]);
+//! - PDS006 (ops that run over a window with no partition: [`single_partition`]).
 //!
 //! A pandas fix (a method's result shape, a new pull) is one row here plus a
 //! `tests::table` case.
@@ -49,6 +50,15 @@ impl Shape {
     }
 }
 
+/// A pandas-on-Spark op that runs over a Spark window with no partition spec when
+/// called on an un-grouped frame / Series (every row goes through one task).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    /// pandas-on-Spark also has it on a groupby (`psdf.groupby(k).cumsum()`), which
+    /// partitions the window by the keys.
+    pub grouped_form: bool,
+}
+
 /// One method of the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PandasMethod {
@@ -60,6 +70,9 @@ pub struct PandasMethod {
     /// No Spark DataFrame, Column or session has it: a use is evidence of a
     /// pandas(-like) value.
     pub pandas_only: bool,
+    /// On an un-grouped pandas-on-Spark frame / Series it runs over a window with
+    /// no partition (`None`: it does not).
+    pub window: Option<Window>,
 }
 
 const fn m(
@@ -73,7 +86,21 @@ const fn m(
         pandas,
         on_spark,
         pandas_only,
+        window: None,
     }
+}
+
+/// `row` also runs over a window with no partition on pandas-on-Spark.
+const fn windowed(row: PandasMethod, grouped_form: bool) -> PandasMethod {
+    PandasMethod {
+        window: Some(Window { grouped_form }),
+        ..row
+    }
+}
+
+/// A window op with no result shape modelled (`ffill`, `interpolate`, ...).
+const fn window_only(name: &'static str, grouped_form: bool) -> PandasMethod {
+    windowed(m(name, None, None, false), grouped_form)
 }
 
 /// Methods that return a frame / Series of the same kind on pandas and on
@@ -128,14 +155,22 @@ pub const METHODS: &[PandasMethod] = &[
     same("notna"),
     same("notnull"),
     same("to_frame"),
-    same("rank"),
-    same("shift"),
-    same("diff"),
-    same("pct_change"),
-    same("cumsum"),
-    same("cumprod"),
-    same("cummax"),
-    same("cummin"),
+    windowed(same("rank"), true),
+    windowed(same("shift"), true),
+    windowed(same("diff"), true),
+    windowed(same("pct_change"), true),
+    windowed(same("cumsum"), true),
+    windowed(same("cumprod"), true),
+    windowed(same("cummax"), true),
+    windowed(same("cummin"), true),
+    // ---- window ops whose result shape is not modelled (`autocorr` returns a scalar)
+    window_only("ffill", true),
+    window_only("bfill", true),
+    window_only("pad", true),
+    window_only("backfill", true),
+    // no grouped form in pandas-on-Spark
+    window_only("interpolate", false),
+    window_only("autocorr", false),
     // ---- conversions
     m("to_spark", None, Some(Spark), false),
     m("to_pandas", None, Some(PandasFrame), false),
@@ -181,6 +216,12 @@ pub fn on_spark(name: &str) -> Option<Shape> {
 /// `x.<name>` is a pandas(-like) use no Spark DataFrame, Column or session has.
 pub fn pandas_only(name: &str) -> bool {
     method(name).is_some_and(|r| r.pandas_only)
+}
+
+/// On an un-grouped pandas-on-Spark frame / Series, `name` runs over a window with
+/// no partition (PDS006); the row says whether a grouped form exists.
+pub fn single_partition(name: &str) -> Option<Window> {
+    method(name)?.window
 }
 
 /// The pandas-on-Spark methods whose result is a Spark-model type (the API model's
@@ -264,6 +305,51 @@ mod tests {
             assert_eq!(on_spark(name), *ps, "{name} on pandas-on-Spark");
             assert_eq!(ps_run_row(name).is_some(), *pulls, "{name} pulls");
             assert_eq!(pandas_only(name), *only, "{name} pandas-only");
+        }
+    }
+
+    #[test]
+    fn single_partition_ops() {
+        let grouped = Some(Window { grouped_form: true });
+        let no_group = Some(Window {
+            grouped_form: false,
+        });
+        let cases: &[(&str, Option<Window>)] = &[
+            ("rank", grouped),
+            ("shift", grouped),
+            ("diff", grouped),
+            ("pct_change", grouped),
+            ("cumsum", grouped),
+            ("cumprod", grouped),
+            ("cummax", grouped),
+            ("cummin", grouped),
+            ("ffill", grouped),
+            ("bfill", grouped),
+            ("pad", grouped),
+            ("backfill", grouped),
+            ("interpolate", no_group),
+            ("autocorr", no_group),
+            ("dropna", None),
+            ("fillna", None),
+            ("groupby", None),
+        ];
+        for (name, w) in cases {
+            assert_eq!(single_partition(name), *w, "{name}");
+        }
+        assert_eq!(METHODS.iter().filter(|r| r.window.is_some()).count(), 14);
+        // the window-only rows carry no result typing and no pandas evidence
+        for name in [
+            "ffill",
+            "bfill",
+            "pad",
+            "backfill",
+            "interpolate",
+            "autocorr",
+        ] {
+            assert_eq!(on_pandas(name), None, "{name} on pandas");
+            assert_eq!(on_spark(name), None, "{name} on pandas-on-Spark");
+            assert!(ps_run_row(name).is_none(), "{name} pulls");
+            assert!(!pandas_only(name), "{name} pandas-only");
         }
     }
 

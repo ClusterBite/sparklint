@@ -5,7 +5,7 @@
 
 use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::Ranged;
-use sparklint_semantic::call_run::{Recv, RunKind, run_of_ty};
+use sparklint_semantic::call_run::Recv;
 use sparklint_semantic::columns::column_args;
 use sparklint_semantic::literal;
 use sparklint_semantic::{Hops, Ty, str_literal};
@@ -531,42 +531,24 @@ fn small_max_records_conf(s: &Setting) -> Option<Finding> {
     Some(finding!(IOD019_SESSION, n).info())
 }
 
-/// Every write of the file, judged once on the row cap it runs with
-/// ([`IoSettings::effective`]): a small own `maxRecordsPerFile` option is reported
-/// here; a write without one runs under the session cap, which the [`Conf`] row
-/// reports where it is set (unless every write of the file sets its own,
-/// [`every_write_sets_own_cap`]). SQL write statements, Delta operations and write
-/// terminals on a `.write` / `.writeStream` chain the oracle cannot type count as
-/// writes without an own cap.
-pub fn small_max_records_per_file(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
-    let writer = ch.model.spark_call(expr).filter(|sc| {
-        let class = sc.class();
-        matches!(
-            class,
-            Ty::DataFrameWriter | Ty::DataFrameWriterV2 | Ty::DataStreamWriter
-        ) && is_write_terminal(class, sc.method)
-    });
-    let Some(sc) = writer else {
-        if untyped_write(c)
-            || ch
-                .model
-                .spark_sql(expr)
-                .is_some_and(|q| q.statement().write().is_some())
-            || ch
-                .model
-                .call_run(expr)
-                .is_some_and(|r| r.run.kind == RunKind::DeltaOp)
-        {
-            ch.state.record_caps.writes += 1;
-        }
+/// Every write of the file ([`sparklint_semantic::SemanticModel::write_site`]), judged
+/// once on the row cap it runs with ([`IoSettings::effective`]): a small own `maxRecordsPerFile`
+/// option is reported here; a write without one (SQL write statements, Delta
+/// operations, writer terminals the oracle cannot type) runs under the session cap,
+/// which the [`Conf`] row reports where it is set (unless every write of the file
+/// sets its own, [`every_write_sets_own_cap`]).
+pub fn small_max_records_per_file(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
+    let Some(site) = ch.model.write_site(expr) else {
+        return;
+    };
+    ch.state.record_caps.writes += 1;
+    let Some(sc) = site.typed else {
         return;
     };
     let Some(io) = IoSettings::of(ch, &sc) else {
-        ch.state.record_caps.writes += 1;
         return;
     };
     let cap = io.effective(ch, Meaning::MaxRecordsPerFile);
-    ch.state.record_caps.writes += 1;
     if !matches!(cap, Effective::Option { .. }) {
         return;
     }
@@ -575,42 +557,6 @@ pub fn small_max_records_per_file(ch: &mut Checker, c: &ast::ExprCall, expr: &Ex
     // no cap to report.
     if let Some(n) = cap.own().and_then(small_cap) {
         ch.report(msg!(IOD019_WRITER, method_range(expr), n).with_severity(Severity::Info));
-    }
-}
-
-/// `method` runs a write on a writer of `class`.
-fn is_write_terminal(class: Ty, method: &str) -> bool {
-    matches!(
-        run_of_ty(class, method).map(|r| r.kind),
-        Some(RunKind::Write | RunKind::StreamStart)
-    )
-}
-
-/// A batch or stream write terminal called on a written `….write` / `….writeStream`
-/// chain the oracle does not type (`frame.write.parquet(p)` on an unannotated
-/// parameter).
-fn untyped_write(c: &ast::ExprCall) -> bool {
-    let Expr::Attribute(a) = &*c.func else {
-        return false;
-    };
-    let method = a.attr.as_str();
-    if !is_write_terminal(Ty::DataFrameWriter, method)
-        && !is_write_terminal(Ty::DataStreamWriter, method)
-    {
-        return false;
-    }
-    let mut e = &*a.value;
-    loop {
-        match e {
-            Expr::Attribute(x) if matches!(x.attr.as_str(), "write" | "writeStream") => {
-                return true;
-            }
-            Expr::Call(call) => match &*call.func {
-                Expr::Attribute(x) => e = &x.value,
-                _ => return false,
-            },
-            _ => return false,
-        }
     }
 }
 

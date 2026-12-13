@@ -8,7 +8,7 @@ customers = spark.read.table("customers")
 # DataFrame hint, any case, with and without parameters.
 j1 = orders.join(customers.hint("shuffle_replicate_nl"), "customer_id")  # expect: PRF036
 j2 = orders.hint("SHUFFLE_REPLICATE_NL").join(customers, "customer_id")  # expect: PRF036
-j3 = orders.join(customers.hint(" Shuffle_Replicate_NL "), "customer_id")  # expect: PRF036
+j3 = orders.join(customers.hint("Shuffle_Replicate_NL"), "customer_id")  # expect: PRF036
 j4 = orders.join(
     customers.filter(F.col("active")).hint(  # expect: PRF036
         name="shuffle_replicate_nl"

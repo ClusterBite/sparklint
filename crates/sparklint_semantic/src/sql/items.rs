@@ -13,7 +13,7 @@
 use std::ops::Range;
 
 use super::{Kind, SqlText};
-use crate::aggregates::{Node, PerGroup, Tree, list_per_group};
+use crate::aggregates::{Generator, Node, PerGroup, Tree, generators, list_per_group};
 
 /// Words between operands.
 const OPERATOR_WORDS: &[&str] = &[
@@ -62,6 +62,25 @@ impl SqlText {
         self.items_per_group(&self.clauses().items)
     }
 
+    /// The generators of the whole text read as a select list (`selectExpr("..")`,
+    /// `F.expr("explode(items) AS item")`), with their aliases; none for a query.
+    pub fn select_list_generators(&self) -> Vec<Generator> {
+        if !self.clauses().queries.is_empty() {
+            return Vec::new();
+        }
+        self.clauses()
+            .items
+            .iter()
+            .flat_map(|r| {
+                generators(&SqlTree {
+                    t: self,
+                    r: r.clone(),
+                    item: true,
+                })
+            })
+            .collect()
+    }
+
     /// How many values per group select items `items` have.
     pub(super) fn items_per_group(&self, items: &[Range<usize>]) -> PerGroup {
         list_per_group(items.iter().map(|r| SqlTree {
@@ -105,8 +124,8 @@ impl<'t> SqlTree<'t> {
     }
 
     /// The item without a leading `DISTINCT` / `ALL` and a trailing alias
-    /// (`AS a`, `AS (a, b)`, bare `a`).
-    fn strip_item(&self) -> Range<usize> {
+    /// (`AS a`, `AS (a, b)`, bare `a`), and the alias tokens.
+    fn strip_item(&self) -> (Range<usize>, Range<usize>) {
         let mut r = self.r.clone();
         if r.len() > 1 && matches!(self.word(r.start), Some("DISTINCT" | "ALL")) {
             r.start += 1;
@@ -116,7 +135,7 @@ impl<'t> SqlTree<'t> {
             .clone()
             .find(|&i| self.level(i) == lvl && self.word(i) == Some("AS"))
         {
-            return r.start..i;
+            return (r.start..i, i + 1..r.end);
         }
         // A bare alias: a name after a complete operand.
         if r.len() >= 2 {
@@ -132,10 +151,21 @@ impl<'t> SqlTree<'t> {
                     .word(prev)
                     .is_some_and(|w| !OPERATOR_WORDS.contains(&w) && w != "CASE");
             if name && ends_operand && self.level(last) == lvl {
-                return r.start..last;
+                return (r.start..last, last..r.end);
             }
         }
-        r
+        let end = r.end;
+        (r, end..end)
+    }
+
+    /// The names in alias tokens `r` (`a`, `(k, v)`, `` `a b` ``), as written.
+    fn alias_names(&self, r: Range<usize>) -> Vec<String> {
+        r.filter(|&i| matches!(self.t.toks[i].kind, Kind::Word | Kind::Ident))
+            .map(|i| {
+                let t = &self.t.toks[i];
+                self.t.raw[t.start..t.end].trim_matches('`').to_string()
+            })
+            .collect()
     }
 
     fn is_operator(&self, i: usize) -> bool {
@@ -309,7 +339,12 @@ impl<'t> SqlTree<'t> {
 impl Tree for SqlTree<'_> {
     fn node(&self) -> Node<Self> {
         if self.item {
-            return Node::Same(self.at(self.strip_item()));
+            let (x, alias) = self.strip_item();
+            return if alias.is_empty() {
+                Node::Same(self.at(x))
+            } else {
+                Node::Alias(self.at(x), self.alias_names(alias))
+            };
         }
         let mut ops = self.operands(self.r.clone());
         match ops.len() {

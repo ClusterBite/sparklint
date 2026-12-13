@@ -13,6 +13,8 @@ c = psdf.groupby(["user", "day"])["amount"].rank()
 g = psdf.groupby("user")
 d = g["amount"].diff()
 e = g.cummax()
+f = g.ffill()
+h = psdf.groupby("user")["amount"].bfill(limit=1)
 
 # Rolling / expanding objects are different types.
 r = psdf["amount"].rolling(3).sum()
@@ -28,6 +30,8 @@ p1 = pdf["a"].cumsum()
 p2 = pdf.shift(1)
 p3 = pdf.rank()
 p4 = pd.Series([1, 2]).pct_change()
+p6 = pdf["a"].ffill().interpolate()
+p7 = pdf["a"].autocorr()
 local = psdf.to_pandas()
 p5 = local["amount"].diff()
 

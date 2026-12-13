@@ -173,6 +173,20 @@ impl SemanticModel<'_> {
         self.resolve(call, receiver, method)
     }
 
+    /// [`Self::spark_call_named`] with the candidate names given by a table query
+    /// (`pandas_api::single_partition`) instead of a list.
+    pub fn spark_call_where<'e>(
+        &self,
+        e: &'e Expr,
+        candidate: impl Fn(&str) -> bool,
+    ) -> Option<SparkCall<'e>> {
+        let (call, receiver, method) = attribute_call(e)?;
+        if !candidate(method) {
+            return None;
+        }
+        self.resolve(call, receiver, method)
+    }
+
     fn resolve<'e>(
         &self,
         call: &'e ast::ExprCall,

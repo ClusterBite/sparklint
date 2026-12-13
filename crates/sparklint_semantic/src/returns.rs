@@ -5,6 +5,12 @@
 //! - [`CALLS`] / [`METHODS`]: the ONE Python result table (what `str(..)`,
 //!   `json.dumps(..)`, `len(..)`, `s.upper()`, `s.split()` return). The type oracle
 //!   reads its types ([`call_ty`], [`method_ty`]), the return-kind questions its kinds.
+//!   Its [`Items`] column says what a builtin does with the items of the container it
+//!   is given (`list(rows)` keeps them, `set(rows)` may drop some, `zip(a, b)` stops at
+//!   the shortest, `len(rows)` reduces them to one value) and its `driver` flag which
+//!   builtins compute a value from every item on the driver (ACT009): pulled rows, item
+//!   counts, loop iterables and the oracle's row facts all ask [`items_of`] /
+//!   [`driver_computes`].
 //! - [`Kinds`]: the set of [`Kind`]s a value or a function may produce, `None`
 //!   included (`-> Optional[int]` = {None, non-str}).
 //! - [`SemanticModel::value_kinds`] (one expression: literals, operators, calls through
@@ -92,6 +98,38 @@ impl Kinds {
     }
 }
 
+/// What a builtin does with the items of the container(s) it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Items {
+    /// Not a call over a container's items (or one nobody follows).
+    No,
+    /// The same items, as a list / tuple / sorted or reversed copy (`list(rows)`).
+    Keep,
+    /// The same items, one at a time from an iterator (`iter(rows)`).
+    KeepIter,
+    /// The same items paired with their index, from an iterator (`enumerate(rows)`).
+    Pairs,
+    /// One tuple per position of every argument, as many as the shortest (`zip(a, b)`).
+    Shortest,
+    /// At most the items: duplicates collapse (`set(rows)`, `frozenset(rows)`).
+    Loose,
+    /// One value computed from every item (`len`, `sum`, `min`, `Counter`).
+    Reduce,
+}
+
+impl Items {
+    /// The result holds the argument's items (every column but [`Items::No`] /
+    /// [`Items::Reduce`]).
+    pub fn passes_items(self) -> bool {
+        !matches!(self, Items::No | Items::Reduce)
+    }
+
+    /// The result is a one-shot iterator, not a container (`iter`, `enumerate`, `zip`).
+    pub fn iterator(self) -> bool {
+        matches!(self, Items::KeepIter | Items::Pairs | Items::Shortest)
+    }
+}
+
 /// What a call of a qualified function returns.
 #[derive(Debug, Clone, Copy)]
 pub struct CallResult {
@@ -100,13 +138,37 @@ pub struct CallResult {
     /// The result type the oracle gives (`None`: only its kind is known).
     pub ty: Option<Ty>,
     pub kind: Kind,
+    /// What it does with the items of its argument(s).
+    pub items: Items,
+    /// Given rows on the driver, it computes one result from all of them there
+    /// (`len(df.collect())`, `sorted(rows)`): ACT009's driver-side aggregates.
+    pub driver: bool,
 }
 
 const fn call(name: &'static str, ty: Option<Ty>, kind: Kind) -> CallResult {
-    CallResult { name, ty, kind }
+    CallResult {
+        name,
+        ty,
+        kind,
+        items: Items::No,
+        driver: false,
+    }
 }
 
-use Kind::{NonStr, Str as S};
+impl CallResult {
+    const fn items(mut self, items: Items) -> Self {
+        self.items = items;
+        self
+    }
+
+    const fn driver(mut self) -> Self {
+        self.driver = true;
+        self
+    }
+}
+
+use Items::{Keep, KeepIter, Loose, Pairs, Reduce, Shortest};
+use Kind::{NonStr, Str as S, Unknown as U};
 const L: Option<Ty> = Some(Ty::List(Elem::Unknown));
 
 /// The Python call result table.
@@ -115,7 +177,9 @@ pub const CALLS: &[CallResult] = &[
     call("builtins.repr", Some(Ty::Str), S),
     call("builtins.format", Some(Ty::Str), S),
     call("json.dumps", Some(Ty::Str), S),
-    call("builtins.len", Some(Ty::Int), NonStr),
+    call("builtins.len", Some(Ty::Int), NonStr)
+        .items(Reduce)
+        .driver(),
     call("builtins.int", Some(Ty::Int), NonStr),
     call("builtins.hash", Some(Ty::Int), NonStr),
     call("builtins.id", Some(Ty::Int), NonStr),
@@ -123,25 +187,39 @@ pub const CALLS: &[CallResult] = &[
     call("builtins.bool", Some(Ty::Bool), NonStr),
     call("builtins.isinstance", Some(Ty::Bool), NonStr),
     call("builtins.hasattr", Some(Ty::Bool), NonStr),
-    call("builtins.any", Some(Ty::Bool), NonStr),
-    call("builtins.all", Some(Ty::Bool), NonStr),
+    call("builtins.any", Some(Ty::Bool), NonStr)
+        .items(Reduce)
+        .driver(),
+    call("builtins.all", Some(Ty::Bool), NonStr)
+        .items(Reduce)
+        .driver(),
     call("builtins.dict", Some(Ty::Dict), NonStr),
-    call("builtins.set", Some(Ty::Set), NonStr),
-    call("builtins.frozenset", Some(Ty::Set), NonStr),
-    call("builtins.tuple", Some(Ty::Tuple), NonStr),
+    call("builtins.set", Some(Ty::Set), NonStr)
+        .items(Loose)
+        .driver(),
+    call("builtins.frozenset", Some(Ty::Set), NonStr)
+        .items(Loose)
+        .driver(),
+    call("builtins.tuple", Some(Ty::Tuple), NonStr).items(Keep),
     call("builtins.print", Some(Ty::NoneTy), Kind::None),
-    // The oracle keeps the element type and row facts of these (infer.rs).
-    call("builtins.list", L, NonStr),
-    call("builtins.sorted", L, NonStr),
-    call("builtins.reversed", L, NonStr),
+    // The oracle keeps the row facts of the `Keep` rows, and the element type of the
+    // ones that give a list (infer.rs).
+    call("builtins.list", L, NonStr).items(Keep),
+    call("builtins.sorted", L, NonStr).items(Keep).driver(),
+    call("builtins.reversed", L, NonStr).items(Keep),
     call("builtins.range", L, NonStr),
-    call("builtins.enumerate", L, NonStr),
-    call("builtins.zip", L, NonStr),
+    call("builtins.enumerate", L, NonStr).items(Pairs),
+    call("builtins.zip", L, NonStr).items(Shortest),
     call("builtins.map", L, NonStr),
     call("builtins.filter", L, NonStr),
     call("builtins.round", None, NonStr),
     call("builtins.abs", None, NonStr),
-    call("builtins.sum", None, NonStr),
+    call("builtins.sum", None, NonStr).items(Reduce).driver(),
+    // Only their items column is known: the result kind is left to the oracle.
+    call("builtins.iter", None, U).items(KeepIter),
+    call("builtins.min", None, U).items(Reduce).driver(),
+    call("builtins.max", None, U).items(Reduce).driver(),
+    call("collections.Counter", None, U).items(Reduce).driver(),
     call("json.loads", None, NonStr),
     call("math.*", None, NonStr),
 ];
@@ -248,6 +326,17 @@ pub fn call_row(q: &str) -> Option<&'static CallResult> {
 /// The type a call of qualified function `q` returns (the oracle's question).
 pub fn call_ty(q: &str) -> Option<Ty> {
     call_row(q).and_then(|r| r.ty)
+}
+
+/// What a call of qualified function `q` does with its argument's items.
+pub fn items_of(q: &str) -> Items {
+    call_row(q).map_or(Items::No, |r| r.items)
+}
+
+/// Whether a call of qualified function `q` computes one value from all the rows it
+/// is given on the driver (ACT009).
+pub fn driver_computes(q: &str) -> bool {
+    call_row(q).is_some_and(|r| r.driver)
 }
 
 /// The type `m` returns on a receiver of type `recv` (the oracle's question).
@@ -440,6 +529,49 @@ mod tests {
             },
             _ => panic!("last statement must be a def or `f = lambda ..`: {src}"),
         }
+    }
+
+    /// The one table test for builtins over containers: every reader asks these rows.
+    #[test]
+    fn builtin_items() {
+        use Items::*;
+        let cases: &[(&str, Items, bool)] = &[
+            ("builtins.list", Keep, false),
+            ("builtins.tuple", Keep, false),
+            ("builtins.sorted", Keep, true),
+            ("builtins.reversed", Keep, false),
+            ("builtins.iter", KeepIter, false),
+            ("builtins.enumerate", Pairs, false),
+            ("builtins.zip", Shortest, false),
+            ("builtins.set", Loose, true),
+            ("builtins.frozenset", Loose, true),
+            ("builtins.len", Reduce, true),
+            ("builtins.sum", Reduce, true),
+            ("builtins.min", Reduce, true),
+            ("builtins.max", Reduce, true),
+            ("builtins.any", Reduce, true),
+            ("builtins.all", Reduce, true),
+            ("collections.Counter", Reduce, true),
+            ("builtins.range", No, false),
+            ("builtins.map", No, false),
+            ("builtins.str", No, false),
+            ("builtins.dict", No, false),
+            ("os.listdir", No, false),
+        ];
+        for (q, items, driver) in cases {
+            assert_eq!(items_of(q), *items, "{q}");
+            assert_eq!(driver_computes(q), *driver, "{q}");
+        }
+        // Every row with an items column is pinned above.
+        for r in CALLS.iter().filter(|r| r.items != No || r.driver) {
+            assert!(
+                cases.iter().any(|(q, ..)| *q == r.name),
+                "{} not pinned",
+                r.name
+            );
+        }
+        assert!(Keep.passes_items() && Loose.passes_items() && !Reduce.passes_items());
+        assert!(KeepIter.iterator() && Pairs.iterator() && Shortest.iterator() && !Keep.iterator());
     }
 
     #[test]

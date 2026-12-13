@@ -15,7 +15,7 @@ use crate::origin::{self, Maker};
 use crate::pandas_api::{self, Shape};
 use crate::returns;
 use crate::sql::SqlText;
-use crate::transform::{self, Combine, Rows, Transform};
+use crate::transform::{self, Combine, OneGroup, Rows, Transform};
 use crate::types::{Confidence, Elem, Ty, TypeInfo};
 use crate::values::Hops;
 
@@ -680,12 +680,19 @@ impl<'a> SemanticModel<'a> {
             | "structlog.getLogger"
             | "logging.LoggerAdapter"
             | "logging.Logger" => Ty::Logger,
-            "builtins.list" | "builtins.sorted" | "builtins.reversed" => {
+            // The `Keep` rows of the builtin table keep the row facts (`list(rows)`,
+            // `tuple(rows)`, `sorted(rows)`, `reversed(rows)`); the list ones the element
+            // type too.
+            b if returns::items_of(b) == returns::Items::Keep => {
                 let inner = c.arguments.args.first().map(|a| self.ty_of(a));
-                let mut t = TypeInfo::certain(Ty::List(match inner.map(|t| t.ty) {
+                let elem = match inner.map(|t| t.ty) {
                     Some(Ty::List(e)) => e,
                     _ => Elem::Unknown,
-                }));
+                };
+                let mut t = TypeInfo::certain(match returns::call_ty(b) {
+                    Some(Ty::List(_)) | None => Ty::List(elem),
+                    Some(other) => other,
+                });
                 if let Some(i) = inner {
                     t.facts = i.facts.convert(Conversion::Keep);
                 }
@@ -838,7 +845,7 @@ impl<'a> SemanticModel<'a> {
                     let mut t = TypeInfo::certain(mi.returns).with_confidence(conf);
                     // `df.groupBy().agg(..)`: no grouping keys, one global group.
                     let one_row = mi.returns == Ty::DataFrame
-                        && (m == "agg" || aggregates::kind(m) == FnKind::Aggregate)
+                        && (m == "agg" || matches!(aggregates::kind(m), FnKind::Aggregate { .. }))
                         && keyless_grouping(&c.func);
                     // An aggregate keeps the read side's limit (and adds none).
                     let kept = recv.facts.convert(Conversion::Keep);
@@ -1323,10 +1330,15 @@ fn window_facts(model: &SemanticModel, facts: Facts, m: &str, c: &ast::ExprCall)
 fn window_step(model: &SemanticModel, m: &str, c: &ast::ExprCall) -> Option<Step> {
     match m {
         "partitionBy" => {
-            let any_key = !c.arguments.args.is_empty() || !c.arguments.keywords.is_empty();
-            let only_empty_list = c.arguments.args.len() == 1
-                && matches!(&c.arguments.args[0], Expr::List(l) if l.elts.is_empty());
-            (any_key && !only_empty_list).then_some(Step::PartitionBy { call: c.range() })
+            let one_group = match model.one_group(&c.arguments) {
+                Some(OneGroup::NoKeys) => return None,
+                Some(OneGroup::Constant) => true,
+                None => false,
+            };
+            Some(Step::PartitionBy {
+                call: c.range(),
+                one_group,
+            })
         }
         "orderBy" => Some(Step::OrderBy),
         "rowsBetween" | "rangeBetween" => {

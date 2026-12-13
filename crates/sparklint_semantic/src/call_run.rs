@@ -25,6 +25,7 @@ use crate::chain::Walk;
 use crate::handle::{self, Kind};
 use crate::model::SemanticModel;
 use crate::spark_call::{SparkCall, attribute_call};
+use crate::sql::SqlWrite;
 use crate::types::Ty;
 use crate::values::Hops;
 
@@ -701,21 +702,8 @@ impl<'a> SemanticModel<'a> {
     /// The chain under `e` starts at `<frame>.write` / `.writeStream` /
     /// `.writeTo(..)` / `.mergeInto(..)` with no name in between.
     fn fresh_writer(&self, e: &Expr) -> bool {
-        // Through any attribute or method call, stopping at the first writer handle
-        // (a writer handle of something that is no DataFrame is not fresh).
-        let under = self.handle_through(e, Kind::WRITERS, &mut |x| {
-            if handle::step(x).is_some_and(|(k, _)| Kind::WRITERS.contains(&k)) {
-                return None;
-            }
-            match x {
-                Expr::Attribute(a) => Some(&*a.value),
-                Expr::Call(c) => match &*c.func {
-                    Expr::Attribute(a) => Some(&*a.value),
-                    _ => None,
-                },
-                _ => None,
-            }
-        });
+        // (A writer handle of something that is no DataFrame is not fresh.)
+        let under = self.handle_through(e, Kind::WRITERS, &mut writer_step);
         under.is_some_and(|u| !u.held())
     }
 
@@ -775,6 +763,146 @@ impl<'a> SemanticModel<'a> {
             },
             factory,
         )
+    }
+}
+
+/// A step of a writer chain back to its handle: any attribute or method call,
+/// stopping at the first writer handle.
+fn writer_step(x: &Expr) -> Option<&Expr> {
+    if handle::step(x).is_some_and(|(k, _)| Kind::WRITERS.contains(&k)) {
+        return None;
+    }
+    match x {
+        Expr::Attribute(a) => Some(&*a.value),
+        Expr::Call(c) => match &*c.func {
+            Expr::Attribute(a) => Some(&*a.value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The writer type a writer handle gives.
+fn writer_ty(kind: Kind) -> Option<Ty> {
+    Some(match kind {
+        Kind::Write => Ty::DataFrameWriter,
+        Kind::WriteStream => Ty::DataStreamWriter,
+        Kind::WriteTo => Ty::DataFrameWriterV2,
+        Kind::MergeInto => Ty::MergeIntoWriter,
+        _ => return None,
+    })
+}
+
+/// `method` runs a write (or starts a stream) on a writer of type `ty`.
+fn writes(ty: Ty, method: &str) -> bool {
+    matches!(
+        run_of_ty(ty, method).map(|r| r.kind),
+        Some(RunKind::Write | RunKind::StreamStart)
+    )
+}
+
+/// How a call writes ([`SemanticModel::write_site`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteHow {
+    /// A writer terminal (`df.write….parquet(p)`, `w.start()`, `df.writeTo(t).append()`,
+    /// `df.mergeInto(t, c)….merge()`): the writer handle it ends.
+    Frame(Kind),
+    /// A `spark.sql(..)` write statement and its target.
+    Sql(SqlWrite),
+    /// A Delta Lake table operation: a builder's `execute…()`, a `DeltaTable` method,
+    /// SQL `OPTIMIZE` / `VACUUM` / ...
+    DeltaOp,
+}
+
+/// A call that writes ([`SemanticModel::write_site`]).
+#[derive(Debug, Clone)]
+pub struct WriteSite<'e> {
+    pub how: WriteHow,
+    pub call: &'e ast::ExprCall,
+    /// The writer call when the oracle types its receiver (a `DataFrameWriter`,
+    /// `DataFrameWriterV2`, `DataStreamWriter` or `MergeIntoWriter`): its chain's
+    /// options can be read. `None` for SQL, Delta operations and writer terminals
+    /// recognised by their handle only (`frame.write.parquet(p)` on an unannotated
+    /// parameter).
+    pub typed: Option<SparkCall<'e>>,
+}
+
+impl<'a> SemanticModel<'a> {
+    /// "Is this call a write, and of what kind?" — the ONE answer: a typed writer
+    /// terminal ([`run_of_ty`] `Write` / `StreamStart` on a writer type), a
+    /// `spark.sql(..)` write statement ([`crate::Statement::write`]), a Delta Lake
+    /// table operation ([`RunKind::DeltaOp`] of [`SemanticModel::call_run`]) or a writer
+    /// terminal on a chain the oracle does not type whose writer handle is reached on
+    /// every path, names and branches followed ([`SemanticModel::handle_through`]:
+    /// `w = frame.write.mode(m)` then `w.parquet(p)`).
+    pub fn write_site<'e>(&self, e: &'e Expr) -> Option<WriteSite<'e>>
+    where
+        'a: 'e,
+    {
+        let Expr::Call(c) = e else { return None };
+        if let Some(sc) = self.spark_call(e) {
+            let kind = [
+                Kind::Write,
+                Kind::WriteStream,
+                Kind::WriteTo,
+                Kind::MergeInto,
+            ]
+            .into_iter()
+            .find(|&k| writer_ty(k) == Some(sc.class()));
+            if let Some(kind) = kind
+                && writes(sc.class(), sc.method)
+            {
+                return Some(WriteSite {
+                    how: WriteHow::Frame(kind),
+                    call: c,
+                    typed: Some(sc),
+                });
+            }
+        }
+        if let Some(w) = self
+            .spark_sql(e)
+            .and_then(|q| q.statement().write().cloned())
+        {
+            return Some(WriteSite {
+                how: WriteHow::Sql(w),
+                call: c,
+                typed: None,
+            });
+        }
+        if self
+            .call_run(e)
+            .is_some_and(|r| r.kind() == RunKind::DeltaOp)
+        {
+            return Some(WriteSite {
+                how: WriteHow::DeltaOp,
+                call: c,
+                typed: None,
+            });
+        }
+        let (_, recv, m) = attribute_call(e)?;
+        // Cheap name test before the walk.
+        if ![
+            Kind::Write,
+            Kind::WriteStream,
+            Kind::WriteTo,
+            Kind::MergeInto,
+        ]
+        .into_iter()
+        .any(|k| writer_ty(k).is_some_and(|t| writes(t, m)))
+        {
+            return None;
+        }
+        let under = self.spelled_handle_through(recv, Kind::WRITERS, &mut writer_step)?;
+        let kind = under.first().kind;
+        let all_write = under
+            .handles
+            .iter()
+            .all(|h| writer_ty(h.kind).is_some_and(|t| writes(t, m)));
+        all_write.then_some(WriteSite {
+            how: WriteHow::Frame(kind),
+            call: c,
+            typed: None,
+        })
     }
 }
 
@@ -1140,6 +1268,114 @@ display(spark.sql('SELECT 1'))
     }
 
     /// Expression statements of `src` → what never runs (`None` = not an unrun builder).
+    /// `write_site` per call statement: how it writes and whether the writer is typed.
+    #[test]
+    fn write_sites() {
+        use crate::{NoSummaries, SemanticOptions, build_model};
+        use ruff_python_ast::Stmt;
+        use ruff_text_size::{Ranged, TextSize};
+        let src = "\
+from delta.tables import DeltaTable
+from pyspark.sql import SparkSession
+spark = SparkSession.builder.getOrCreate()
+df = spark.table('s')
+dt = DeltaTable.forName(spark, 't')
+df.write.mode('overwrite').parquet('/p')
+df.writeStream.format('delta').start()
+df.writeTo('t').append()
+df.mergeInto('t', df.a == 1).whenMatched().updateAll().merge()
+spark.sql('INSERT INTO t SELECT 1')
+spark.sql('OPTIMIZE t')
+dt.merge(df, 'c').whenMatchedUpdateAll().execute()
+dt.vacuum()
+spark.sql('SELECT 1')
+df.count()
+df.write.mode('overwrite')
+frame.write.mode('overwrite').parquet('/p')
+w = frame.write.mode('overwrite')
+w.parquet('/p')
+v = frame.write if c else frame.writeStream
+v.parquet('/p')
+frame.writeTo('t').append()
+frame.write.start()
+frame.parquet('/p')
+x.save('/p')
+";
+        let module = ruff_python_parser::parse_module(src)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &module,
+            TextSize::of(src),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let got: Vec<(&str, String)> = module
+            .body
+            .iter()
+            .skip(5)
+            .filter_map(|s| match s {
+                Stmt::Expr(e) => Some((
+                    &src[e.range()],
+                    match model.write_site(&e.value) {
+                        None => "-".to_string(),
+                        Some(w) => format!(
+                            "{} {}",
+                            match &w.how {
+                                WriteHow::Frame(k) => format!("{k:?}"),
+                                WriteHow::Sql(q) => format!("Sql {}", q.target),
+                                WriteHow::DeltaOp => "DeltaOp".into(),
+                            },
+                            if w.typed.is_some() {
+                                "typed"
+                            } else {
+                                "untyped"
+                            }
+                        ),
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
+        let want: &[(&str, &str)] = &[
+            ("df.write.mode('overwrite').parquet('/p')", "Write typed"),
+            (
+                "df.writeStream.format('delta').start()",
+                "WriteStream typed",
+            ),
+            ("df.writeTo('t').append()", "WriteTo typed"),
+            (
+                "df.mergeInto('t', df.a == 1).whenMatched().updateAll().merge()",
+                "MergeInto typed",
+            ),
+            ("spark.sql('INSERT INTO t SELECT 1')", "Sql t untyped"),
+            ("spark.sql('OPTIMIZE t')", "DeltaOp untyped"),
+            (
+                "dt.merge(df, 'c').whenMatchedUpdateAll().execute()",
+                "DeltaOp untyped",
+            ),
+            ("dt.vacuum()", "DeltaOp untyped"),
+            ("spark.sql('SELECT 1')", "-"),
+            ("df.count()", "-"),
+            ("df.write.mode('overwrite')", "-"),
+            // Unannotated frames: the writer handle as spelled, names followed.
+            (
+                "frame.write.mode('overwrite').parquet('/p')",
+                "Write untyped",
+            ),
+            ("w.parquet('/p')", "Write untyped"),
+            // Every path must write with this terminal: a stream writer has no parquet().
+            ("v.parquet('/p')", "-"),
+            // `writeTo` exists only on DataFrames: the call itself types the frame.
+            ("frame.writeTo('t').append()", "WriteTo typed"),
+            ("frame.write.start()", "-"),
+            ("frame.parquet('/p')", "-"),
+            ("x.save('/p')", "-"),
+        ];
+        let got: Vec<(&str, &str)> = got.iter().map(|(a, b)| (*a, b.as_str())).collect();
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn unrun_builders() {
         use crate::{NoSummaries, SemanticOptions, build_model};

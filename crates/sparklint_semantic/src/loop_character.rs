@@ -28,6 +28,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::call_run::{Returns, RunKind, run_of_ty};
 use crate::model::{BindingId, BindingKind, LoopInfo, LoopKind, SemanticModel};
+use crate::returns::{self, Items};
 use crate::types::Ty;
 use crate::values::{Hops, Reached};
 
@@ -891,20 +892,20 @@ impl Classify<'_, '_> {
                 if let Some(q) = model.qualified_name(&c.func) {
                     match q.as_str() {
                         "builtins.range" => return IterKind::Range,
-                        "builtins.enumerate" | "builtins.sorted" | "builtins.reversed"
-                        | "builtins.list" | "builtins.tuple" | "builtins.set" | "builtins.iter" => {
-                            return match c.arguments.args.first() {
-                                Some(a) => self.iter(a, depth + 1),
-                                None => IterKind::Other,
-                            };
-                        }
-                        "builtins.zip" => {
+                        // The builtin table's items column.
+                        b if returns::items_of(b) == Items::Shortest => {
                             if c.arguments.args.is_empty() {
                                 return IterKind::Other;
                             }
                             return c.arguments.args.iter().fold(IterKind::Literal, |acc, a| {
                                 worse(acc, self.iter(a, depth + 1))
                             });
+                        }
+                        b if returns::items_of(b).passes_items() => {
+                            return match c.arguments.args.first() {
+                                Some(a) => self.iter(a, depth + 1),
+                                None => IterKind::Other,
+                            };
                         }
                         _ if ["date_range", "period_range", "timedelta_range", "rrule"]
                             .iter()

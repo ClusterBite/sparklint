@@ -5,6 +5,7 @@ use ruff_text_size::{Ranged, TextRange};
 use sparklint_semantic::call_run::{Returns, RunKind, run_of_ty};
 use sparklint_semantic::handle::Kind;
 use sparklint_semantic::pulled::{Holds, PathStep, Pull, Pulled};
+use sparklint_semantic::returns;
 use sparklint_semantic::{SqlSiteKind, Ty};
 
 use super::Rule;
@@ -268,18 +269,6 @@ const ACT009_SLICE: Msg = Msg::new(
 )
 .help("df.take(n) returns the same rows and stops after the first partitions that hold them.");
 
-const DRIVER_AGG: &[&str] = &[
-    "builtins.len",
-    "builtins.sum",
-    "builtins.min",
-    "builtins.max",
-    "builtins.sorted",
-    "builtins.any",
-    "builtins.all",
-    "builtins.set",
-    "collections.Counter",
-];
-
 /// The ways rows pulled from a DataFrame that may not fit the driver reach `e` and
 /// serve only it: every name on the way is read once (rows also used elsewhere are
 /// on the driver anyway, so computing from them there is free).
@@ -310,11 +299,11 @@ fn with_pull_sites(mut d: crate::Diagnostic, pulls: &[Pull]) -> crate::Diagnosti
     d
 }
 
-/// Whether `call` is a driver-side aggregate builtin.
+/// Whether `call` is a driver-side aggregate builtin (the builtin table's `driver` flag).
 fn is_driver_agg(ch: &Checker, c: &ast::ExprCall) -> bool {
     ch.model
         .qualified_name(&c.func)
-        .is_some_and(|q| DRIVER_AGG.contains(&q.as_str()))
+        .is_some_and(|q| returns::driver_computes(&q))
         && c.arguments.args.len() == 1
 }
 

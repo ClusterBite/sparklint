@@ -30,6 +30,7 @@ pub mod facts;
 pub mod fold;
 mod frame_columns;
 pub mod handle;
+pub mod hint;
 pub mod index;
 mod infer;
 pub mod library;
@@ -57,7 +58,7 @@ pub mod values;
 
 pub use builder::build_model;
 pub use constant::{Const, Overflow, TextLiteral, int_literal, str_literal};
-pub use facts::{Columns, Facts, Partitioning, Step};
+pub use facts::{Columns, Facts, Step};
 pub use index::{ProjectIndex, module_name_for_path};
 pub use infer::{
     NOTEBOOK_GLOBALS, NotebookGlobal, call_arg, is_dataframe_name, is_logger_name, is_session_name,
@@ -736,14 +737,15 @@ mod tests {
     #[test]
     fn window_specs() {
         let src = "from pyspark.sql.window import Window as W\nw1 = W.orderBy('ts')\nw2 = W.partitionBy('k').orderBy('ts')\nw3 = w1.partitionBy('k')\nw4 = W.partitionBy()\nw1\nw2\nw3\nw4\n";
-        let p = |n| ty_last(src, n).facts.win_partitioning;
+        use facts::PartitionKeys::{Call, None as NoKeys};
+        let p = |n| ty_last(src, n).facts.win_keys;
         let w1 = ty_last(src, "w1");
         assert_eq!(w1.ty, Ty::WindowSpec);
         assert!(w1.facts.win_ordered);
-        assert_eq!(p("w1"), Partitioning::Global);
-        assert_eq!(p("w2"), Partitioning::Partitioned);
-        assert_eq!(p("w3"), Partitioning::Partitioned);
-        assert_eq!(p("w4"), Partitioning::Global);
+        assert_eq!(p("w1"), NoKeys);
+        assert!(matches!(p("w2"), Call(_)));
+        assert!(matches!(p("w3"), Call(_)));
+        assert_eq!(p("w4"), NoKeys);
     }
 
     #[test]
@@ -756,11 +758,12 @@ mod tests {
             "w6 = Window.orderBy('t') if a else Window.orderBy('u').rowsBetween(-1, 0)\n",
             "w7 = base(keys)\nw5\nw6\nw7\n",
         );
-        let p = |n| ty_last(src, n).facts.win_partitioning;
-        assert_eq!(p("w5"), Partitioning::Unknown);
-        assert_eq!(p("w6"), Partitioning::Global);
-        assert_eq!(p("w7"), Partitioning::Unknown);
-        assert_eq!(p("win"), Partitioning::Unknown);
+        use facts::PartitionKeys::{None as NoKeys, Unknown};
+        let p = |n| ty_last(src, n).facts.win_keys;
+        assert_eq!(p("w5"), Unknown);
+        assert_eq!(p("w6"), NoKeys);
+        assert_eq!(p("w7"), Unknown);
+        assert_eq!(p("win"), Unknown);
     }
 
     #[test]

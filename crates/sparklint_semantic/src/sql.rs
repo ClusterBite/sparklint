@@ -752,7 +752,7 @@ impl SqlText {
             .filter(|w| w.over.is_some() && c.groups[w.group].close.is_some())
             .filter_map(|w| {
                 let name = self.word_at(w.func?)?;
-                if !matches!(name, "COLLECT_LIST" | "COLLECT_SET" | "ARRAY_AGG") {
+                if !crate::aggregates::collects(name) {
                     return None;
                 }
                 Some(RunningCollect {
@@ -920,9 +920,21 @@ impl SqlText {
         best
     }
 
-    /// Names of the query hints in `/*+ NAME(args), NAME2 */` comments, upper-cased, in
-    /// order. Ordinary comments, string literals and their look-alikes give nothing.
-    pub fn hints(&self) -> Vec<String> {
+    /// The query hints in `/*+ NAME(args), NAME2 */` comments, in order, each read
+    /// through the hint table ([`crate::hint::kind`]; unknown names keep `kind: None`).
+    /// Ordinary comments, string literals and their look-alikes give nothing.
+    pub fn hints(&self) -> Vec<crate::hint::SqlHint> {
+        self.hint_names()
+            .into_iter()
+            .map(|name| crate::hint::SqlHint {
+                kind: crate::hint::kind(&name),
+                name,
+            })
+            .collect()
+    }
+
+    /// Names of the query hints in `/*+ .. */` comments, upper-cased, in order.
+    fn hint_names(&self) -> Vec<String> {
         let mut out = Vec::new();
         for &(s, e) in &self.hint_spans {
             let mut depth = 0i32;
@@ -2214,7 +2226,7 @@ mod tests {
 
     #[test]
     fn hint_names() {
-        let h = |s: &str| q(s).hints();
+        let h = |s: &str| q(s).hint_names();
         assert_eq!(
             h("SELECT /*+ SHUFFLE_REPLICATE_NL(b) */ * FROM a JOIN b ON a.k = b.k"),
             vec!["SHUFFLE_REPLICATE_NL"]
@@ -2232,6 +2244,23 @@ mod tests {
         assert!(h("SELECT 1 -- /*+ SHUFFLE_REPLICATE_NL(b) */").is_empty());
         assert!(h("SELECT shuffle_replicate_nl FROM t").is_empty());
         assert_eq!(h("SELECT /*+ MERGE(a) "), vec!["MERGE"]);
+        use crate::hint::{Join, Kind, Partition};
+        let kinds = q("SELECT /*+ mapjoin(b), Repartition(4), SKEW(c) */ 1")
+            .hints()
+            .into_iter()
+            .map(|h| (h.name, h.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            vec![
+                ("MAPJOIN".to_string(), Some(Kind::Join(Join::Broadcast))),
+                (
+                    "REPARTITION".to_string(),
+                    Some(Kind::Partition(Partition::Repartition))
+                ),
+                ("SKEW".to_string(), None),
+            ]
+        );
     }
 
     #[test]

@@ -48,6 +48,7 @@ use crate::call_run::{Recv, Returns, Run};
 use crate::constant::int_literal;
 use crate::model::{BindingId, SemanticModel};
 use crate::pandas_api::{self, Shape};
+use crate::returns::{self, Items};
 use crate::size::Size;
 use crate::spark_call::attribute_call;
 use crate::types::{Elem, Ty};
@@ -301,18 +302,6 @@ pub const NAME_HOPS: u32 = crate::values::NAME_HOPS;
 /// How many steps deep the walk goes.
 const MAX_DEPTH: u32 = 16;
 
-/// Builtins that pass the rows of their argument(s) through.
-const WRAPS: &[&str] = &[
-    "builtins.list",
-    "builtins.set",
-    "builtins.frozenset",
-    "builtins.sorted",
-    "builtins.tuple",
-    "builtins.reversed",
-    "builtins.enumerate",
-    "builtins.zip",
-    "builtins.iter",
-];
 /// What a pandas method gives back on a driver-side frame: the pandas method table
 /// (`iterrows()` one item per row, `tolist()` a column's values, `columns` metadata;
 /// not `items()`: one `(label, column)` pair per column).
@@ -614,14 +603,13 @@ impl<'a> SemanticModel<'a> {
             }
 
             Expr::Call(c) => {
-                if let Some(q) = self.qualified_name(&c.func)
-                    && WRAPS.contains(&q.as_str())
-                {
+                // Builtins that pass the rows of their argument(s) through.
+                let items = self
+                    .qualified_name(&c.func)
+                    .map_or(Items::No, |q| returns::items_of(&q));
+                if items.passes_items() {
                     // `enumerate` / `zip` / `iter` give an iterator, not a list.
-                    let pairs = matches!(
-                        q.as_str(),
-                        "builtins.enumerate" | "builtins.zip" | "builtins.iter"
-                    );
+                    let pairs = items.iterator();
                     for a in &c.arguments.args {
                         let inner = self.pulled_walk(a, d, hops);
                         push(&mut out, PathStep::Wrap, inner, pairs);

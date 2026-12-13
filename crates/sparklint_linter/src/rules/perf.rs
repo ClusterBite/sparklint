@@ -1,10 +1,12 @@
 //! PRF — plan & shuffle performance: PRF001, PRF002, PRF003, PRF005, PRF029, PRF031.
 
+use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::Ranged;
+use sparklint_semantic::columns::mentions_name;
 use sparklint_semantic::fold::{Fold, FoldStep};
 use sparklint_semantic::transform::Narrow;
-use sparklint_semantic::{Hops, Partitioning, SqlText, Ty, call_arg};
+use sparklint_semantic::{Hops, SqlText, Ty, call_arg};
 
 use super::Rule;
 use super::helpers::*;
@@ -178,12 +180,79 @@ fn withcolumns_fix(ch: &Checker, fold: &Fold) -> Option<Fix> {
     let val = ch.slice(c.arguments.args[1].range());
     let tgt = ch.slice(rw.for_stmt.target.range());
     let iter = ch.slice(rw.for_stmt.iter.range());
-    if !one_line(&[key, val, tgt, iter]) {
+    if !one_line(&[key, val, tgt, iter])
+        || !independent_items(
+            ch,
+            rw.for_stmt,
+            (&c.arguments.args[0], &c.arguments.args[1]),
+        )
+    {
         return None;
     }
     let name = rw.target.id.as_str();
     let text = format!("{name} = {name}.withColumns({{{key}: {val} for {tgt} in {iter}}})");
     rewrites::WITH_COLUMNS.fix(ch, rw.for_stmt.range, text, false)
+}
+
+/// One `withColumns` dict gives the same frame as the loop only when every
+/// iteration writes its own column from the loop's input columns: the name reads
+/// the loop variable (a constant name accumulates, `total = total + c`), and the
+/// value builds no other column name from it (`F.col(f"c{i - 1}")` reads an
+/// earlier iteration's output, which the dict evaluates against the input frame).
+fn independent_items(ch: &Checker, f: &ast::StmtFor, (key, val): (&Expr, &Expr)) -> bool {
+    let mut targets = Vec::new();
+    match &*f.target {
+        Expr::Name(n) => targets.push(n.id.as_str()),
+        Expr::Tuple(t) => {
+            for e in &t.elts {
+                let Expr::Name(n) = e else { return false };
+                targets.push(n.id.as_str());
+            }
+        }
+        _ => return false,
+    }
+    if !targets.iter().any(|t| mentions_name(key, t)) {
+        return false;
+    }
+    struct V<'c, 'a, 't> {
+        ch: &'c Checker<'a>,
+        targets: &'t [&'t str],
+        key: &'t str,
+        other: bool,
+    }
+    impl<'e> Visitor<'e> for V<'_, '_, '_> {
+        fn visit_expr(&mut self, e: &'e Expr) {
+            let builds_name = match e {
+                Expr::FString(_) => true,
+                Expr::BinOp(b) => {
+                    matches!(b.op, ast::Operator::Add | ast::Operator::Mod)
+                        && [&*b.left, &*b.right]
+                            .iter()
+                            .any(|x| matches!(x, Expr::StringLiteral(_) | Expr::FString(_)))
+                }
+                Expr::Call(c) => matches!(&*c.func, Expr::Attribute(a)
+                    if a.attr.as_str() == "format" && matches!(&*a.value, Expr::StringLiteral(_))),
+                _ => false,
+            };
+            if builds_name {
+                if self.targets.iter().any(|t| mentions_name(e, t))
+                    && self.ch.slice(e.range()) != self.key
+                {
+                    self.other = true;
+                }
+            } else {
+                visitor::walk_expr(self, e);
+            }
+        }
+    }
+    let mut v = V {
+        ch,
+        targets: &targets,
+        key: ch.slice(key.range()),
+        other: false,
+    };
+    v.visit_expr(val);
+    !v.other
 }
 
 // ------------------------------------------------------------------ PRF002
@@ -353,23 +422,16 @@ pub fn global_window(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     let Some(w) = call_arg(c, 0, "window") else {
         return;
     };
-    let t = ch.model.ty_of(w);
     // Only a spec known to be unpartitioned on every path: one that is partitioned
     // when the caller supplies keys (`if keys: w = w.partitionBy(*keys)`) is global
     // only when there is a single series by design, and a parameter's origin is unknown.
-    if t.ty != Ty::WindowSpec || t.facts.win_partitioning != Partitioning::Global {
+    if !ch.model.window_keys(w).global() {
         return;
     }
     ch.report(msg!(PRF005, method_range(expr)));
 }
 
 // ------------------------------------------------------------------ PRF031
-
-const COLLECT_AGGS: &[&str] = &[
-    "pyspark.sql.functions.collect_list",
-    "pyspark.sql.functions.collect_set",
-    "pyspark.sql.functions.array_agg",
-];
 
 /// `F.collect_list(x).over(w)` where `w` is ordered with the default frame (unbounded
 /// preceding .. current row) or an explicit frame that starts unbounded preceding and
@@ -400,9 +462,13 @@ pub fn running_collect_list(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     let Some(q) = ch.model.qualified_name(&agg.func) else {
         return;
     };
-    if !COLLECT_AGGS.contains(&q.as_str()) {
+    // An aggregate whose array grows with the group (the aggregates catalogue).
+    let Some(name) = q
+        .strip_prefix("pyspark.sql.functions.")
+        .filter(|n| !n.contains('.') && sparklint_semantic::aggregates::collects(n))
+    else {
         return;
-    }
+    };
     let Some(w) = call_arg(c, 0, "window") else {
         return;
     };
@@ -411,8 +477,7 @@ pub fn running_collect_list(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     if t.ty != Ty::WindowSpec || !f.win_ordered || (f.win_framed && !f.win_frame_growing) {
         return;
     }
-    let name = q.rsplit('.').next().unwrap_or("collect_list");
-    let v = if f.win_partitioning != Partitioning::Partitioned {
+    let v = if !ch.model.window_keys(w).partitioned() {
         &PRF031_GLOBAL
     } else {
         &PRF031
