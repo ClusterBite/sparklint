@@ -9,10 +9,11 @@
 //!   program (it sleeps, or re-asks the same question in its condition);
 //! - [`LoopCharacter::repetition`]: how often the loop repeats ([`Repetition`]:
 //!   the [`Iterable`] ([`IterKind`], the item count of a literal / constant
-//!   iterable, date intervals), the [`Iterations`] verdict, the header range) with
-//!   [`Repetition::small`] the "few literal items" test under the
-//!   `driver-loop-small-max` setting; [`SemanticModel::repetition_at`] answers it
-//!   for an action site together with `polling` and `source_varies`;
+//!   iterable, date intervals), the [`Iterations`] verdict, the header range);
+//!   [`SemanticModel::repetition_at`] answers it for an action site together with
+//!   `polling`, `source_varies` and the small-loop question
+//!   ([`SiteRepetition::small`], from [`crate::runs`]: every loop around the site
+//!   counts, not this one alone);
 //! - [`LoopCharacter::varies`] / [`LoopCharacter::source_varies`]: whether an
 //!   expression (the frame an action runs on) changes from one iteration to the
 //!   next: orchestration over many sources rather than the N+1 pattern;
@@ -29,6 +30,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use crate::call_run::{Returns, RunKind, run_of_ty};
 use crate::model::{BindingId, BindingKind, LoopInfo, LoopKind, SemanticModel};
 use crate::returns::{self, Items};
+use crate::runs::Times;
 use crate::types::Ty;
 use crate::values::{Hops, Reached};
 
@@ -99,12 +101,6 @@ pub struct Iterable {
 }
 
 impl Iterable {
-    /// A literal / constant iterable of at most `max` items (the
-    /// `driver-loop-small-max` setting): a few iterations, not N.
-    pub fn small(&self, max: usize) -> bool {
-        self.kind == IterKind::Literal && self.len.is_some_and(|n| n <= max)
-    }
-
     /// `range(n)`, generated or collected: the count is data, not code.
     pub fn unbounded(&self) -> bool {
         matches!(
@@ -154,12 +150,6 @@ impl Repetition {
         }
     }
 
-    /// At most `max` iterations of a literal / constant iterable (pass the
-    /// `driver-loop-small-max` setting): a few iterations, not N.
-    pub fn small(&self, max: usize) -> bool {
-        self.iterable.small(max)
-    }
-
     /// The count is data, not code ([`Iterable::unbounded`]).
     pub fn unbounded(&self) -> bool {
         self.iterable.unbounded()
@@ -178,11 +168,22 @@ pub struct SiteRepetition<'m, 'a> {
     /// The innermost repeating loop (for further questions: `varies`, `carried`).
     pub character: LoopCharacter<'m, 'a>,
     pub repetition: Repetition,
+    /// How often the site runs: the product over every loop repeating it
+    /// ([`crate::runs::Runs::times`]), what the small-loop question judges.
+    pub times: Times,
     /// A polling `while` loop for this action ([`LoopCharacter::polling`]).
     pub polling: bool,
     /// Each iteration reads a different source through the frame
     /// ([`LoopCharacter::source_varies`]).
     pub source_varies: bool,
+}
+
+impl SiteRepetition<'_, '_> {
+    /// "Is this site in a small loop?" under `max` (the `driver-loop-small-max`
+    /// setting): the runs module's one answer ([`crate::runs::Runs::small`]).
+    pub fn small(&self, max: usize) -> bool {
+        self.times.small(max)
+    }
 }
 
 /// What an expression is computed from ([`SemanticModel::depends_on`]).
@@ -236,23 +237,17 @@ impl<'a> SemanticModel<'a> {
         }
     }
 
-    /// The loop that repeats the code at `offset`: the innermost of
-    /// [`Self::runs`]. Per-iteration rules judge this loop only.
-    pub(crate) fn repeating_loop_at(&self, offset: TextSize) -> Option<LoopCharacter<'_, 'a>> {
-        self.runs(offset)
-            .innermost()
-            .map(|l| self.loop_character(l))
-    }
-
     /// The repetition verdict for the action `action` run on the frame `frame`:
-    /// the loop repeating it ([`Self::repeating_loop_at`]), how often it repeats,
-    /// whether it polls and whether each iteration reads another source. `None`
-    /// when no loop repeats the action.
+    /// the innermost loop repeating it ([`Self::runs`]; per-iteration questions
+    /// judge this loop), how often the site runs, whether it polls and whether each
+    /// iteration reads another source. `None` when no loop repeats the action.
     pub fn repetition_at(&self, action: &Expr, frame: &Expr) -> Option<SiteRepetition<'_, 'a>> {
-        let character = self.repeating_loop_at(action.start())?;
+        let runs = self.runs(action.start());
+        let character = self.loop_character(runs.innermost()?);
         Some(SiteRepetition {
             character,
             repetition: character.repetition(),
+            times: runs.times(),
             polling: character.polling(action, frame),
             source_varies: character.source_varies(frame),
         })
@@ -1014,7 +1009,11 @@ mod tests {
         }
         let e = f.found.unwrap_or_else(|| panic!("{needle:?} not found"));
         let recv = method_call(e).map_or(e, |(_, r)| r);
-        let Some(l) = model.repeating_loop_at(e.start()) else {
+        let Some(l) = model
+            .runs(e.start())
+            .innermost()
+            .map(|l| model.loop_character(l))
+        else {
             return Got {
                 repeats: false,
                 polling: false,
@@ -1032,7 +1031,7 @@ mod tests {
             kind: it.kind,
             len: it.len,
             interval: it.interval,
-            small: it.small(10),
+            small: it.kind == IterKind::Literal && it.len.is_some_and(|n| n <= 10),
             varies: l.source_varies(recv),
         }
     }
@@ -1639,8 +1638,8 @@ mod tests {
         assert_eq!(r.count(), r.iterable.len, "{body}");
         (
             r.iterations,
-            r.small(3),
-            r.small(10),
+            Times::from(r.count()).small(3),
+            Times::from(r.count()).small(10),
             r.unbounded(),
             r.interval(),
             slice(&src, r.header).to_string(),

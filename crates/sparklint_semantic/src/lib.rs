@@ -42,6 +42,7 @@ mod model;
 pub mod null_value;
 pub mod origin;
 pub mod pandas_api;
+pub mod pipeline;
 pub mod positional;
 pub mod pulled;
 pub mod reader;
@@ -67,10 +68,11 @@ pub use infer::{
 pub use library::Lib;
 pub use model::*;
 pub use size::Size;
-pub use spark_call::SparkCall;
+pub use spark_call::{CombineSides, FrameSide, SparkCall};
 pub use sql::{
-    CatalogListing, CatalogRead, NullComparison, RunningCollect, SetPair, SqlInsertScope, SqlSite,
-    SqlSiteKind, SqlText, SqlWrite, SqlWriteKind, Statement, StatementKind,
+    CatalogListing, CatalogRead, NullComparison, SetPair, SqlInsertScope, SqlSite, SqlSiteKind,
+    SqlText, SqlWindow, SqlWindowKeys, SqlWrite, SqlWriteKind, Statement, StatementKind,
+    WindowFrame,
 };
 pub use types::{Confidence, Elem, Ty, TypeInfo};
 pub use values::{CONTAINER_MUTATORS, Hops, Item, Items, NAME_HOPS, Put, Reached, Store};
@@ -142,6 +144,30 @@ mod tests {
             f.visit_stmt(s);
         }
         model.ty_of(f.found.last().expect("needle"))
+    }
+
+    #[test]
+    fn pipeline_reads() {
+        let head = "import dlt\nfrom pyspark import pipelines as dp\n\
+            from pyspark.sql import SparkSession\nspark = SparkSession.builder.getOrCreate()\n";
+        let ty_of = |read: &str| ty_last(&format!("{head}ev = {read}\nev\n"), "ev");
+        for (read, like) in [
+            ("dlt.read('a')", "spark.read.table('a')"),
+            ("dp.read('a')", "spark.read.table('a')"),
+            ("dlt.read_stream('a')", "spark.readStream.table('a')"),
+            ("dp.read_stream(name='a')", "spark.readStream.table('a')"),
+            ("dlt.readStream('a')", "spark.readStream.table('a')"),
+        ] {
+            let (t, s) = (ty_of(read), ty_of(like));
+            assert_eq!(
+                (t.ty, t.confidence, t.facts.streaming),
+                (s.ty, s.confidence, s.facts.streaming),
+                "{read}"
+            );
+            assert_eq!((t.ty, t.confidence), (Ty::DataFrame, Confidence::Certain));
+        }
+        assert!(ty_of("dlt.readStream('a')").facts.streaming);
+        assert!(!ty_of("dlt.read('a')").facts.streaming);
     }
 
     #[test]
@@ -326,6 +352,128 @@ mod tests {
         ];
         // path x,y(or z),v = 3 beats w,v = 2
         assert_eq!(SemanticModel::max_path_weight(&items), 3);
+    }
+
+    #[test]
+    fn early_exits_and_if_expressions_are_exclusive_paths() {
+        // (source, site a, site b, never in one pass?)
+        let cases: &[(&str, &str, &str, bool)] = &[
+            // an exiting arm against the rest of its block
+            (
+                "def f(t):\n    if t:\n        a = 1\n        return\n    b = 2\n",
+                "a = 1",
+                "b = 2",
+                true,
+            ),
+            (
+                "def f(t):\n    if t:\n        a = 1\n        raise E\n    b = 2\n",
+                "a = 1",
+                "b = 2",
+                true,
+            ),
+            // a non-exiting arm runs before the rest
+            (
+                "def f(t):\n    if t:\n        a = 1\n        return\n    else:\n        c = 3\n    b = 2\n",
+                "c = 3",
+                "b = 2",
+                false,
+            ),
+            (
+                "def f(t):\n    if t:\n        a = 1\n        return\n    else:\n        c = 3\n    b = 2\n",
+                "a = 1",
+                "c = 3",
+                true,
+            ),
+            (
+                "def f(t):\n    if t:\n        c = 3\n    elif u:\n        a = 1\n        return\n    b = 2\n",
+                "a = 1",
+                "b = 2",
+                true,
+            ),
+            // code before the exiting statement runs on both paths
+            (
+                "def f(t):\n    p = 0\n    if t:\n        a = 1\n        return\n    b = 2\n",
+                "p = 0",
+                "a = 1",
+                false,
+            ),
+            // continue / break: the rest of the loop body
+            (
+                "for i in x:\n    if i:\n        a = 1\n        continue\n    b = 2\nq = 9\n",
+                "a = 1",
+                "b = 2",
+                true,
+            ),
+            (
+                "for i in x:\n    if i:\n        a = 1\n        break\n    b = 2\nq = 9\n",
+                "a = 1",
+                "q = 9",
+                false,
+            ),
+            // only the enclosing block
+            (
+                "def f(t):\n    if u:\n        if t:\n            a = 1\n            return\n        b = 2\n    q = 9\n",
+                "a = 1",
+                "q = 9",
+                false,
+            ),
+            // match case that returns
+            (
+                "def f(t):\n    match t:\n        case 1:\n            a = 1\n            return\n    b = 2\n",
+                "a = 1",
+                "b = 2",
+                true,
+            ),
+            // if-expression arms
+            ("n = a1() if t else b2()\n", "a1()", "b2()", true),
+            ("n = a1() if t else b2()\n", "t else", "a1()", false),
+            // an arm that does not exit
+            (
+                "def f(t):\n    if t:\n        a = 1\n    b = 2\n",
+                "a = 1",
+                "b = 2",
+                false,
+            ),
+        ];
+        for (src, a, b, excl) in cases {
+            let m = parse(src);
+            let model = build_model(
+                &m,
+                TextSize::of(*src),
+                SemanticOptions::default(),
+                &NoSummaries,
+            );
+            let off = |s: &str| TextSize::from(src.find(s).unwrap() as u32);
+            assert_eq!(
+                model.mutually_exclusive(off(a), off(b)),
+                *excl,
+                "{src:?}: {a} / {b}"
+            );
+            let w = SemanticModel::max_path_weight(&[
+                (model.branch_path(off(a)), 1),
+                (model.branch_path(off(b)), 1),
+            ]);
+            assert_eq!(w, if *excl { 1 } else { 2 }, "{src:?}: {a} / {b}");
+        }
+        // exiting arm vs (other arm + rest): the heavier side counts
+        let src = "def f(t):\n    if t:\n        a = 1\n        return\n    else:\n        c = 3\n    b = 2\n";
+        let m = parse(src);
+        let model = build_model(
+            &m,
+            TextSize::of(src),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let off = |s: &str| TextSize::from(src.find(s).unwrap() as u32);
+        let item = |s: &str, w: u32| (model.branch_path(off(s)), w);
+        assert_eq!(
+            SemanticModel::max_path_weight(&[item("a = 1", 1), item("c = 3", 1), item("b = 2", 1)]),
+            2
+        );
+        assert_eq!(
+            SemanticModel::max_path_weight(&[item("a = 1", 5), item("c = 3", 1), item("b = 2", 1)]),
+            5
+        );
     }
 
     #[test]

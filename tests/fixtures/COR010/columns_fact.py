@@ -21,8 +21,8 @@ for i in range(3):
 loop_filtered = w.union(a)
 
 # Set operations, dropna / fillna / replace and sampleBy keep the receiver's columns.
-set_op = a.intersect(b).union(a)
-subtracted = a.subtract(b).unionAll(a)
+set_op = a.intersect(a.filter("x > 1")).union(a)
+subtracted = a.subtract(a.limit(5)).unionAll(a)
 dropped_nulls = a.dropna().union(a.fillna(0))
 replaced = a.replace(1, 2).union(a)
 

@@ -9,7 +9,7 @@ use sparklint_semantic::udf_refs::UdfRefs;
 
 use super::Rule;
 use super::helpers::*;
-use super::io_settings::{AddressKind, IoSettings, SaveMode};
+use super::io_settings::{AddressKind, IoSettings, PartitionsControl, SaveMode};
 use super::msg::Msg;
 use super::write_partitioning::{Count, DfStep, How, Pass, Reading, at_write, shared_at_write};
 use crate::checker::Checker;
@@ -98,6 +98,12 @@ pub fn repartition_before_write(ch: &mut Checker, _call: &ast::ExprCall, expr: &
     let Some(w) = IoSettings::write(ch, expr) else {
         return;
     };
+    // The advice is about output files: a JDBC write's partition count is its number of
+    // database connections (IOD017's question), a topic's its producers, and a sink that
+    // stores nothing (console, memory, noop) writes no files.
+    if w.partitions_control() != PartitionsControl::Files {
+        return;
+    }
     let Some(df) = w.df else { return };
     let r = shared_at_write(ch, df, Pass::Cheap);
     let (Some(set), Some(pos)) = (r.set(), r.at) else {
@@ -282,12 +288,8 @@ pub fn write_in_loop(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
     let Some(w) = IoSettings::write(ch, expr) else {
         return;
     };
-    let Some(inner) = ch
-        .model
-        .runs(expr.start())
-        .innermost()
-        .map(|l| ch.model.loop_character(l))
-    else {
+    let runs = ch.model.runs(expr.start());
+    let Some(inner) = runs.innermost().map(|l| ch.model.loop_character(l)) else {
         return;
     };
     // `mode("append")`, `mode="append"`, `insertInto` without overwrite,
@@ -304,9 +306,8 @@ pub fn write_in_loop(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
     if inner.varies(target) {
         return;
     }
-    let small_literal = inner
-        .repetition()
-        .small(ch.settings.driver_loop_small_max as usize);
+    // A few runs in all (the runs module's small-loop question).
+    let small_literal = runs.small(ch.settings.driver_loop_small_max as usize);
     let target = ch.slice(target.range());
     let m = if address.kind == AddressKind::JdbcTable {
         IOD006_JDBC

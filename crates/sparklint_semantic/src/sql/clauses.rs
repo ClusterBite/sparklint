@@ -119,6 +119,17 @@ pub(super) struct Window {
     pub order: Option<Range<usize>>,
     /// Token index of the frame keyword (`ROWS` / `RANGE`).
     pub frame: Option<usize>,
+    /// Every partition key is a literal (`PARTITION BY 1`, `'x'`, `NULL`): one group.
+    pub constant_keys: bool,
+}
+
+/// A window use by name: `f(..) OVER w`.
+#[derive(Debug, Clone)]
+pub(super) struct NamedOver {
+    /// Token index of `OVER`.
+    pub over: usize,
+    /// Token index of the windowed function's name, as in [`Window::func`].
+    pub func: Option<usize>,
 }
 
 /// A boolean condition (a `WHERE` / `ON` / `HAVING` / `QUALIFY` / `WHEN` body, or a
@@ -435,6 +446,8 @@ pub(super) struct Clauses {
     pub queries: Vec<Query>,
     /// Window specifications, in text order.
     pub windows: Vec<Window>,
+    /// `OVER` followed by a word (a window name), in text order.
+    pub named: Vec<NamedOver>,
     /// The whole text split on its top-level commas (at least one range): the items
     /// of a select-list fragment (`selectExpr("..")`).
     pub items: Vec<Range<usize>>,
@@ -607,6 +620,12 @@ impl Clauses {
         for g in 0..c.groups.len() {
             if let Some(w) = c.window(&v, g) {
                 c.windows.push(w);
+            }
+        }
+        for i in 0..n {
+            if v.is_word(i, "OVER") && toks.get(i + 1).is_some_and(|t| t.kind == Kind::Word) {
+                let func = c.call_before(&v, i);
+                c.named.push(NamedOver { over: i, func });
             }
         }
         c.whole = pred(&v, 0..n);
@@ -860,6 +879,7 @@ impl Clauses {
             partition: None,
             order: None,
             frame: None,
+            constant_keys: false,
         };
         let inner = self.groups[g].inner(v.toks.len());
         // (slot, start) of the open PARTITION / ORDER part.
@@ -877,7 +897,8 @@ impl Clauses {
             }
             let by = v.is_word(i + 1, "BY");
             let part = match v.word(i) {
-                Some("PARTITION" | "DISTRIBUTE") if by => Some(true),
+                // `CLUSTER BY k` = `PARTITION BY k` (no ORDER BY with it).
+                Some("PARTITION" | "DISTRIBUTE" | "CLUSTER") if by => Some(true),
                 Some("ORDER" | "SORT") if by => Some(false),
                 Some("ROWS" | "RANGE") => None,
                 _ => {
@@ -898,6 +919,12 @@ impl Clauses {
             }
         }
         close(&mut w, open_part, inner.end);
+        if let Some(r) = w.partition.clone() {
+            let keys = self.split(v, r, Some(g));
+            w.constant_keys = keys
+                .iter()
+                .all(|k| !k.is_empty() && (literal(v, k) || sql_null(v, k)));
+        }
         Some(w)
     }
 

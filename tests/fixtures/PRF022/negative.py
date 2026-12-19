@@ -19,3 +19,8 @@ f = spark.sql("SELECT * FROM t")
 f.rollup("a").sum().collect()
 g = spark.sql("SELECT * FROM t")
 g.cube("a").max().write.saveAsTable("w")
+
+# A select before the derived binding prunes, whatever follows it on the chain
+h = spark.sql("SELECT * FROM t")
+h2 = h.select("a").filter("a > 1")
+h2.write.parquet("p")

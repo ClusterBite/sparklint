@@ -1,10 +1,14 @@
 //! "Two frames combined by position" — the ONE reading of a positional combine.
 //!
 //! `union` / `unionAll` put the other frame's rows under the receiver's columns by
-//! position, not by name. Whether a DataFrame method does that is the
-//! [`crate::transform`] row's answer ([`Transform::combines_by_position`]: a union
-//! that keeps the receiver's columns): a new method that combines by position is one
-//! new row.
+//! position, not by name; the set operations (`intersect`, `intersectAll`,
+//! `subtract`, `exceptAll`) compare the rows column by column the same way. Whether
+//! a DataFrame method does that is the [`crate::transform`] row's answer
+//! ([`Transform::combines_by_position`]: a union or set operation that keeps the
+//! receiver's columns): a new method that combines by position is one new row. Only
+//! DataFrame rows are read (`transform::frame_row`): RDDs have no columns.
+//! [`PositionalCombine::by_name`] is the method that combines by name instead
+//! (`unionByName` for a union; none for a set operation).
 //! [`SemanticModel::positional_combine`] reads every spelling of such a call:
 //!
 //! - a method call: `a.union(b)`;
@@ -48,7 +52,8 @@ pub struct PositionalCombine<'e> {
     pub attr: Option<&'e ast::ExprAttribute>,
     /// The combining expression: the call, or the function given to `reduce`.
     pub expr: &'e Expr,
-    /// The method (`union`, `unionAll`).
+    /// The method (`union`, `unionAll`, `intersect`, `intersectAll`, `subtract`,
+    /// `exceptAll`).
     pub method: &'static str,
     /// The two sides when they are spelled out (receiver, other); `None` for a fold
     /// over items.
@@ -63,9 +68,18 @@ pub struct PositionalCombine<'e> {
     pub row: &'static Transform,
 }
 
-/// The row combines its frames by position: a union that keeps the receiver's columns.
+/// The row combines its frames by position: a union or set operation that keeps the
+/// receiver's columns.
 pub fn by_position(row: &Transform) -> bool {
     row.combines_by_position()
+}
+
+impl PositionalCombine<'_> {
+    /// The method that combines the same frames by name (`unionByName`); `None` for a
+    /// set operation, which has no by-name variant.
+    pub fn by_name(&self) -> Option<&'static str> {
+        self.row.by_name_method()
+    }
 }
 
 /// The DataFrame row of `method` when it combines by position.
@@ -101,11 +115,12 @@ impl SemanticModel<'_> {
         };
         // The row first: the receiver is typed only for candidate methods.
         let row = positional_row(a.attr.as_str())?;
-        let sc = self.spark_call(e)?;
-        if !sc.is_dataframe() {
+        let sides = self.combine_sides(e)?;
+        let sc = sides.call;
+        if !sc.is_dataframe() || sides.unbound_self.is_some() {
             return None;
         }
-        let other = sc.arg(0, "other")?;
+        let other = sides.other()?.arg;
         if !self.other_side(other) {
             return None;
         }
@@ -120,18 +135,19 @@ impl SemanticModel<'_> {
         })
     }
 
-    /// `DataFrame.union(a, b)`: the function is a DataFrame method that combines by
-    /// position (the same qualified-name reading as a function given to reduce).
+    /// `DataFrame.union(a, b)`: the unbound spelling of
+    /// [`SemanticModel::combine_sides`] (its `self` is a DataFrame or of unknown type)
+    /// on a row that combines by position.
     fn unbound_combine<'e>(
         &'e self,
         call: &'e ast::ExprCall,
         e: &'e Expr,
     ) -> Option<PositionalCombine<'e>> {
-        let q = self.qualified_name(&call.func)?;
-        let row = positional_row(q.strip_prefix("pyspark.sql.DataFrame.")?)?;
-        let left = call_arg(call, 0, "self")?;
-        let right = call_arg(call, 1, "other")?;
-        if !self.other_side(left) || !self.other_side(right) {
+        let sides = self.combine_sides(e)?;
+        let left = sides.unbound_self?.arg;
+        let row = Some(sides.row).filter(|r| by_position(r))?;
+        let right = sides.other()?.arg;
+        if !self.other_side(right) {
             return None;
         }
         Some(PositionalCombine {
@@ -179,6 +195,8 @@ impl SemanticModel<'_> {
         let Expr::Attribute(a) = &*c.func else {
             return None;
         };
+        // The accumulator is untyped, so this is no combine step to
+        // `combine_sides` (it needs a Spark receiver): read `other` here.
         let other = call_arg(c, 0, "other")?;
         if !self.other_side(other) {
             return None;
@@ -217,8 +235,8 @@ mod tests {
     use ruff_python_ast::visitor::{self, Visitor};
     use ruff_text_size::Ranged;
 
-    /// Every positional combine in `src`: `spelling method sides` with the sides
-    /// as written (`-` for a fold over items).
+    /// Every positional combine in `src`: `spelling method sides by-name` with the
+    /// sides as written (`-` for a fold over items) and the by-name method (`-`: none).
     fn combines(src: &str) -> Vec<String> {
         let module = ruff_python_parser::parse_module(src)
             .expect("valid test source")
@@ -248,7 +266,9 @@ mod tests {
                     let sides = pc.sides.map_or("-".to_string(), |(l, r)| {
                         format!("{} {}", &self.src[l.range()], &self.src[r.range()])
                     });
-                    self.out.push(format!("{spelling} {} {sides}", pc.method));
+                    let by_name = pc.by_name().unwrap_or("-");
+                    self.out
+                        .push(format!("{spelling} {} {sides} {by_name}", pc.method));
                 }
                 visitor::walk_expr(self, e);
             }
@@ -268,29 +288,38 @@ mod tests {
     fn spellings() {
         let pre = "from functools import reduce\nfrom pyspark.sql import DataFrame, SparkSession\nspark = SparkSession.builder.getOrCreate()\nframes = [spark.table(t) for t in ['a', 'b']]\na = spark.table('a')\nb = spark.table('b')\n";
         let cases: &[(&str, &[&str])] = &[
-            ("r = a.union(b)\n", &["method union a b"]),
-            ("r = a.unionAll(other=b)\n", &["method unionAll a b"]),
+            ("r = a.union(b)\n", &["method union a b unionByName"]),
+            (
+                "r = a.unionAll(other=b)\n",
+                &["method unionAll a b unionByName"],
+            ),
             (
                 "r = reduce(DataFrame.union, frames)\n",
-                &["reduce-fn union -"],
+                &["reduce-fn union - unionByName"],
             ),
             (
                 "u = DataFrame.unionAll\nr = reduce(u, frames)\n",
-                &["reduce-fn unionAll -"],
+                &["reduce-fn unionAll - unionByName"],
             ),
-            ("r = DataFrame.union(a, b)\n", &["unbound union a b"]),
+            (
+                "r = DataFrame.union(a, b)\n",
+                &["unbound union a b unionByName"],
+            ),
             (
                 "r = DataFrame.unionAll(a, other=b)\n",
-                &["unbound unionAll a b"],
+                &["unbound unionAll a b unionByName"],
             ),
-            ("u = DataFrame.union\nr = u(a, b)\n", &["unbound union a b"]),
+            (
+                "u = DataFrame.union\nr = u(a, b)\n",
+                &["unbound union a b unionByName"],
+            ),
             (
                 "r = reduce(lambda x, y: x.union(y), frames)\n",
-                &["reduce-lambda union x y"],
+                &["reduce-lambda union x y unionByName"],
             ),
             (
                 "r = reduce(lambda acc, f: acc.unionAll(f), [b], a)\n",
-                &["reduce-lambda unionAll acc f"],
+                &["reduce-lambda unionAll acc f unionByName"],
             ),
             // by name, not a frame, not a combine
             ("r = DataFrame.unionByName(a, b)\n", &[]),
@@ -308,8 +337,31 @@ mod tests {
                 "r = spark.sparkContext.parallelize([1]).union(spark.sparkContext.parallelize([2]))\n",
                 &[],
             ),
-            ("r = a.intersect(b)\n", &[]),
             ("r = a.union(1)\n", &[]),
+            // set operations match columns by position too; no by-name variant
+            ("r = a.intersect(b)\n", &["method intersect a b -"]),
+            ("r = a.intersectAll(b)\n", &["method intersectAll a b -"]),
+            ("r = a.subtract(other=b)\n", &["method subtract a b -"]),
+            ("r = a.exceptAll(b)\n", &["method exceptAll a b -"]),
+            (
+                "r = reduce(DataFrame.intersect, frames)\n",
+                &["reduce-fn intersect - -"],
+            ),
+            (
+                "r = DataFrame.exceptAll(a, b)\n",
+                &["unbound exceptAll a b -"],
+            ),
+            (
+                "r = reduce(lambda x, y: x.subtract(y), frames)\n",
+                &["reduce-lambda subtract x y -"],
+            ),
+            // not DataFrames: RDD set operations, Python sets
+            (
+                "rdd = spark.sparkContext.parallelize([1])\nr = rdd.subtract(rdd)\nr2 = rdd.intersection(rdd)\n",
+                &[],
+            ),
+            ("r = {1}.intersection({2})\n", &[]),
+            ("r = reduce(lambda x, y: x.subtract(y), [{1}, {2}])\n", &[]),
         ];
         for (src, want) in cases {
             let got = combines(&format!("{pre}{src}"));

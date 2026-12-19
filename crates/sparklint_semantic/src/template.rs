@@ -20,7 +20,9 @@
 //! - `SemanticModel::exact_text`: one text on every path, no holes.
 //! - `SemanticModel::sql_text`: one text on every path with holes written `{}`.
 //! - `SemanticModel::text_literals`: the literals the text pieces came from.
-//! - `literal::fixed_tail`: the text after the last hole.
+//! - [`Reading::tail`]: the fixed text every path ends with (after the last hole),
+//!   names followed; `literal::fixed_tail` is its syntax-only projection (what is
+//!   written at the expression).
 
 use ruff_python_ast::{self as ast, ConversionFlag, Expr, Operator};
 use ruff_text_size::Ranged;
@@ -177,6 +179,24 @@ impl Reading<'_> {
             }
         }
         acc
+    }
+
+    /// The fixed text every path ends with ([`Template::tail`]): every path must be
+    /// built from a written literal and all tails must agree (a name whose bindings end
+    /// differently, or a bare parameter, has none). The whole text when there is no hole.
+    pub fn tail(&self) -> Option<String> {
+        let mut acc: Option<&str> = None;
+        for p in &self.paths {
+            if !p.literal {
+                return None;
+            }
+            match acc {
+                Some(a) if a != p.tail() => return None,
+                Some(_) => {}
+                None => acc = Some(p.tail()),
+            }
+        }
+        acc.map(str::to_string)
     }
 }
 
@@ -955,6 +975,53 @@ mod tests {
             assert_eq!((s.0.as_str(), &s.1), (*sql, &want_holes), "sql: {src}");
             assert_eq!(t.as_deref().unwrap_or("-"), *tail, "tail: {src}");
             assert_eq!(l, *lits, "literals: {src}");
+        }
+    }
+
+    /// (source, syntax tail `literal::fixed_tail`, model tail `template(e).tail()`;
+    /// `-` none): the model view follows names, every binding must agree.
+    #[test]
+    fn tails_through_names() {
+        let rows: &[(&str, &str, &str)] = &[
+            ("f'/raw/{day}.csv.gz'", ".csv.gz", ".csv.gz"),
+            ("p = f'/raw/{day}.csv.gz'\np", "-", ".csv.gz"),
+            ("p = '/raw/' + day + '.csv.gz'\np", "-", ".csv.gz"),
+            ("p = '/raw/x.csv.gz'\np", "-", "/raw/x.csv.gz"),
+            (
+                "if c:\n    p = f'/a/{d}.csv.gz'\nelse:\n    p = f'/b/{d}.csv.gz'\np",
+                "-",
+                ".csv.gz",
+            ),
+            (
+                "if c:\n    p = f'/a/{d}.csv.gz'\nelse:\n    p = f'/b/{d}.csv'\np",
+                "-",
+                "-",
+            ),
+            ("def f(p):\n    return p\nf", "-", "-"),
+            ("base + '/part.csv.gz'", "/part.csv.gz", "/part.csv.gz"),
+            ("T = 'db.t'\nf'REPAIR TABLE {T}'", "", "REPAIR TABLE db.t"),
+        ];
+        for (src, syntax, model_tail) in rows {
+            let m = ruff_python_parser::parse_module(src)
+                .expect("valid test source")
+                .into_syntax();
+            let model = build_model(
+                &m,
+                TextSize::of(*src),
+                SemanticOptions::default(),
+                &NoSummaries,
+            );
+            let Some(Stmt::Expr(e)) = m.body.last() else {
+                panic!("last statement is no expression: {src}");
+            };
+            let s = crate::literal::fixed_tail(&e.value);
+            let t = model.template(&e.value).tail();
+            assert_eq!(s.as_deref().unwrap_or("-"), *syntax, "syntax tail: {src}");
+            assert_eq!(
+                t.as_deref().unwrap_or("-"),
+                *model_tail,
+                "model tail: {src}"
+            );
         }
     }
 }

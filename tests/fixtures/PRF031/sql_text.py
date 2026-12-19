@@ -22,7 +22,8 @@ RUNNING = "collect_list(page) filter (where page is not null) over (partition by
 e = df.withColumn("hist", F.expr(RUNNING))  # expect: PRF031
 
 # Not running: unordered, whole-partition, bounded, shrinking, interval frames,
-# named windows, other aggregates, GROUP BY, text in a string literal.
+# other aggregates, GROUP BY, text in a string literal. (Named windows are read:
+# sql_windows.py.)
 f = df.withColumn("all", F.expr("collect_list(page) over (partition by user)"))
 g = df.selectExpr(
     "collect_list(page) over (partition by user order by ts rows between unbounded preceding and unbounded following)"
@@ -32,7 +33,7 @@ i = df.withColumn("rest", F.expr("collect_list(page) over (partition by user ord
 j = spark.sql(
     "SELECT collect_list(page) OVER (PARTITION BY user ORDER BY ts RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND CURRENT ROW) FROM events"
 )
-k = spark.sql("SELECT collect_list(page) OVER w FROM events WINDOW w AS (PARTITION BY user ORDER BY ts)")
+k = spark.sql("SELECT collect_list(page) OVER w FROM events WINDOW w AS (PARTITION BY user ORDER BY ts)")  # expect: PRF031
 m = df.withColumn("total", F.expr("sum(amount) over (partition by user order by ts)"))
 n = spark.sql("SELECT user, collect_list(page) FROM events GROUP BY user ORDER BY user")
 o = spark.sql("SELECT 'collect_list(page) over (order by ts)' AS note")

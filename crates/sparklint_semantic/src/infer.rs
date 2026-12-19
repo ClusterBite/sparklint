@@ -654,6 +654,11 @@ impl<'a> SemanticModel<'a> {
                 },
             });
         }
+        if q.starts_with("pyspark.sql.DataFrame.")
+            && let Some(t) = self.unbound_combine_result(c)
+        {
+            return Some(t);
+        }
         if let Some(m) = q.strip_prefix("pyspark.sql.Window.") {
             let facts = window_facts(self, Facts::WINDOW_CLASS, m, c);
             return Some(TypeInfo::certain(Ty::WindowSpec).with_facts(facts));
@@ -724,6 +729,12 @@ impl<'a> SemanticModel<'a> {
                 }
                 if q.starts_with("pyspark.sql.types.") {
                     return Some(TypeInfo::certain(Ty::DataType));
+                }
+                // `dlt.read(t)` / `dp.read_stream(t)`: a frame read like
+                // `spark.read.table(t)` / `spark.readStream.table(t)`.
+                if let Some(o) = origin::pipeline(q) {
+                    let facts = self.origin_facts(o, c, Facts::default());
+                    return Some(TypeInfo::certain(Ty::DataFrame).with_facts(facts));
                 }
                 return None;
             }
@@ -998,6 +1009,42 @@ impl<'a> SemanticModel<'a> {
             (_, Rows::Other) if r.keeps_columns(self, Some(c)) => Step::Keep,
             (_, Rows::Other) => r.derived_shape(self, c).map_or(Step::Other, Step::Derive),
         }
+    }
+
+    /// `DataFrame.union(a, b)` (the unbound spelling of
+    /// [`SemanticModel::combine_sides`]): the frame `a.union(b)` gives, the step read
+    /// from the same transformation row. Arguments past the two frames are not read
+    /// (the columns are then unknown unless the step keeps them anyway).
+    fn unbound_combine_result(&self, c: &ast::ExprCall) -> Option<TypeInfo> {
+        let sides = self.unbound_combine_sides(c)?;
+        let r = sides.row;
+        let frames_only = c.arguments.args.len() <= 2
+            && c.arguments
+                .keywords
+                .iter()
+                .all(|k| matches!(k.arg.as_ref().map(|a| a.as_str()), Some("self" | "other")));
+        let keeps_columns = frames_only && r.keeps_columns(self, None);
+        let step = match (r.combine, r.rows) {
+            (Some(k @ (Combine::Join | Combine::Union | Combine::Zip)), _) => Step::Combine {
+                union: k == Combine::Union,
+                other: sides.other().map(|s| self.ty_of(s.arg).facts),
+                keeps_columns,
+            },
+            (_, Rows::Reduce) => Step::Reduce,
+            _ if keeps_columns => Step::Keep,
+            _ => Step::Other,
+        };
+        let mut recv = sides.call.receiver_ty;
+        recv.facts.columns = self.receiver_columns(sides.call.receiver, recv.facts.columns);
+        let mut facts = recv.facts.after(&step);
+        if facts.columns == Columns::Unknown {
+            facts.columns = self.made_columns(c.range(), recv.facts.columns, &call_reads(c));
+        }
+        Some(
+            TypeInfo::certain(Ty::DataFrame)
+                .with_confidence(recv.confidence)
+                .with_facts(facts),
+        )
     }
 
     /// `f` picks the second item of a pair: `lambda kv: kv[1]` (any parameter name,
@@ -1297,12 +1344,13 @@ fn non_spark(from: TypeInfo) -> TypeInfo {
 
 /// A class of a library outside the Spark universe, by its qualified import name:
 /// `dbldatagen.DataGenerator`, `tempo.TSDF`. Classes follow the CapWords convention;
-/// `pyspark`, `delta`, `dlt` and Databricks Connect classes are Spark's own.
+/// `pyspark`, `delta`, pipeline-module and Databricks Connect classes are Spark's own.
 fn is_foreign_class(q: &str) -> bool {
-    const SPARK_ROOTS: &[&str] = &["pyspark", "delta", "dlt", "databricks.connect", "builtins"];
-    if SPARK_ROOTS
-        .iter()
-        .any(|r| q == *r || q.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+    const SPARK_ROOTS: &[&str] = &["pyspark", "delta", "databricks.connect", "builtins"];
+    if crate::pipeline::under_module(q)
+        || SPARK_ROOTS
+            .iter()
+            .any(|r| q == *r || q.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
     {
         return false;
     }

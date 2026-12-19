@@ -191,6 +191,10 @@ impl AddressKind {
     }
 }
 
+/// What one partition of the frame becomes at a write's sink
+/// ([`IoSettings::partitions_control`]): the format table's answer.
+pub use sparklint_semantic::reader::Lands as PartitionsControl;
+
 /// Which data a read or write touches: the one answer every rule asking "which table /
 /// path / topic is this?" shares (ask [`IoSettings::address`], or
 /// [`Address::table`] / [`Address::delta`] / [`Address::sql`] for the shapes that
@@ -355,7 +359,7 @@ impl<'e> IoSettings<'e> {
                 "saveAsTable" | "insertInto" | "toTable" | "table"
             ) {
             AddressKind::Table
-        } else if self.method == "jdbc" || self.format() == Some("jdbc") {
+        } else if self.jdbc() {
             AddressKind::JdbcTable
         } else if target.is_some() {
             AddressKind::Paths
@@ -370,6 +374,33 @@ impl<'e> IoSettings<'e> {
             AddressKind::Other
         };
         Address::of_expr(model, kind, target)
+    }
+
+    /// The call goes through JDBC: the `jdbc(..)` terminal or a `jdbc` format.
+    fn jdbc(&self) -> bool {
+        self.method == "jdbc" || self.format() == Some("jdbc")
+    }
+
+    /// What the partition count of the written frame controls at this sink
+    /// ([`PartitionsControl`]): the final format's row in the format table (`jdbc` =
+    /// connections, also for a table written through it; `kafka` = producers;
+    /// `console` / `memory` / `noop` = nothing; file formats = files). A format without
+    /// a row, or none known: connections for the `jdbc(..)` terminal, producers for a
+    /// topic option, else files.
+    pub fn partitions_control(&self) -> PartitionsControl {
+        if let Some(lands) = self.lands() {
+            return lands;
+        }
+        if self.method == "jdbc" {
+            return PartitionsControl::Connections;
+        }
+        match self.address().kind {
+            AddressKind::Topic => PartitionsControl::Producers,
+            AddressKind::JdbcTable => PartitionsControl::Connections,
+            AddressKind::Table | AddressKind::Paths | AddressKind::Other => {
+                PartitionsControl::Files
+            }
+        }
     }
 
     /// The first topic option set ([`TOPIC_OPTIONS`]) and its value.
@@ -1255,6 +1286,47 @@ df.write.insertInto('t', O)",
                 .collect::<Vec<_>>()
         });
         assert_eq!(paths, Some(vec!["'/a.gz'".to_string(), "P".into()]));
+    }
+
+    /// What a write's partition count controls, per sink spelling.
+    #[test]
+    fn partitions_control() {
+        use super::PartitionsControl::{self, *};
+        let rows: &[(&str, PartitionsControl)] = &[
+            ("df.write.parquet('/o')", Files),
+            ("df.write.format('delta').save('/o')", Files),
+            ("df.write.saveAsTable('db.t')", Files),
+            ("df.write.insertInto('db.t')", Files),
+            ("df.writeTo('db.t').append()", Files),
+            ("df.write.format(f).save('/o')", Files),
+            ("df.write.save()", Files),
+            // a kafka write without a topic option: topic from the data's column
+            ("df.write.format('kafka').save()", Producers),
+            ("df.write.format('Kafka').saveAsTable('db.k')", Producers),
+            ("df.write.format('csv').option('topic', 't').save()", Files),
+            ("df.write.jdbc('u', 't')", Connections),
+            (
+                "df.write.format('jdbc').option('dbtable', 't').save()",
+                Connections,
+            ),
+            ("df.write.format('jdbc').saveAsTable('db.t')", Connections),
+            (
+                "df.write.format('kafka').option('topic', 't').save()",
+                Producers,
+            ),
+            (
+                "df.write.format('eventhubs').option('eventhubs.name', 'e').save()",
+                Producers,
+            ),
+            ("df.write.format('noop').mode('overwrite').save()", Nothing),
+            ("df.write.format('console').save()", Nothing),
+            ("df.write.format('Memory').save()", Nothing),
+        ];
+        for (src, want) in rows {
+            let got = with_settings(src, |_, io| io.partitions_control())
+                .unwrap_or_else(|| panic!("no settings for {src}"));
+            assert_eq!(got, *want, "{src}");
+        }
     }
 
     /// Addresses that are no reader/writer chain: SQL text, Delta tables.

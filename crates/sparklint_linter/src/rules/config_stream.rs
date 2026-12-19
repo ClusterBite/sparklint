@@ -9,7 +9,7 @@ use sparklint_semantic::{SqlText, Ty};
 use super::Rule;
 use super::conf::{Conf, Finding, Setting, Via};
 use super::helpers::method_range;
-use super::io_settings::IoSettings;
+use super::io_settings::{AddressKind, IoSettings};
 use super::msg::Msg;
 use super::settings::timeline;
 use crate::checker::Checker;
@@ -140,7 +140,7 @@ pub fn jdbc_read_unpartitioned(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr
     let Some(io) = IoSettings::of(ch, &sc) else {
         return;
     };
-    if io.format() != Some("jdbc") || !io.complete() {
+    if io.address().kind != AddressKind::JdbcTable || !io.complete() {
         return;
     }
     // `predicates` splits a read only as the `jdbc()` argument (argument-only in the
@@ -183,7 +183,7 @@ pub(crate) fn jdbc_pushdown_disabled(ch: &mut Checker, _c: &ast::ExprCall, expr:
         return;
     };
     // The option has no session twin: read as a Spark switch (the catalogue's kind).
-    let disabled = io.format() == Some("jdbc")
+    let disabled = io.address().kind == AddressKind::JdbcTable
         && io
             .text("pushdownpredicate")
             .and_then(|v| Kind::Bool.parse(&v))

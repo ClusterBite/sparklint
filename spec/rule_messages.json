@@ -559,6 +559,16 @@
       "help": "reduce(DataFrame.unionByName, frames)",
       "id": "reduce-union",
       "message": "reduce(DataFrame.union, …) matches columns by position — use DataFrame.unionByName."
+    },
+    {
+      "help": "Select the same column list on both sides first: a.select(*cols).{method}(b.select(*cols)).",
+      "id": "set-op",
+      "message": ".{method}() matches columns by position — a different column order silently compares values of different columns."
+    },
+    {
+      "help": "Select the same column list on every frame first: reduce(DataFrame.{method}, [f.select(*cols) for f in frames]).",
+      "id": "reduce-set-op",
+      "message": "reduce(DataFrame.{method}, …) matches columns by position — frames with a different column order are compared column by column in the wrong places."
     }
   ],
   "COR016": [
@@ -852,6 +862,11 @@
       "help": "Add Window.partitionBy(<key>) — or use df.agg(...) for global totals.",
       "id": "global-window",
       "message": "Window without partitionBy() moves all rows into a single partition."
+    },
+    {
+      "help": "Add PARTITION BY <key> to the OVER clause — or use GROUP BY for global totals.",
+      "id": "sql-global-window",
+      "message": "Window in SQL without PARTITION BY moves all rows into a single partition."
     }
   ],
   "PRF006": [
@@ -870,7 +885,7 @@
     {
       "help": null,
       "id": "never-consumed",
-      "message": "`{name}` is cached but never consumed — .{method}() costs a materialisation and memory with no reuse."
+      "message": "`{name}` is cached but never consumed — the .{method}() is never used (nothing reads it, so it never materialises)."
     }
   ],
   "PRF009": [
@@ -889,9 +904,9 @@
   ],
   "PRF012": [
     {
-      "help": "Move the filter below the explode: df.filter(cond).withColumn(\"x\", F.explode(...)).",
+      "help": "Spark moves such a filter below the explode by itself, but not past cache(), persist() or a checkpoint: they store every exploded row. Filter before the explode: df.filter(cond).withColumn(\"x\", F.explode(...)).cache().",
       "id": "explode-first",
-      "message": "explode() runs before a filter that does not use the exploded values — filter first."
+      "message": "explode() rows are cached before a filter that does not use the exploded values — filter first."
     }
   ],
   "PRF015": [

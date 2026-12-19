@@ -5,7 +5,7 @@
 //! - `spark.sql("ALTER TABLE .. SET TBLPROPERTIES ('delta.x' = 'false')")` / `CREATE
 //!   TABLE .. TBLPROPERTIES (..)` on a session;
 //! - a Lakeflow pipeline dataset's `table_properties={..}` (`@dp.table(..)`,
-//!   `dp.create_streaming_table(..)`: [`super::pipelines::dataset_call`]);
+//!   `dp.create_streaming_table(..)`: `SemanticModel::pipeline_dataset`);
 //! - `df.writeTo(t).tableProperty(k, v)…` on a Spark `DataFrameWriterV2`;
 //! - `DeltaTable.create(spark).property(k, v)…` on a Delta table builder (one statement
 //!   per written chain).
@@ -19,7 +19,6 @@ use sparklint_semantic::{Hops, SqlText, Ty, call_arg};
 use sparklint_source::spark_settings::{self as catalogue, Known, Value};
 
 use super::helpers::*;
-use super::pipelines::dataset_call;
 use crate::checker::{Checker, Node};
 
 /// One table property a statement sets, in written order.
@@ -76,7 +75,7 @@ fn session_sql(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Option<SqlText> 
 /// `None` when `expr` is no such call or has no `table_properties` keyword.
 fn pipeline_properties(ch: &Checker, expr: &Expr) -> Option<Vec<(String, String)>> {
     let Expr::Call(_) = expr else { return None };
-    let props = dataset_call(ch, expr)?.table_properties?;
+    let props = ch.model.pipeline_dataset(expr)?.table_properties?;
     let (dicts, _) = ch.model.dicts_of(props, Hops::DEFAULT);
     let mut out = Vec::new();
     for d in dicts {

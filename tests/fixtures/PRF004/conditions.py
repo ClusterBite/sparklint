@@ -28,3 +28,10 @@ k2 = ev.join(win, same & ~(ev.kind == win.kind))
 c5 = c4
 k3 = ev.join(win, c5)
 k4 = ev.join(win, ev.id == win.id == win.alt)
+
+# Catalyst drops a double NOT, and `!=` is `NOT =`: these are keys. A negated range
+# is still none.
+n1 = ev.join(win, ~(ev.id != win.id))
+n2 = ev.join(win, ~~same)
+n3 = ev.join(win, F.expr("NOT (ev.id <> win.id)"))
+n4 = ev.join(win, ~(ev.ts < win.start))  # expect: PRF004

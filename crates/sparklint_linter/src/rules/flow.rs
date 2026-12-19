@@ -33,23 +33,74 @@ pub enum Sink {
         /// driver-built data, catalog metadata) or the pull bounds itself (`take` /
         /// `head` / `tail` / `first`).
         few_rows: bool,
+        /// The chain was cached (`.cache()`/`.persist()`/a checkpoint) before any
+        /// projection, so the cache holds every column (`df.cache().count()`).
+        wide_cache: bool,
     },
     /// The chain result is assigned to another DataFrame binding.
-    Derived(BindingId),
+    Derived {
+        binding: BindingId,
+        /// The chain passed through a projection/aggregation on the way
+        /// (`y = x.select("a").filter(..)`): the binding no longer holds every column.
+        projected: bool,
+    },
     /// The chain passes through `.cache()`/`.persist()`/`.checkpoint()`.
     Cache {
         derived: Option<BindingId>,
+        /// Cached before any projection: the cache holds every column.
+        wide: bool,
     },
     /// `x.unpersist()`.
     Unpersist,
+    /// Registered as a temp view (`createOrReplaceTempView`, ..): SQL text reads it.
+    View,
     /// Returned, yielded, stored on an object/container or passed to an unknown call.
     Escape,
     Other,
 }
 
+/// Does a use hand every column of the frame on?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EveryColumn {
+    /// A sink reads every column: a write / driver pull that neither projected nor
+    /// reads only a few rows, or a cache reached before any projection.
+    Read,
+    /// The frame flows unprojected into this derived binding: its uses decide.
+    Via(BindingId),
+    /// Projected first, bounded, or no column-reading sink.
+    No,
+}
+
+impl Sink {
+    /// The one answer to "does every column reach a write, a driver pull or a cache?"
+    /// for this use.
+    pub fn every_column(&self) -> EveryColumn {
+        match self {
+            Sink::Action {
+                kind: RunKind::Write | RunKind::DriverPull,
+                projected: false,
+                few_rows: false,
+                ..
+            }
+            | Sink::Action {
+                wide_cache: true, ..
+            }
+            | Sink::Cache { wide: true, .. } => EveryColumn::Read,
+            Sink::Derived {
+                binding,
+                projected: false,
+            } => EveryColumn::Via(*binding),
+            _ => EveryColumn::No,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UseRecord {
     pub range: TextRange,
+    /// Where the chain from this use ends (the action call for an action): two
+    /// uses in one chain (`df.union(df).count()`) share it.
+    pub end: TextRange,
     pub sink: Sink,
     pub path: Vec<BranchStep>,
     /// 2 when the use repeats relative to the binding (a loop not containing it).
@@ -59,6 +110,13 @@ pub struct UseRecord {
     /// How the use site runs (an `assert` message / `raise` / `pytest.raises` body
     /// never completes on the passing path; see [`Run::completes`]).
     pub run: Run,
+}
+
+impl UseRecord {
+    /// Does this use hand every column on? See [`Sink::every_column`].
+    pub fn every_column(&self) -> EveryColumn {
+        self.sink.every_column()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -102,7 +160,7 @@ pub fn on_name(ch: &mut Checker, n: &ast::ExprName) {
     }
     // A bare `df.cache()` statement re-binds `df` through a CacheMarker: the
     // receiver use itself is the cache sink of the earlier binding.
-    let sink = classify(ch, n.range);
+    let (sink, end) = classify(ch, n.range);
     let path = ch.model.branch_path(n.range.start());
     let run = ch.run_at(n.range);
     for b in reaching {
@@ -113,6 +171,7 @@ pub fn on_name(ch: &mut Checker, n: &ast::ExprName) {
             ch.model.function_scope_at(n.range.start()) != ch.model.function_scope_at(start);
         ch.state.flow.uses.entry(b).or_default().push(UseRecord {
             range: n.range,
+            end,
             sink: sink.clone(),
             path: path.clone(),
             repeat,
@@ -125,27 +184,29 @@ pub fn on_name(ch: &mut Checker, n: &ast::ExprName) {
 /// Classify the chain headed by the node currently being visited.
 pub fn classify_current(ch: &Checker) -> Sink {
     match ch.parents().last() {
-        Some(n) => classify(ch, n.range()),
+        Some(n) => classify(ch, n.range()).0,
         None => Sink::Other,
     }
 }
 
 /// Climb the chain headed by the current node and classify where it ends.
-fn classify(ch: &Checker, start: TextRange) -> Sink {
+/// Also returns where the chain ends.
+fn classify(ch: &Checker, start: TextRange) -> (Sink, TextRange) {
     let mut cur = start;
     let mut cached = false;
+    let mut wide_cache = false;
     let mut projected = false;
     let mut i = 0;
     loop {
         let Some(anc) = ch.ancestor(i) else {
-            return Sink::Other;
+            return (Sink::Other, cur);
         };
         match anc {
             Node::Expr(Expr::Attribute(a)) if a.value.range() == cur => {
                 cur = a.range;
                 i += 1;
             }
-            Node::Expr(Expr::Call(c)) if c.func.range() == cur => {
+            Node::Expr(e @ Expr::Call(c)) if c.func.range() == cur => {
                 if let Expr::Attribute(a) = &*c.func {
                     let m = a.attr.as_str();
                     let rt = ch.model.ty_of(&a.value);
@@ -155,23 +216,26 @@ fn classify(ch: &Checker, start: TextRange) -> Sink {
                     }
                     match row {
                         Some(r) if r.effect == Some(transform::Effect::Unpersist) => {
-                            return Sink::Unpersist;
+                            return (Sink::Unpersist, c.range());
                         }
-                        Some(r) if r.cache.is_some() => {
+                        Some(r) if r.effect == Some(transform::Effect::View) => {
+                            return (Sink::View, c.range());
+                        }
+                        // Any cache site, checkpoints included.
+                        _ if ch.model.cache_site(e).is_some() => {
                             cached = true;
+                            wide_cache |= !projected;
                         }
                         _ => {
                             if let Some(run) = run_of_ty(rt.ty, m) {
-                                if run.kind == RunKind::Checkpoint {
-                                    cached = true;
-                                } else {
-                                    return Sink::Action {
-                                        kind: run.kind,
-                                        method: m.to_string(),
-                                        projected,
-                                        few_rows: rt.size().fits_driver() || run.self_bounded,
-                                    };
-                                }
+                                let sink = Sink::Action {
+                                    kind: run.kind,
+                                    method: m.to_string(),
+                                    projected,
+                                    few_rows: rt.size().fits_driver() || run.self_bounded,
+                                    wide_cache,
+                                };
+                                return (sink, c.range());
                             }
                         }
                     }
@@ -179,12 +243,15 @@ fn classify(ch: &Checker, start: TextRange) -> Sink {
                 cur = c.range();
                 i += 1;
             }
-            Node::Expr(Expr::Call(c)) if c.arguments.range.contains_range(cur) => {
-                // An argument: a combining DataFrame method keeps the flow going.
-                if let Expr::Attribute(a) = &*c.func
-                    && transform::frame_row(a.attr.as_str()).is_some_and(|r| r.combine.is_some())
-                    && ch.model.is_dataframe(&a.value)
-                    && c.arguments.args.iter().any(|x| x.range() == cur)
+            Node::Expr(e @ Expr::Call(c)) if c.arguments.range.contains_range(cur) => {
+                // A syntax-only wrapper (`F.broadcast(df)`) hands the same frame on, and
+                // a frame side of a combining DataFrame step (`a.join(df, ..)`,
+                // `a.join(other=df)`) keeps the flow going.
+                if ch.model.frame_wrapper(e).is_some_and(|f| f.range() == cur)
+                    || ch
+                        .model
+                        .combine_sides(e)
+                        .is_some_and(|s| s.call.is_dataframe() && s.side_at(cur).is_some())
                 {
                     cur = c.range();
                     i += 1;
@@ -197,67 +264,85 @@ fn classify(ch: &Checker, start: TextRange) -> Sink {
                     .and_then(|q| run_of(Recv::Function, &q))
                     .is_some_and(|r| r.kind == RunKind::Display)
                 {
-                    return Sink::Action {
+                    let sink = Sink::Action {
                         kind: RunKind::Display,
                         method: "display".into(),
                         projected,
                         few_rows: false,
+                        wide_cache,
                     };
+                    return (sink, c.range());
                 }
                 if is_known_pure_call(ch, c) {
-                    return Sink::Other;
+                    return (Sink::Other, cur);
                 }
-                return Sink::Escape;
+                return (Sink::Escape, cur);
             }
             Node::Expr(Expr::Named(nm)) if nm.value.range() == cur => {
                 let b = target_binding(ch, &nm.target);
-                return wrap(cached, b);
+                return (wrap(cached, wide_cache, projected, b), cur);
             }
             Node::Expr(
                 Expr::List(_) | Expr::Tuple(_) | Expr::Set(_) | Expr::Dict(_) | Expr::Starred(_),
-            ) => return Sink::Escape,
+            ) => return (Sink::Escape, cur),
             Node::Expr(Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Lambda(_)) => {
-                return Sink::Escape;
+                return (Sink::Escape, cur);
             }
             Node::Expr(Expr::If(x)) if x.test.range() != cur => {
                 // `a if c else b`: the value flows on.
                 cur = x.range;
                 i += 1;
             }
-            Node::Stmt(Stmt::Return(_)) => return Sink::Escape,
+            Node::Stmt(Stmt::Return(_)) => return (Sink::Escape, cur),
             Node::Stmt(Stmt::Assign(a)) if a.value.range() == cur => {
                 if let [t] = a.targets.as_slice() {
                     if let Expr::Name(_) = t {
-                        return wrap(cached, target_binding(ch, t));
+                        return (
+                            wrap(cached, wide_cache, projected, target_binding(ch, t)),
+                            cur,
+                        );
                     }
-                    return Sink::Escape; // self.x = df, d[k] = df, a, b = ...
+                    return (Sink::Escape, cur); // self.x = df, d[k] = df, a, b = ...
                 }
-                return Sink::Escape;
+                return (Sink::Escape, cur);
             }
             Node::Stmt(Stmt::AnnAssign(a))
                 if a.value.as_ref().is_some_and(|v| v.range() == cur) =>
             {
                 if let Expr::Name(_) = &*a.target {
-                    return wrap(cached, target_binding(ch, &a.target));
+                    return (
+                        wrap(cached, wide_cache, projected, target_binding(ch, &a.target)),
+                        cur,
+                    );
                 }
-                return Sink::Escape;
+                return (Sink::Escape, cur);
             }
-            Node::Stmt(Stmt::Expr(_)) if cached => return Sink::Cache { derived: None },
+            Node::Stmt(Stmt::Expr(_)) if cached => {
+                let sink = Sink::Cache {
+                    derived: None,
+                    wide: wide_cache,
+                };
+                return (sink, cur);
+            }
             _ => {
-                return if cached {
-                    Sink::Cache { derived: None }
+                let sink = if cached {
+                    Sink::Cache {
+                        derived: None,
+                        wide: wide_cache,
+                    }
                 } else {
                     Sink::Other
                 };
+                return (sink, cur);
             }
         }
     }
 }
 
-fn wrap(cached: bool, b: Option<BindingId>) -> Sink {
+fn wrap(cached: bool, wide: bool, projected: bool, b: Option<BindingId>) -> Sink {
     match (cached, b) {
-        (true, d) => Sink::Cache { derived: d },
-        (false, Some(b)) => Sink::Derived(b),
+        (true, d) => Sink::Cache { derived: d, wide },
+        (false, Some(binding)) => Sink::Derived { binding, projected },
         (false, None) => Sink::Other,
     }
 }
@@ -284,8 +369,8 @@ fn is_known_pure_call(ch: &Checker, c: &ast::ExprCall) -> bool {
         {
             return true;
         }
-        // F.broadcast(df) used as an argument of a join keeps flowing (handled by
-        // the caller only for direct args); treat Spark functions as pure.
+        // Other Spark functions only read the frame (`F.broadcast` hands it on:
+        // `classify` steps through it first).
         if q.starts_with("pyspark.sql.functions.") {
             return true;
         }
@@ -301,7 +386,7 @@ fn is_known_pure_call(ch: &Checker, c: &ast::ExprCall) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::Sink;
+    use super::{EveryColumn, Sink};
     use crate::checker::testing::with_walked_checker;
     use sparklint_semantic::call_run::RunKind;
 
@@ -328,6 +413,7 @@ mod tests {
                         method,
                         projected,
                         few_rows,
+                        wide_cache,
                     } => {
                         let k = match kind {
                             RunKind::Write => "write",
@@ -336,22 +422,79 @@ mod tests {
                             _ => "job",
                         };
                         format!(
-                            "{k}:{method}{}{}",
+                            "{k}:{method}{}{}{}",
                             if *projected { "+proj" } else { "" },
-                            if *few_rows { "+rows" } else { "" }
+                            if *few_rows { "+rows" } else { "" },
+                            if *wide_cache { "+cache" } else { "" }
                         )
                     }
-                    Sink::Derived(d) => format!("derived:{}", model.binding(*d).name),
-                    Sink::Cache { derived } => format!(
-                        "cache:{}",
-                        derived.map_or("-".into(), |d| model.binding(d).name.clone())
+                    Sink::Derived { binding, projected } => format!(
+                        "derived:{}{}",
+                        model.binding(*binding).name,
+                        if *projected { "+proj" } else { "" }
+                    ),
+                    Sink::Cache { derived, wide } => format!(
+                        "cache:{}{}",
+                        derived.map_or("-".into(), |d| model.binding(d).name.clone()),
+                        if *wide { "" } else { "+proj" }
                     ),
                     Sink::Unpersist => "unpersist".into(),
+                    Sink::View => "view".into(),
                     Sink::Escape => "escape".into(),
                     Sink::Other => "other".into(),
                 })
                 .collect()
         })
+    }
+
+    /// The every-column answer of each use of `x` in `body`, in source order.
+    fn every_columns(body: &str) -> Vec<String> {
+        let src = format!("{PRELUDE}{body}");
+        with_walked_checker(&src, &["PRF022"], |ch| {
+            let model = ch.model;
+            let mut uses: Vec<_> = ch
+                .state
+                .flow
+                .uses
+                .iter()
+                .filter(|(b, _)| model.binding(**b).name == "x")
+                .flat_map(|(_, us)| us.iter())
+                .collect();
+            uses.sort_by_key(|u| u.range.start());
+            uses.iter()
+                .map(|u| match u.every_column() {
+                    EveryColumn::Read => "read".to_string(),
+                    EveryColumn::Via(d) => format!("via:{}", model.binding(d).name),
+                    EveryColumn::No => "no".to_string(),
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn every_column_table() {
+        let cases: &[(&str, &[&str])] = &[
+            ("x.write.parquet('p')\n", &["read"]),
+            ("x.filter('a > 1').collect()\n", &["read"]),
+            ("x.select('a').write.parquet('p')\n", &["no"]),
+            ("x.limit(5).collect()\nx.take(5)\n", &["no", "no"]),
+            ("x.count()\nx.show()\n", &["no", "no"]),
+            ("x.cache()\n", &["read"]),
+            ("y = x.cache()\n", &["read"]),
+            ("x.cache().count()\n", &["read"]),
+            ("x.select('a').cache().write.parquet('p')\n", &["no"]),
+            ("y = x.filter('a > 1')\n", &["via:y"]),
+            ("y = x.select('a').filter('a > 1')\n", &["no"]),
+            ("y = x.filter('a > 1').select('a')\n", &["no"]),
+            ("y = x.groupBy('a').count()\n", &["no"]),
+            ("y = spark.table('u').join(x, 'k')\n", &["via:y"]),
+            ("y = spark.table('u').join(x, 'k').select('a')\n", &["no"]),
+            ("y = x.select('a').cache()\n", &["no"]),
+            ("x.createOrReplaceTempView('v')\nhelper(x)\n", &["no", "no"]),
+        ];
+        for (body, want) in cases {
+            assert_eq!(every_columns(body), *want, "{body}");
+        }
     }
 
     #[test]
@@ -376,11 +519,35 @@ mod tests {
             ("x.show()\n", &["display:show"]),
             ("display(x)\n", &["display:display"]),
             ("y = x.filter('a')\n", &["derived:y"]),
+            ("y = x.select('a').filter('a > 1')\n", &["derived:y+proj"]),
+            ("y = x.filter('a > 1').select('a')\n", &["derived:y+proj"]),
             ("y = x if c else None\n", &["derived:y"]),
             ("y = spark.table('u').join(x, 'k')\n", &["derived:y"]),
+            (
+                "y = spark.table('u').join(other=x, on='k')\n",
+                &["derived:y"],
+            ),
+            (
+                "from pyspark.sql import functions as F\ny = spark.table('u').join(F.broadcast(x), 'k')\n",
+                &["derived:y"],
+            ),
+            (
+                "spark.table('u').join(x.alias('r').hint('broadcast'), 'k').count()\n",
+                &["job:count"],
+            ),
+            (
+                "from pyspark.sql.functions import broadcast\ny = broadcast(x)\n",
+                &["derived:y"],
+            ),
+            ("y = spark.table('u').join('k', x)\n", &["escape"]),
             ("y = x.cache()\n", &["cache:y"]),
             ("x.cache()\n", &["cache:-"]),
+            ("x.cache().count()\n", &["job:count+cache"]),
+            ("x.select('a').cache().count()\n", &["job:count+proj"]),
+            ("x.select('a').cache()\n", &["cache:-+proj"]),
             ("x.unpersist()\n", &["unpersist"]),
+            ("x.createOrReplaceTempView('v')\n", &["view"]),
+            ("x.filter('a').registerTempTable('v')\n", &["view"]),
             ("def f():\n    return x\n", &["escape"]),
             ("frames = [x]\n", &["escape"]),
             ("helper(x)\n", &["escape"]),

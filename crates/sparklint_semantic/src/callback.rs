@@ -17,6 +17,7 @@ use ruff_python_ast::{self as ast, Expr};
 use crate::facts::Facts;
 use crate::infer::call_arg;
 use crate::model::SemanticModel;
+use crate::pipeline;
 use crate::types::{Ty, TypeInfo};
 
 /// Where the function runs and how often Spark calls it.
@@ -144,8 +145,9 @@ pub enum At {
     Method(&'static [Ty], &'static str),
     /// `fn(f)` for this qualified function.
     Function(&'static str),
-    /// `@decorator` / `@decorator(..)` on the def, for this qualified decorator.
-    Decorator(&'static str),
+    /// `@decorator` / `@decorator(..)` on the def, for this pipeline-module
+    /// function under either module spelling ([`crate::pipeline::function`]).
+    Pipeline(&'static str),
 }
 
 /// One callback slot.
@@ -215,16 +217,7 @@ pub const CALLBACKS: &[Callback] = &[
         "foreachBatch",
     ),
     Callback {
-        at: At::Decorator("pyspark.pipelines.foreach_batch_sink"),
-        slot: (0, ""),
-        passes: BATCH,
-        runs: Runs::PerMicroBatch,
-        makes: Makes::Call,
-        object: None,
-        shown: "foreach_batch_sink",
-    },
-    Callback {
-        at: At::Decorator("dlt.foreach_batch_sink"),
+        at: At::Pipeline("foreach_batch_sink"),
         slot: (0, ""),
         passes: BATCH,
         runs: Runs::PerMicroBatch,
@@ -473,9 +466,9 @@ impl SemanticModel<'_> {
                 other => other,
             };
             let q = self.qualified_name(callee)?;
-            CALLBACKS
-                .iter()
-                .find(|r| matches!(r.at, At::Decorator(name) if name == q))
+            CALLBACKS.iter().find(
+                |r| matches!(r.at, At::Pipeline(name) if pipeline::function(&q) == Some(name)),
+            )
         })
     }
 }

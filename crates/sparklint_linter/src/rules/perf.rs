@@ -1,9 +1,8 @@
 //! PRF — plan & shuffle performance: PRF001, PRF002, PRF003, PRF005, PRF029, PRF031.
 
-use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::Ranged;
-use sparklint_semantic::columns::mentions_name;
+use sparklint_semantic::condition::JoinCond;
 use sparklint_semantic::fold::{Fold, FoldStep};
 use sparklint_semantic::transform::Narrow;
 use sparklint_semantic::{Hops, SqlText, Ty, call_arg};
@@ -30,7 +29,9 @@ pub const RULES: &[Rule] = &[
     Rule::new("PRF003")
         .call(cartesian_join)
         .msgs(&[PRF003_CROSS_JOIN, PRF003_JOIN]),
-    Rule::new("PRF005").call(global_window).msgs(&[PRF005]),
+    Rule::new("PRF005")
+        .call(global_window)
+        .msgs(&[PRF005, PRF005_SQL]),
     Rule::new("PRF031").call(running_collect_list).msgs(&[
         PRF031,
         PRF031_GLOBAL,
@@ -85,6 +86,12 @@ const PRF005: Msg = Msg::new(
     "Window without partitionBy() moves all rows into a single partition.",
 )
 .help("Add Window.partitionBy(<key>) — or use df.agg(...) for global totals.");
+const PRF005_SQL: Msg = Msg::new(
+    "PRF005",
+    "sql-global-window",
+    "Window in SQL without PARTITION BY moves all rows into a single partition.",
+)
+.help("Add PARTITION BY <key> to the OVER clause — or use GROUP BY for global totals.");
 const PRF031_HELP: &str = "For all values per key use df.groupBy(k).agg(F.sort_array(F.{name}(F.struct(order_col, value)))); for the last n values bound the frame, e.g. .rowsBetween(-n, Window.currentRow).";
 const PRF031: Msg = Msg::new(
     "PRF031",
@@ -155,9 +162,9 @@ pub fn withcolumn_in_loop(ch: &mut Checker, fold: &Fold) {
     if !ch.state.prf001_loops.insert(rep.range) {
         return;
     }
-    // A few iterations of a literal / constant iterable (the shared loop verdict).
-    let small = rep.small(ch.settings.driver_loop_small_max as usize);
-    let mut d = msg!(PRF001_LOOP, method_range(wc.expr)).with_site(rep.range);
+    // A few runs in all (the runs module's small-loop question).
+    let small = fold.small(ch.settings.driver_loop_small_max as usize);
+    let mut d = msg!(PRF001_LOOP, method_range(wc.at)).with_site(rep.range);
     if small {
         d = d.with_severity(Severity::Info);
     }
@@ -171,88 +178,21 @@ fn withcolumns_fix(ch: &Checker, fold: &Fold) -> Option<Fix> {
     if !rewrites::WITH_COLUMNS.available(ch) {
         return None;
     }
-    let rw = fold.loop_rewrite()?;
+    let rw = fold.loop_rewrite(ch.model)?;
     let c = rw.call;
-    if rw.method != "withColumn" || c.arguments.args.len() != 2 {
+    if rw.method != "withColumn" || c.arguments.args.len() != 2 || !rw.independent {
         return None;
     }
     let key = ch.slice(c.arguments.args[0].range());
     let val = ch.slice(c.arguments.args[1].range());
     let tgt = ch.slice(rw.for_stmt.target.range());
     let iter = ch.slice(rw.for_stmt.iter.range());
-    if !one_line(&[key, val, tgt, iter])
-        || !independent_items(
-            ch,
-            rw.for_stmt,
-            (&c.arguments.args[0], &c.arguments.args[1]),
-        )
-    {
+    if !one_line(&[key, val, tgt, iter]) {
         return None;
     }
     let name = rw.target.id.as_str();
     let text = format!("{name} = {name}.withColumns({{{key}: {val} for {tgt} in {iter}}})");
     rewrites::WITH_COLUMNS.fix(ch, rw.for_stmt.range, text, false)
-}
-
-/// One `withColumns` dict gives the same frame as the loop only when every
-/// iteration writes its own column from the loop's input columns: the name reads
-/// the loop variable (a constant name accumulates, `total = total + c`), and the
-/// value builds no other column name from it (`F.col(f"c{i - 1}")` reads an
-/// earlier iteration's output, which the dict evaluates against the input frame).
-fn independent_items(ch: &Checker, f: &ast::StmtFor, (key, val): (&Expr, &Expr)) -> bool {
-    let mut targets = Vec::new();
-    match &*f.target {
-        Expr::Name(n) => targets.push(n.id.as_str()),
-        Expr::Tuple(t) => {
-            for e in &t.elts {
-                let Expr::Name(n) = e else { return false };
-                targets.push(n.id.as_str());
-            }
-        }
-        _ => return false,
-    }
-    if !targets.iter().any(|t| mentions_name(key, t)) {
-        return false;
-    }
-    struct V<'c, 'a, 't> {
-        ch: &'c Checker<'a>,
-        targets: &'t [&'t str],
-        key: &'t str,
-        other: bool,
-    }
-    impl<'e> Visitor<'e> for V<'_, '_, '_> {
-        fn visit_expr(&mut self, e: &'e Expr) {
-            let builds_name = match e {
-                Expr::FString(_) => true,
-                Expr::BinOp(b) => {
-                    matches!(b.op, ast::Operator::Add | ast::Operator::Mod)
-                        && [&*b.left, &*b.right]
-                            .iter()
-                            .any(|x| matches!(x, Expr::StringLiteral(_) | Expr::FString(_)))
-                }
-                Expr::Call(c) => matches!(&*c.func, Expr::Attribute(a)
-                    if a.attr.as_str() == "format" && matches!(&*a.value, Expr::StringLiteral(_))),
-                _ => false,
-            };
-            if builds_name {
-                if self.targets.iter().any(|t| mentions_name(e, t))
-                    && self.ch.slice(e.range()) != self.key
-                {
-                    self.other = true;
-                }
-            } else {
-                visitor::walk_expr(self, e);
-            }
-        }
-    }
-    let mut v = V {
-        ch,
-        targets: &targets,
-        key: ch.slice(key.range()),
-        other: false,
-    };
-    v.visit_expr(val);
-    !v.other
 }
 
 // ------------------------------------------------------------------ PRF002
@@ -282,8 +222,8 @@ pub fn column_op_in_loop(ch: &mut Checker, fold: &Fold) {
         return;
     }
     let m = step.method;
-    let mut d = msg!(PRF002, method_range(step.expr), method = m).with_site(rep.range);
-    if rep.small(ch.settings.driver_loop_small_max as usize) {
+    let mut d = msg!(PRF002, method_range(step.at), method = m).with_site(rep.range);
+    if fold.small(ch.settings.driver_loop_small_max as usize) {
         d = d.with_severity(Severity::Info);
     }
     if let Some(fix) = column_op_fix(ch, fold) {
@@ -293,7 +233,7 @@ pub fn column_op_in_loop(ch: &mut Checker, fold: &Fold) {
 }
 
 fn column_op_fix(ch: &Checker, fold: &Fold) -> Option<Fix> {
-    let rw = fold.loop_rewrite()?;
+    let rw = fold.loop_rewrite(ch.model)?;
     let (f, m) = (rw.for_stmt, rw.method);
     let name = rw.target.id.as_str();
     let tgt = ch.slice(f.target.range());
@@ -301,7 +241,7 @@ fn column_op_fix(ch: &Checker, fold: &Fold) -> Option<Fix> {
     let (row, text) = match (m, rw.call.arguments.args.as_slice()) {
         ("withColumnRenamed", [old, new]) if rewrites::WITH_COLUMNS_RENAMED.available(ch) => {
             let (o, n) = (ch.slice(old.range()), ch.slice(new.range()));
-            if !one_line(&[o, n]) {
+            if !one_line(&[o, n]) || !rw.independent {
                 return None;
             }
             (
@@ -336,10 +276,7 @@ pub fn withcolumn_reduce(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     // Site = the reduce call (PRF002 on the same fold loses to it), severity by its
     // items like the loop.
     let mut d = msg!(PRF001_REDUCE, expr.range()).with_site(fold.range);
-    if fold
-        .repetition
-        .small(ch.settings.driver_loop_small_max as usize)
-    {
+    if fold.small(ch.settings.driver_loop_small_max as usize) {
         d = d.with_severity(Severity::Info);
     }
     ch.report(d);
@@ -356,10 +293,7 @@ pub fn column_op_reduce(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
         return;
     };
     let mut d = msg!(PRF002_REDUCE, expr.range(), method = step.method).with_site(fold.range);
-    if fold
-        .repetition
-        .small(ch.settings.driver_loop_small_max as usize)
-    {
+    if fold.small(ch.settings.driver_loop_small_max as usize) {
         d = d.with_severity(Severity::Info);
     }
     ch.report(d);
@@ -378,19 +312,13 @@ pub fn cartesian_join(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let Some(other) = sc.arg(0, "other") else {
         return;
     };
-    if m == "join" {
-        match sc.arg(1, "on") {
-            // `on=None` is the same as no condition
-            None | Some(Expr::NoneLiteral(_)) => {}
-            Some(on) => {
-                let lit_true = matches!(on, Expr::BooleanLiteral(b) if b.value)
-                    || matches!(on, Expr::Call(lc) if ch.model.is_spark_function(&lc.func, "lit")
-                        && matches!(lc.arguments.args.first(), Some(Expr::BooleanLiteral(b)) if b.value));
-                if !lit_true {
-                    return;
-                }
-            }
-        }
+    // `on=None` (also through a name) is the same as no condition; a condition that
+    // constrains nothing (true for every pair of rows) is no condition either.
+    if m == "join"
+        && let Some(on) = sc.given(ch.model, 1, "on")
+        && ch.model.condition(on).join_cond() != JoinCond::Always
+    {
+        return;
     }
     let ot = ch.model.ty_of(other);
     let (rs, os) = (rt.size(), ot.size());
@@ -413,6 +341,18 @@ pub fn cartesian_join(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
 // ------------------------------------------------------------------ PRF005
 
 pub fn global_window(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
+    // SQL text of `F.expr(..)`, `df.selectExpr(..)` or `spark.sql(..)`: a window with
+    // no partition keys, outside a grouped block (that one runs over the groups).
+    if ch
+        .model
+        .sql_sites(expr)
+        .into_iter()
+        .filter_map(|s| s.text)
+        .any(|q| q.windows().iter().any(|w| w.global() && !w.grouped))
+    {
+        ch.report(msg!(PRF005_SQL, method_range(expr)));
+        return;
+    }
     let Some((_, _, m)) = method_call(expr) else {
         return;
     };
@@ -438,14 +378,13 @@ pub fn global_window(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
 /// ends at a finite offset: every row gets its own, ever longer copy of the array, so a
 /// partition of N rows materialises O(N²) elements. Whole-partition and bounded frames
 /// are not reported. The same window in SQL text (`F.expr`, `selectExpr`, `spark.sql`)
-/// is read through [`SqlText::running_collects`].
+/// is read through [`SqlText::windows`].
 pub fn running_collect_list(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
-    if let Some(found) = sql_running_collect(ch, expr) {
-        let name = found.name;
-        let v = if found.partitioned {
-            &PRF031_SQL
-        } else {
+    if let Some((name, global)) = sql_running_collect(ch, expr) {
+        let v = if global {
             &PRF031_SQL_GLOBAL
+        } else {
+            &PRF031_SQL
         };
         ch.report(msg!(v, method_range(expr), name));
         return;
@@ -486,13 +425,17 @@ pub fn running_collect_list(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
 }
 
 /// The first running array aggregate in the SQL text of `F.expr(..)`,
-/// `df.selectExpr(..)` or `spark.sql(..)`.
-fn sql_running_collect(ch: &Checker, expr: &Expr) -> Option<sparklint_semantic::RunningCollect> {
+/// `df.selectExpr(..)` or `spark.sql(..)`: (function name, window is global).
+fn sql_running_collect(ch: &Checker, expr: &Expr) -> Option<(String, bool)> {
     ch.model
         .sql_sites(expr)
         .into_iter()
         .filter_map(|s| s.text)
-        .find_map(|q| q.running_collects().into_iter().next())
+        .find_map(|q| {
+            q.windows()
+                .iter()
+                .find_map(|w| Some((w.running_collect()?.to_string(), w.global())))
+        })
 }
 
 // ------------------------------------------------------------------ PRF029

@@ -258,22 +258,10 @@ pub fn static_text(e: &Expr) -> Option<String> {
 /// followed: [`crate::template::syntax_template`]): a literal's whole text, the text
 /// after the last hole of an f-string, `+`, `%` or `.format(..)` template
 /// (`f"/raw/{day}.csv.gz"`, `"/raw/" + day + ".csv.gz"` and `"/raw/%s.csv.gz" % day` end
-/// with `.csv.gz`). A question about what is written (a file extension), not the value:
-/// a value's text is `SemanticModel::exact_text`.
+/// with `.csv.gz`). A question about what is written: the same answer through names is
+/// `SemanticModel::template(e).tail()` ([`crate::template::Reading::tail`]).
 pub fn fixed_tail(e: &Expr) -> Option<String> {
-    let r = crate::template::syntax_template(e);
-    let mut tail: Option<&str> = None;
-    for p in &r.paths {
-        if !p.literal {
-            return None;
-        }
-        match tail {
-            Some(t) if t != p.tail() => return None,
-            Some(_) => {}
-            None => tail = Some(p.tail()),
-        }
-    }
-    tail.map(str::to_string)
+    crate::template::syntax_template(e).tail()
 }
 
 /// The interpolated expressions of an f-string (format-spec interpolations included),

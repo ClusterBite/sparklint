@@ -40,6 +40,52 @@ pub struct Gen {
     pub multiplies: bool,
     /// Spark's output column names when the call has no alias.
     pub outputs: Outputs,
+    /// How many columns one call makes.
+    pub width: Width,
+}
+
+/// How many columns a generator call makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Width {
+    /// Always this many (`variant_explode`: `pos`, `key`, `value`).
+    Fixed(usize),
+    /// At least this many, more by the element type (`posexplode`: `pos`, `col` over
+    /// an array, `pos`, `key`, `value` over a map).
+    AtLeast(usize),
+    /// One per argument after the first (`json_tuple(js, "a", "b")`: the fields).
+    FieldArgs,
+    /// The arguments after the first spread over that many rows (`stack(2, a, b, c,
+    /// d)`: two columns).
+    Stacked,
+    /// Set by a type that is not read (`explode`: one over an array, two over a map;
+    /// `inline`: one per struct field).
+    Unknown,
+}
+
+impl Gen {
+    /// How many columns a call with `args` positional arguments makes; `first` = the
+    /// first argument's integer value when constant. `None`: not known (starred
+    /// arguments are the caller's to rule out).
+    pub fn columns(&self, args: usize, first: Option<i64>) -> Option<usize> {
+        match self.width {
+            Width::Fixed(n) => Some(n),
+            Width::FieldArgs => args.checked_sub(1).filter(|n| *n > 0),
+            Width::Stacked => {
+                let rows = usize::try_from(first?).ok().filter(|n| *n > 0)?;
+                let values = args.checked_sub(1).filter(|n| *n > 0)?;
+                Some(values.div_ceil(rows))
+            }
+            Width::AtLeast(_) | Width::Unknown => None,
+        }
+    }
+
+    /// The fewest columns a call can make.
+    pub fn at_least(&self) -> usize {
+        match self.width {
+            Width::Fixed(n) | Width::AtLeast(n) => n,
+            Width::FieldArgs | Width::Stacked | Width::Unknown => 1,
+        }
+    }
 }
 
 /// A generator's default output column names.
@@ -80,21 +126,32 @@ const AC: FnKind = FnKind::Aggregate {
 /// `explode` / `posexplode` / `inline` (+ `_outer`): array elements, map entries or
 /// struct fields; the element type is not known, so every default name counts
 /// (`inline`'s struct fields are not read).
+const EXPLODE_NAMES: Outputs = Outputs::Named(&["col", "pos", "key", "value"]);
 const EXPLODE: FnKind = FnKind::Generator(Gen {
     multiplies: true,
-    outputs: Outputs::Named(&["col", "pos", "key", "value"]),
+    outputs: EXPLODE_NAMES,
+    width: Width::Unknown,
+});
+/// `posexplode` (+ `_outer`): a position, then the element (or key and value).
+const POSEXPLODE: FnKind = FnKind::Generator(Gen {
+    multiplies: true,
+    outputs: EXPLODE_NAMES,
+    width: Width::AtLeast(2),
 });
 const STACK: FnKind = FnKind::Generator(Gen {
     multiplies: true,
     outputs: Outputs::Numbered("col"),
+    width: Width::Stacked,
 });
 const JSON_TUPLE: FnKind = FnKind::Generator(Gen {
     multiplies: false,
     outputs: Outputs::Numbered("c"),
+    width: Width::FieldArgs,
 });
 const VARIANT_EXPLODE: FnKind = FnKind::Generator(Gen {
     multiplies: true,
     outputs: Outputs::Named(&["pos", "key", "value"]),
+    width: Width::Fixed(3),
 });
 use FnKind::Opaque as O;
 
@@ -200,8 +257,8 @@ const CATALOGUE: &[(&str, FnKind)] = &[
     ("inline", EXPLODE),
     ("inline_outer", EXPLODE),
     ("json_tuple", JSON_TUPLE),
-    ("posexplode", EXPLODE),
-    ("posexplode_outer", EXPLODE),
+    ("posexplode", POSEXPLODE),
+    ("posexplode_outer", POSEXPLODE),
     ("stack", STACK),
     ("variant_explode", VARIANT_EXPLODE),
     ("variant_explode_outer", VARIANT_EXPLODE),

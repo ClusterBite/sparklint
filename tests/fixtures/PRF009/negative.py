@@ -46,3 +46,10 @@ def derived_escapes(spark):
     wc = base.alias("wc")
     out = wc.join(spark.table("u"), "k")
     return out
+
+
+def unbound_union_freed(spark, other):
+    d = spark.table("t").cache()
+    DataFrame.union(d, other).write.saveAsTable("x")
+    d.count()
+    d.unpersist()

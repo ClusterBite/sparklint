@@ -15,8 +15,10 @@
 use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::{Ranged, TextRange};
 
-use crate::facts::{ColumnList, Columns, Fact, FrameColumns, Origin};
+use crate::aggregates::{self, FnKind};
+use crate::facts::{Arity, ColumnList, Columns, Fact, FrameColumns, ListItem, Origin};
 use crate::model::{BindingKind, SemanticModel};
+use crate::template::Part;
 
 /// How far names are followed to the frame they hold.
 const NAME_HOPS: u32 = crate::values::NAME_HOPS;
@@ -184,6 +186,19 @@ impl SemanticModel<'_> {
         if let Some(k) = strs(&c.arguments.args) {
             return Some(k);
         }
+        if let [arg] = &*c.arguments.args
+            && self.select_arity(arg) == Arity::One
+        {
+            return Some(Columns::Known(ColumnList::one()));
+        }
+        // Several references (or one attribute chain) spelled out on both sides:
+        // `select(self.user_col, self.item_col)` names the same columns wherever the
+        // same bindings reach the same references.
+        if c.arguments.args.len() > 1
+            || plain_path(&c.arguments.args[0]).is_some_and(|(_, p)| p.last() != Some(&"columns"))
+        {
+            return self.spelled_columns(&c.arguments.args);
+        }
         let [arg] = &*c.arguments.args else {
             return None;
         };
@@ -209,6 +224,138 @@ impl SemanticModel<'_> {
             _ => None,
         }
     }
+
+    /// How many columns the `select` argument `arg` makes. Text built from string
+    /// literals on every path is one column unless a written part holds a `*` (`"*"`,
+    /// a struct star `"addr.*"`: many). A Certain Column is one column unless it is a
+    /// star reference (`F.col("addr.*")`), a generator (its catalogue width:
+    /// `json_tuple` one per field argument, `posexplode` two or more, `explode` /
+    /// `inline` unknown) or an alias with two or more names. Anything else (a list, a
+    /// parameter, a starred argument) is unknown.
+    pub fn select_arity(&self, arg: &Expr) -> Arity {
+        if arg.is_starred_expr() {
+            return Arity::Unknown;
+        }
+        let ty = self.ty_of(arg);
+        if ty.is_column() && ty.is_certain() {
+            return self.column_arity(arg);
+        }
+        let r = self.template(arg);
+        if r.paths.is_empty() || !r.paths.iter().all(|t| t.literal) {
+            return Arity::Unknown;
+        }
+        if r.paths.iter().any(|t| has_star(&t.parts)) {
+            Arity::Many
+        } else {
+            Arity::One
+        }
+    }
+
+    /// [`Self::select_arity`] of a Certain Column expression.
+    fn column_arity(&self, e: &Expr) -> Arity {
+        let Expr::Call(c) = e else {
+            return Arity::One;
+        };
+        let args = &c.arguments.args;
+        if let Expr::Attribute(a) = &*c.func
+            && self.ty_of(&a.value).is_column()
+        {
+            return match a.attr.as_str() {
+                "alias" | "name" if args.iter().any(Expr::is_starred_expr) => Arity::Unknown,
+                "alias" | "name" => match args.len() {
+                    0 => Arity::Unknown,
+                    1 => Arity::One,
+                    _ => Arity::Many,
+                },
+                "cast" | "astype" => self.column_arity(&a.value),
+                _ => Arity::One,
+            };
+        }
+        let Some(name) = self
+            .qualified_name(&c.func)
+            .and_then(|q| q.strip_prefix("pyspark.sql.functions.").map(str::to_string))
+        else {
+            return Arity::One;
+        };
+        if name == "col" || name == "column" {
+            let Some(text) = crate::infer::call_arg(c, 0, "col") else {
+                return Arity::One;
+            };
+            return if self.template(text).paths.iter().any(|t| has_star(&t.parts)) {
+                Arity::Many
+            } else {
+                Arity::One
+            };
+        }
+        let FnKind::Generator(g) = aggregates::kind(&name) else {
+            return Arity::One;
+        };
+        if args.iter().any(Expr::is_starred_expr) || !c.arguments.keywords.is_empty() {
+            return Arity::Unknown;
+        }
+        let first = args.first().and_then(|x| self.int_value(x));
+        match g.columns(args.len(), first) {
+            Some(1) => Arity::One,
+            Some(_) => Arity::Many,
+            None if g.at_least() >= 2 => Arity::Many,
+            None => Arity::Unknown,
+        }
+    }
+
+    /// The integer `e` holds, also through `F.lit(<int>)`.
+    fn int_value(&self, e: &Expr) -> Option<i64> {
+        let e = match e {
+            Expr::Call(c)
+                if self.qualified_name(&c.func).as_deref() == Some("pyspark.sql.functions.lit") =>
+            {
+                crate::infer::call_arg(c, 0, "col")?
+            }
+            e => e,
+        };
+        self.constant(e)?.as_int()?.try_into().ok()
+    }
+
+    /// The columns of a `select` whose arguments are string literals and references
+    /// (names, attribute chains with no calls) whose first name some binding reaches,
+    /// at least one of them a reference: the list as written ([`ColumnList::spelled`]).
+    fn spelled_columns(&self, args: &[Expr]) -> Option<Columns> {
+        let mut items = Vec::with_capacity(args.len());
+        let mut refs = false;
+        for a in args {
+            let item = match a {
+                Expr::StringLiteral(s) => ListItem::Literal(s.value.to_str()),
+                Expr::Name(n) => {
+                    refs = true;
+                    ListItem::Ref {
+                        path: vec![n.id.as_str()],
+                        bindings: self.binding_ranges(n),
+                    }
+                }
+                _ => {
+                    let (root, path) = plain_path(a)?;
+                    refs = true;
+                    ListItem::Ref {
+                        path,
+                        bindings: self.binding_ranges(root),
+                    }
+                }
+            };
+            if let ListItem::Ref { bindings, .. } = &item
+                && bindings.is_empty()
+            {
+                return None;
+            }
+            items.push(item);
+        }
+        refs.then(|| Columns::Known(ColumnList::spelled(items)))
+    }
+}
+
+/// A written part of the text holds a `*` (a star or a struct star).
+fn has_star(parts: &[Part]) -> bool {
+    parts
+        .iter()
+        .any(|p| matches!(p, Part::Text(s) if s.contains('*')))
 }
 
 /// Every name read in `e`.
@@ -312,11 +459,21 @@ a.drop("t").union(a.drop("t").withColumn("t", F.lit(0)))
 a.toDF("p", "q").union(a.limit(2).toDF("p", "q"))
 a.withColumnRenamed("x", "y").union(a.withColumnRenamed(existing="x", new="y"))
 a.withColumnRenamed("x", "y").union(a.withColumnRenamed("y", "x"))
+a.select(k, "x").union(b.select(k, "x"))
+a.select("x", k).union(b.select(k, "x"))
+a.select(spark.conf, k).union(b.select(spark.conf, k))
+a.select(k, "x").union(b.select("z", "x"))
+a.select(k, undefined_name).union(b.select(k, undefined_name))
+a.select(F.col("x")).union(b.select(k))
+a.select("x").union(b.select(F.explode(F.array("p")).alias("y")).distinct())
+a.select("*").union(b.select("x"))
+a.select(cols).union(b.select(k))
+a.select(undefined_name).union(b.select("x"))
 "#;
         let want = [
             true, true, true, true, false, true, true, false, true, false, true, false, false,
             true, false, false, true, false, false, true, true, false, false, false, true, false,
-            true, true, false,
+            true, true, false, true, false, true, false, false, true, true, false, false, false,
         ];
         let m = ruff_python_parser::parse_module(src)
             .expect("valid test source")
@@ -357,5 +514,62 @@ a.withColumnRenamed("x", "y").union(a.withColumnRenamed("y", "x"))
                 .frame_columns(sc.receiver)
                 .agrees(model.frame_columns(other))
         );
+    }
+
+    /// How many columns each `select` argument makes.
+    #[test]
+    fn select_arity() {
+        use crate::facts::Arity::{self, *};
+        let cases: &[(&str, Arity)] = &[
+            (r#""id""#, One),
+            (r#"F.col("id")"#, One),
+            (r#"F.col("id").alias("x")"#, One),
+            (r#"F.col("id").cast("string")"#, One),
+            (r#"F.upper(F.col("id"))"#, One),
+            (r#"F.explode("xs").alias("x")"#, One),
+            (r#"F.json_tuple("js", "a")"#, One),
+            (r#"F.stack(2, "a", "b")"#, One),
+            (r#"F.col(p)"#, One),
+            (r#""*""#, Many),
+            (r#""addr.*""#, Many),
+            (r#"F.col("addr.*")"#, Many),
+            (r#"F.col(star)"#, Many),
+            (r#"F.col(f"{p}.*")"#, Many),
+            (r#"F.json_tuple("js", "a", "b")"#, Many),
+            (r#"F.posexplode("xs")"#, Many),
+            (r#"F.posexplode_outer("xs").alias("p", "v")"#, Many),
+            (r#"F.explode("m").alias("k", "v")"#, Many),
+            (r#"F.stack(F.lit(1), "a", "b")"#, Many),
+            (r#"F.explode("xs")"#, Unknown),
+            (r#"F.inline("pairs")"#, Unknown),
+            (r#"F.stack(n, "a", "b")"#, Unknown),
+            (r#"F.json_tuple("js", *fields)"#, Unknown),
+            (r#"F.col("x").alias(*names)"#, Unknown),
+            (r#"cols"#, Unknown),
+            (r#"p"#, Unknown),
+        ];
+        let mut src = String::from(
+            "from pyspark.sql import functions as F\n\
+             def f(p, n, fields, names):\n    \
+             star = \"a.*\"\n    cols = [\"x\", \"y\"]\n",
+        );
+        for (e, _) in cases {
+            src.push_str(&format!("    ({e})\n"));
+        }
+        let m = ruff_python_parser::parse_module(&src)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &m,
+            TextSize::of(src.as_str()),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let body = &m.body[1].as_function_def_stmt().expect("def f").body[2..];
+        assert_eq!(body.len(), cases.len());
+        for (s, (text, want)) in body.iter().zip(cases) {
+            let e = &*s.as_expr_stmt().expect("expression").value;
+            assert_eq!(model.select_arity(e), *want, "{text}");
+        }
     }
 }

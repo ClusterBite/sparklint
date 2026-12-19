@@ -5,8 +5,10 @@
 //! arguments are its keys), combines its DataFrame argument into the result, runs
 //! opaque Python, caches or checkpoints, has an effect even when its result is
 //! discarded (a temp view, printed output), is a narrow per-partition step, which rows
-//! it keeps (the oracle's [`crate::Step`] classification), which columns it keeps, and
-//! whether a filter on other columns commutes with it. Rules, the oracle and the
+//! it keeps (the oracle's [`crate::Step`] classification), which columns it keeps,
+//! whether a filter on other columns commutes with it (the results are the same on
+//! either side) and whether the step stops the optimizer pushing a filter through it
+//! ([`Transform::stops_pushdown`]: every cache and checkpoint). Rules, the oracle and the
 //! project-level analysis ask the row; they never keep their own method lists. A new transformation is
 //! one row here plus a [`tests`] case.
 //!
@@ -15,6 +17,13 @@
 //! [`SemanticModel::window_keys`]), a checkpoint's `eager=` ([`checkpoint_runs_now`]) and
 //! the join type / `allowMissingColumns=` that decide whether the columns are kept
 //! ([`Cols`]).
+//!
+//! "Is this step a cache?" is one answer read from the rows' `cache` field:
+//! [`SemanticModel::cache_site`] (call, receiver, [`CacheKind`]: memory cache/persist
+//! or checkpoint {local, eager}) and [`SemanticModel::cache_bindings`] (the bindings
+//! holding one). Readers filter by kind and receiver type; they keep no method lists.
+//! Next to them, [`SemanticModel::cache_clears`] lists the calls that drop every
+//! cached frame of the session (`clearCache()`, `spark.sql("CLEAR CACHE")`).
 //!
 //! "Is the plan behind this frame expensive?" is one answer: [`call_cost`] says what
 //! one step of a chain adds (an expensive row, expensive SQL, a costly read, a Python
@@ -34,6 +43,7 @@ use crate::spark_call::SparkCall;
 use crate::types::Ty;
 use crate::udf_refs::UdfRefs;
 use crate::values::Hops;
+use ruff_text_size::{Ranged, TextRange};
 
 /// How a shuffle distributes the rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -214,7 +224,10 @@ pub(crate) enum NameArgs {
     All,
 }
 
-/// Whether a filter on columns the step does not create commutes with it.
+/// Whether a filter on columns the step does not create commutes with it: the
+/// results are the same with the filter on either side. Whether Spark's optimizer
+/// moves the filter through by itself is a separate answer
+/// ([`Transform::stops_pushdown`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Commutes {
     Never,
@@ -303,10 +316,17 @@ impl Transform {
         matches!(self.cols, Cols::Select | Cols::Named)
     }
 
-    /// Combines two frames by position: a union that keeps the receiver's columns
-    /// (`union`, `unionAll`; not `unionByName`).
+    /// Combines two frames by position: a union or a set operation that keeps the
+    /// receiver's columns (`union`, `unionAll`, `intersect`, `intersectAll`,
+    /// `subtract`, `exceptAll`; not `unionByName`).
     pub fn combines_by_position(&self) -> bool {
-        self.combine == Some(Combine::Union) && self.cols == Cols::Keep
+        matches!(self.combine, Some(Combine::Union | Combine::SetOp)) && self.cols == Cols::Keep
+    }
+
+    /// The by-name method that replaces this positional combine: `unionByName` for a
+    /// union; `None` for a set operation (Spark has no by-name variant).
+    pub fn by_name_method(&self) -> Option<&'static str> {
+        (self.combine == Some(Combine::Union) && self.cols == Cols::Keep).then_some("unionByName")
     }
 
     /// A projection-only step (or a per-partition sort) that does no work worth a
@@ -382,7 +402,15 @@ impl Transform {
         Some(h.finish())
     }
 
-    /// Whether a filter on other columns commutes with this call.
+    /// The step stops Spark's optimizer pushing a filter through it: every cache site
+    /// (`cache`, `persist`, `checkpoint`, `localCheckpoint`) stores the rows it is
+    /// given, so a filter written after it runs over all of them on each read.
+    pub fn stops_pushdown(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    /// Whether a filter on other columns commutes with this call (same results
+    /// either side; see [`Transform::stops_pushdown`] for whether Spark moves it).
     pub fn commutes_with_filter(&self, call: &ast::ExprCall) -> bool {
         match self.commutes {
             Commutes::Never => false,
@@ -609,11 +637,13 @@ pub const ROWS: &[Transform] = &[
     t(DF, "checkpoint")
         .cache(Cache::Checkpoint { local: false })
         .keep()
-        .keeps_count(),
+        .keeps_count()
+        .commutes(Always),
     t(DF, "localCheckpoint")
         .cache(Cache::Checkpoint { local: true })
         .keep()
-        .keeps_count(),
+        .keeps_count()
+        .commutes(Always),
     t(DF, "unpersist")
         .effect(Effect::Unpersist)
         .keep()
@@ -1068,14 +1098,183 @@ impl<'a> SemanticModel<'a> {
 /// now. `eager=False` (keyword or first argument, a literal) only marks the frame it
 /// returns. `None` for any other call.
 pub fn checkpoint_runs_now(sc: &SparkCall) -> Option<bool> {
-    let r = of_call(sc)?;
-    let Some(Cache::Checkpoint { .. }) = r.cache else {
+    match cache_kind(sc)? {
+        CacheKind::Checkpoint { eager, .. } => Some(eager),
+        CacheKind::Memory => None,
+    }
+}
+
+// ------------------------------------------------------------------ cache sites
+
+/// What a cache site keeps and when ([`cache_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CacheKind {
+    /// `cache()` / `persist()`: executor memory / disk, lazily.
+    Memory,
+    /// `checkpoint()` (`local: false`, reliable storage) / `localCheckpoint()`
+    /// (`local: true`); `eager` unless `eager=False` (keyword or first argument, a
+    /// literal).
+    Checkpoint { local: bool, eager: bool },
+}
+
+/// A step that caches or checkpoints its receiver ([`SemanticModel::cache_site`]).
+/// `unpersist()` releases a cache and is no site.
+#[derive(Debug, Clone)]
+pub struct CacheSite<'e> {
+    /// The call (`df.cache()`); its receiver is the cached frame.
+    pub call: SparkCall<'e>,
+    pub kind: CacheKind,
+}
+
+impl<'e> CacheSite<'e> {
+    /// The cached frame (`df` in `df.cache()`).
+    pub fn receiver(&self) -> &'e Expr {
+        self.call.receiver
+    }
+
+    /// A DataFrame `cache()` / `persist()` (not an RDD's, not a checkpoint).
+    pub fn frame_memory(&self) -> bool {
+        self.call.is_dataframe() && self.kind == CacheKind::Memory
+    }
+}
+
+/// A binding whose value is a cache site ([`SemanticModel::cache_bindings`]):
+/// `x = df.cache()`, `x: T = ..`, `(x := ..)`, or a bare `df.cache()` statement
+/// (a [`crate::BindingKind::CacheMarker`] of `df`).
+#[derive(Debug, Clone)]
+pub struct CacheBinding<'e> {
+    pub id: crate::BindingId,
+    pub site: CacheSite<'e>,
+}
+
+/// The cache kind of a typed Spark call, read from its row's `cache` field.
+pub fn cache_kind(sc: &SparkCall) -> Option<CacheKind> {
+    Some(match of_call(sc)?.cache? {
+        Cache::Memory => CacheKind::Memory,
+        Cache::Checkpoint { local } => CacheKind::Checkpoint {
+            local,
+            eager: !sc
+                .arg(0, "eager")
+                .is_some_and(|a| matches!(a, Expr::BooleanLiteral(b) if !b.value)),
+        },
+    })
+}
+
+/// Some row of this method name caches or checkpoints (checked before the receiver
+/// is typed).
+fn cache_method(method: &str) -> bool {
+    ROWS.iter().any(|r| r.method == method && r.cache.is_some())
+}
+
+/// Some row of this method name releases a cache (`unpersist`; checked before the
+/// receiver is typed).
+pub(crate) fn releases_cache(method: &str) -> bool {
+    ROWS.iter()
+        .any(|r| r.method == method && r.effect == Some(Effect::Unpersist))
+}
+
+impl<'a> SemanticModel<'a> {
+    /// `e` as a step that caches or checkpoints its receiver: `df.cache()`,
+    /// `df.persist(..)`, `df.checkpoint(..)`, `df.localCheckpoint(..)`, RDD
+    /// `cache()` / `persist(..)`. The one answer to "is this a cache step"; readers
+    /// filter by [`CacheSite::kind`] and receiver type.
+    pub fn cache_site<'e>(&self, e: &'e Expr) -> Option<CacheSite<'e>> {
+        let call = self.spark_call_where(e, cache_method)?;
+        let kind = cache_kind(&call)?;
+        Some(CacheSite { call, kind })
+    }
+
+    /// Every binding whose value is a cache site, in binding order: assignments,
+    /// annotated assignments, walruses and bare cache statements
+    /// ([`crate::BindingKind::CacheMarker`]).
+    pub fn cache_bindings(&self) -> Vec<CacheBinding<'a>> {
+        use crate::BindingKind as K;
+        self.bindings()
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                matches!(
+                    b.kind,
+                    K::Assign | K::AnnAssign | K::Walrus | K::CacheMarker
+                )
+            })
+            .filter_map(|(i, b)| {
+                Some(CacheBinding {
+                    id: i as crate::BindingId,
+                    site: self.cache_site(b.value?)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Every call in the module that drops every cached frame of the session, in
+    /// source order (computed once when the model is built).
+    pub fn cache_clears(&self) -> &[CacheClear] {
+        &self.cache_clears
+    }
+}
+
+/// How a [`CacheClear`] clears the session's caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheClearKind {
+    /// `spark.catalog.clearCache()` (or a session's / `SQLContext`'s `clearCache()`).
+    Call,
+    /// `spark.sql("CLEAR CACHE")` (statement verb `CLEAR`).
+    Sql,
+}
+
+/// A session-wide cache clear site ([`SemanticModel::cache_clears`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheClear {
+    /// The call's range.
+    pub range: TextRange,
+    pub kind: CacheClearKind,
+}
+
+/// `e` as a session-wide cache clear.
+fn cache_clear(model: &SemanticModel, e: &Expr) -> Option<CacheClear> {
+    let kind = if model
+        .spark_call_named(e, &["clearCache"])
+        .is_some_and(|sc| matches!(sc.class(), Ty::Catalog | Ty::SparkSession | Ty::SqlContext))
+    {
+        CacheClearKind::Call
+    } else if model
+        .spark_sql(e)
+        .is_some_and(|q| q.statement().verb == "CLEAR")
+    {
+        CacheClearKind::Sql
+    } else {
         return None;
     };
-    Some(
-        !sc.arg(0, "eager")
-            .is_some_and(|a| matches!(a, Expr::BooleanLiteral(b) if !b.value)),
-    )
+    Some(CacheClear {
+        range: e.range(),
+        kind,
+    })
+}
+
+/// Every session-wide cache clear in `module`, in source order (the build fills
+/// [`SemanticModel::cache_clears`] with it).
+pub(crate) fn cache_clears(model: &SemanticModel, module: &ast::ModModule) -> Vec<CacheClear> {
+    struct V<'m, 'a> {
+        model: &'m SemanticModel<'a>,
+        out: Vec<CacheClear>,
+    }
+    impl<'b> Visitor<'b> for V<'_, '_> {
+        fn visit_expr(&mut self, e: &'b Expr) {
+            if let Some(c) = cache_clear(self.model, e) {
+                self.out.push(c);
+            }
+            visitor::walk_expr(self, e);
+        }
+    }
+    let mut v = V {
+        model,
+        out: Vec::new(),
+    };
+    for s in &module.body {
+        v.visit_stmt(s);
+    }
+    v.out
 }
 
 #[cfg(test)]
@@ -1274,8 +1473,8 @@ mod tests {
             (DF, "mapInArrow", "Pn"),
             (DF, "cache", "KmNmka"),
             (DF, "persist", "KmNmka"),
-            (DF, "checkpoint", "Kck"),
-            (DF, "localCheckpoint", "Klk"),
+            (DF, "checkpoint", "Kcka"),
+            (DF, "localCheckpoint", "Klka"),
             (DF, "unpersist", "Euk"),
             (DF, "createOrReplaceTempView", "Evn"),
             (DF, "createTempView", "Evn"),
@@ -1680,6 +1879,144 @@ df.repartition(n, 'k')
         // a partition count held in a constant is no key; an unknown name may be one
         assert_eq!(keys(calls[8]), Some(1));
         assert_eq!(keys(calls[9]), Some(2));
+    }
+
+    /// `cache_site` kinds and `cache_bindings` (which binding kinds hold one).
+    #[test]
+    fn cache_sites() {
+        use crate::{BindingKind, NoSummaries, SemanticOptions, build_model};
+        use ruff_text_size::TextSize;
+        let src = "\
+from pyspark.sql import SparkSession
+spark = SparkSession.builder.getOrCreate()
+df = spark.table('t')
+rdd = spark.sparkContext.textFile('/p')
+df.cache()
+df.persist()
+df.checkpoint()
+df.checkpoint(eager=False)
+df.localCheckpoint()
+df.localCheckpoint(False)
+rdd.cache()
+df.unpersist()
+df.filter('a')
+[1].count(1)
+a = df.cache()
+b: object = df.persist()
+(c := df.localCheckpoint())
+for d in [df.cache()]:
+    pass
+df.cache()
+";
+        let module = ruff_python_parser::parse_module(src)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &module,
+            TextSize::of(src),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let calls: Vec<&Expr> = module
+            .body
+            .iter()
+            .skip(4)
+            .take(10)
+            .filter_map(|s| s.as_expr_stmt().map(|e| &*e.value))
+            .collect();
+        let site = |e: &Expr| {
+            model
+                .cache_site(e)
+                .map(|s| (s.kind, s.frame_memory(), s.call.method.to_string()))
+        };
+        let ck = |local, eager| CacheKind::Checkpoint { local, eager };
+        let want = [
+            Some((CacheKind::Memory, true, "cache")),
+            Some((CacheKind::Memory, true, "persist")),
+            Some((ck(false, true), false, "checkpoint")),
+            Some((ck(false, false), false, "checkpoint")),
+            Some((ck(true, true), false, "localCheckpoint")),
+            Some((ck(true, false), false, "localCheckpoint")),
+            Some((CacheKind::Memory, false, "cache")),
+            None,
+            None,
+            None,
+        ];
+        for (e, w) in calls.iter().zip(want) {
+            assert_eq!(site(e), w.map(|(k, f, m)| (k, f, m.to_string())), "{e:?}");
+        }
+        let held: Vec<(String, BindingKind)> = model
+            .cache_bindings()
+            .iter()
+            .map(|cb| {
+                let b = model.binding(cb.id);
+                (b.name.clone(), b.kind)
+            })
+            .collect();
+        let names: Vec<(&str, BindingKind)> = held.iter().map(|(n, k)| (n.as_str(), *k)).collect();
+        assert_eq!(
+            names,
+            [
+                ("df", BindingKind::CacheMarker),
+                ("df", BindingKind::CacheMarker),
+                ("a", BindingKind::Assign),
+                ("b", BindingKind::AnnAssign),
+                ("c", BindingKind::Walrus),
+                ("df", BindingKind::CacheMarker),
+            ]
+        );
+    }
+
+    /// `cache_clears`: which calls clear every cached frame of the session.
+    #[test]
+    fn cache_clear_sites() {
+        use crate::{NoSummaries, SemanticOptions, build_model};
+        use ruff_text_size::TextSize;
+        let src = "\
+from pyspark.sql import SparkSession, SQLContext
+spark = SparkSession.builder.getOrCreate()
+sqlc = SQLContext(spark.sparkContext)
+df = spark.table('t')
+spark.catalog.clearCache()
+spark.sql('CLEAR CACHE')
+spark.sql(\"clear cache\")
+sqlc.clearCache()
+def f(s: SparkSession):
+    s.catalog.clearCache()
+x = [spark.sql('CLEAR CACHE')]
+spark.sql('CACHE TABLE t')
+spark.sql('UNCACHE TABLE t')
+spark.sql('SELECT 1')
+df.unpersist()
+spark.catalog.uncacheTable('t')
+other.clearCache()
+[1].clearCache()
+";
+        let module = ruff_python_parser::parse_module(src)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &module,
+            TextSize::of(src),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let got: Vec<(&str, CacheClearKind)> = model
+            .cache_clears()
+            .iter()
+            .map(|c| (&src[c.range], c.kind))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("spark.catalog.clearCache()", CacheClearKind::Call),
+                ("spark.sql('CLEAR CACHE')", CacheClearKind::Sql),
+                ("spark.sql(\"clear cache\")", CacheClearKind::Sql),
+                ("sqlc.clearCache()", CacheClearKind::Call),
+                ("s.catalog.clearCache()", CacheClearKind::Call),
+                ("spark.sql('CLEAR CACHE')", CacheClearKind::Sql),
+            ]
+        );
     }
 
     /// Window shapes → the window keys fact (`window_keys`) and the window row's

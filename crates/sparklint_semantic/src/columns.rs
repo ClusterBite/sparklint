@@ -240,6 +240,115 @@ pub fn all_columns(model: &SemanticModel, e: &Expr) -> bool {
     gens.len() == 1 && gens[0].ifs.is_empty() && frame_columns(&gens[0].iter)
 }
 
+/// One expression giving a column name ([`name_positions`]).
+#[derive(Debug, Clone, Copy)]
+pub struct NamePosition<'e> {
+    pub expr: &'e Expr,
+    /// A hole of SQL text (`F.expr(f"c{i} + 1")`): only part of a name, or of
+    /// several.
+    pub sql_hole: bool,
+}
+
+/// The expressions that give a column NAME inside the column expression `e`, as
+/// written: the argument of `F.col(x)` / `F.column(x)`, the key of `df[x]`, the holes
+/// of `F.expr` SQL text, and a Python value passed straight to a call (`F.sum(c)`,
+/// `F.coalesce(a, b)`). Not into lambdas or `F.lit(..)` values; `df.a` and string
+/// literals name a fixed column and are left out. Over-inclusive on purpose: a
+/// caller proving that no position names some column may withhold too often, never
+/// too rarely.
+pub fn name_positions<'a, 'e>(model: &SemanticModel<'a>, e: &'e Expr) -> Vec<NamePosition<'e>>
+where
+    'a: 'e,
+{
+    struct P<'m, 'a, 'e> {
+        model: &'m SemanticModel<'a>,
+        out: Vec<NamePosition<'e>>,
+    }
+    impl<'e, 'a: 'e> P<'_, 'a, 'e> {
+        fn push(&mut self, expr: &'e Expr) {
+            self.out.push(NamePosition {
+                expr,
+                sql_hole: false,
+            });
+        }
+        /// A Python value (not a Spark object, not a module / imported object).
+        fn python_value(&self, e: &Expr) -> bool {
+            !matches!(
+                e,
+                Expr::StringLiteral(_)
+                    | Expr::NumberLiteral(_)
+                    | Expr::BooleanLiteral(_)
+                    | Expr::NoneLiteral(_)
+                    | Expr::Lambda(_)
+            ) && !self.model.ty_of(e).ty.is_spark()
+                && !named_object(self.model, e)
+        }
+    }
+    impl<'e, 'a: 'e> Visitor<'e> for P<'_, 'a, 'e> {
+        fn visit_expr(&mut self, e: &'e Expr) {
+            let model = self.model;
+            match e {
+                Expr::Lambda(_) => return,
+                Expr::Call(c)
+                    if model.is_spark_function(&c.func, "lit")
+                        || model.is_spark_function(&c.func, "typedLit") =>
+                {
+                    return;
+                }
+                Expr::Call(c)
+                    if model.is_spark_function(&c.func, "col")
+                        || model.is_spark_function(&c.func, "column") =>
+                {
+                    if let Some(a) = call_arg(c, 0, "col") {
+                        self.push(a);
+                    }
+                    return;
+                }
+                Expr::Subscript(s) if model.ty_of(&s.value).is_dataframe() => {
+                    self.push(&s.slice);
+                    return;
+                }
+                Expr::Call(c) => {
+                    if let Some(site) = model
+                        .sql_sites(e)
+                        .into_iter()
+                        .find(|s| s.kind == SqlSiteKind::Expression)
+                    {
+                        self.out
+                            .extend(site.holes.into_iter().map(|expr| NamePosition {
+                                expr,
+                                sql_hole: true,
+                            }));
+                        return;
+                    }
+                    self.visit_expr(&c.func);
+                    let args = c.arguments.args.iter();
+                    for a in args.chain(c.arguments.keywords.iter().map(|k| &k.value)) {
+                        let a = match a {
+                            Expr::Starred(s) => &*s.value,
+                            a => a,
+                        };
+                        if self.python_value(a) {
+                            self.push(a);
+                        } else {
+                            self.visit_expr(a);
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            visitor::walk_expr(self, e);
+        }
+    }
+    let mut p = P {
+        model,
+        out: Vec::new(),
+    };
+    p.visit_expr(e);
+    p.out
+}
+
 /// `name` occurs as a plain name somewhere in `e` (not inside lambdas).
 pub fn mentions_name(e: &Expr, name: &str) -> bool {
     struct M<'n> {

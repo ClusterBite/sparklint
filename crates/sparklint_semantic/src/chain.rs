@@ -203,6 +203,45 @@ impl<'e> Tree<'e> {
             _ => false,
         }
     }
+
+    /// The tree as one straight run when it never branches (every crossed name has
+    /// exactly one followed binding, no if-expression arms): its steps (closest
+    /// first), where it stops ([`Tree::stop`] of the last run) and the bindings
+    /// crossed on the way (in order).
+    pub fn straight(&self) -> Option<Straight<'e>> {
+        let mut steps = self.steps.clone();
+        let mut crossed = Vec::new();
+        let mut t = self;
+        loop {
+            match &t.end {
+                End::Root(e) | End::Unknown(e) => {
+                    return Some(Straight {
+                        steps,
+                        stop: e,
+                        crossed,
+                    });
+                }
+                End::Names(_, bs) => {
+                    let [(b, next)] = &bs[..] else { return None };
+                    crossed.push(*b);
+                    steps.extend(next.steps.iter().copied());
+                    t = next;
+                }
+                End::Arms(_) => return None,
+            }
+        }
+    }
+}
+
+/// A [`Tree`] without branches ([`Tree::straight`]).
+#[derive(Debug, Clone)]
+pub struct Straight<'e> {
+    /// Every step, closest first.
+    pub steps: Vec<&'e Expr>,
+    /// The root, or the name that could not be followed.
+    pub stop: &'e Expr,
+    /// The bindings crossed, closest first.
+    pub crossed: Vec<BindingId>,
 }
 
 /// How many leading steps every path shares by `key` (from the start).

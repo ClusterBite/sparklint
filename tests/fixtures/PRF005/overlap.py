@@ -6,3 +6,4 @@ from pyspark.sql import functions as F
 
 # running collect_list over an unpartitioned window: PRF031 reports it
 c = F.collect_list("v").over(Window.orderBy("ts"))  # expect: PRF005
+d = F.expr("collect_list(v) OVER (ORDER BY ts)")  # expect: PRF005

@@ -738,29 +738,143 @@ impl SqlText {
             })
     }
 
-    /// Running array aggregates, in text order: `collect_list(..)` / `collect_set(..)` /
-    /// `array_agg(..)` (an optional `FILTER (WHERE ..)` between) `OVER (..)` with an
-    /// inline window that has `ORDER BY` / `SORT BY` and either no frame (the default
-    /// `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`) or a frame from `UNBOUNDED
-    /// PRECEDING` (or at least [`RUNNING_FRAME_OFFSET`] rows back) to a finite end.
-    /// Named windows (`OVER w`) and frames whose bounds are not plain (`INTERVAL ..`)
-    /// are not followed.
-    pub fn running_collects(&self) -> Vec<RunningCollect> {
+    /// Every window function use of the text (`f(..) [FILTER (..)] OVER (..)` and
+    /// `f(..) OVER w`), in text order: the windowed function, its partition keys, its
+    /// frame and whether its query block groups. The one reading of SQL windows:
+    /// global windows (PRF005), running array aggregates (PRF031) and the window part
+    /// of [`Self::is_expensive`] are queries over it.
+    ///
+    /// - keys: no `PARTITION BY` / `DISTRIBUTE BY` / `CLUSTER BY`, or only literal keys
+    ///   (`PARTITION BY 1`), = [`SqlWindowKeys::Global`] (Spark moves every row of the
+    ///   window's input into one partition); an unclosed specification or a window
+    ///   name without a definition = [`SqlWindowKeys::Unknown`].
+    /// - window names (`OVER w`, `OVER (w)`) are read from the `WINDOW w AS (..)`
+    ///   clause of the query block holding the window (`WINDOW w2 AS w1` followed).
+    /// - frame: see [`WindowFrame`]; a frame whose bounds are not plain (`INTERVAL ..`)
+    ///   is [`WindowFrame::Unknown`].
+    pub fn windows(&self) -> Vec<SqlWindow> {
         let c = self.clauses();
-        c.windows
+        let func = |f: Option<usize>| f.and_then(|i| self.word_at(i)).map(str::to_ascii_lowercase);
+        let mut out: Vec<(usize, SqlWindow)> = Vec::new();
+        for w in &c.windows {
+            let Some(over) = w.over else { continue };
+            // `OVER (w)` names a window like `OVER w`.
+            let name = self.window_ref(w);
+            let (keys, frame) = match name {
+                Some(n) => self.named_shape(over, n),
+                None => self.window_shape(w),
+            };
+            out.push((
+                over,
+                SqlWindow {
+                    func: func(w.func),
+                    name: name.map(str::to_ascii_lowercase),
+                    keys,
+                    frame,
+                    grouped: self.grouped_at(over),
+                },
+            ));
+        }
+        for n in &c.named {
+            let name = self.word_at(n.over + 1);
+            let (keys, frame) = name
+                .map_or((SqlWindowKeys::Unknown, WindowFrame::Unknown), |name| {
+                    self.named_shape(n.over, name)
+                });
+            out.push((
+                n.over,
+                SqlWindow {
+                    func: func(n.func),
+                    name: name.map(str::to_ascii_lowercase),
+                    keys,
+                    frame,
+                    grouped: self.grouped_at(n.over),
+                },
+            ));
+        }
+        out.sort_by_key(|(i, _)| *i);
+        out.into_iter().map(|(_, w)| w).collect()
+    }
+
+    /// Partition keys and frame of the specification `w`. Literal partition keys
+    /// (`PARTITION BY 1`) put every row in one group: global.
+    fn window_shape(&self, w: &Window) -> (SqlWindowKeys, WindowFrame) {
+        if self.clauses().groups[w.group].close.is_none() {
+            return (SqlWindowKeys::Unknown, WindowFrame::Unknown);
+        }
+        let keys = match &w.partition {
+            None => SqlWindowKeys::Global,
+            Some(_) if w.constant_keys => SqlWindowKeys::Global,
+            Some(_) => SqlWindowKeys::Keys,
+        };
+        (keys, self.frame_of(w))
+    }
+
+    /// The window name a specification consists of (`(w)` in `OVER (w)` or in
+    /// `WINDOW w2 AS (w)`), upper-cased.
+    fn window_ref(&self, w: &Window) -> Option<&str> {
+        let g = &self.clauses().groups[w.group];
+        let inner = g.inner(self.toks.len());
+        (g.close.is_some() && inner.len() == 1 && w.partition.is_none() && w.order.is_none())
+            .then(|| self.word_at(inner.start))
+            .flatten()
+    }
+
+    /// Keys and frame of the window named `name` (upper-cased) at token `at`: its
+    /// definition in the `WINDOW` clause of the innermost query block holding `at`,
+    /// following `WINDOW w2 AS w1` / `AS (w1)` references. Unknown when not found.
+    fn named_shape(&self, at: usize, name: &str) -> (SqlWindowKeys, WindowFrame) {
+        let unknown = (SqlWindowKeys::Unknown, WindowFrame::Unknown);
+        let c = self.clauses();
+        let Some(clause) = c
+            .queries
             .iter()
-            .filter(|w| w.over.is_some() && c.groups[w.group].close.is_some())
-            .filter_map(|w| {
-                let name = self.word_at(w.func?)?;
-                if !crate::aggregates::collects(name) {
-                    return None;
+            .filter(|q| q.tokens.contains(&at))
+            .min_by_key(|q| q.tokens.len())
+            .and_then(|q| q.clause(ClauseKind::Window))
+        else {
+            return unknown;
+        };
+        let mut name = name.to_string();
+        // A chain of references is at most as long as the clause's definitions.
+        for _ in 0..=clause.items.len() {
+            // `name AS (..)` or `name AS other`
+            let Some(item) = clause.items.iter().find(|r| {
+                r.len() >= 3
+                    && self.word_at(r.start) == Some(name.as_str())
+                    && self.word_at(r.start + 1) == Some("AS")
+            }) else {
+                return unknown;
+            };
+            let at = item.start + 2;
+            if let Some(w) = c
+                .windows
+                .iter()
+                .find(|w| w.over.is_none() && c.groups[w.group].open == at)
+            {
+                match self.window_ref(w) {
+                    Some(next) => name = next.to_string(),
+                    None => return self.window_shape(w),
                 }
-                Some(RunningCollect {
-                    name: name.to_ascii_lowercase(),
-                    partitioned: self.running_window(w)?,
-                })
-            })
-            .collect()
+            } else if item.len() == 3
+                && let Some(next) = self.word_at(at)
+            {
+                name = next.to_string();
+            } else {
+                return unknown;
+            }
+        }
+        unknown
+    }
+
+    /// Whether the innermost query block holding token `i` has `GROUP BY`.
+    fn grouped_at(&self, i: usize) -> bool {
+        self.clauses()
+            .queries
+            .iter()
+            .filter(|q| q.tokens.contains(&i))
+            .min_by_key(|q| q.tokens.len())
+            .is_some_and(|q| q.clause(ClauseKind::GroupBy).is_some())
     }
 
     /// Comparisons with a `NULL` literal, in text order: `a = NULL`, `a == NULL`,
@@ -847,13 +961,13 @@ impl SqlText {
         }
     }
 
-    /// `Some(partitioned)` when window `w` is ordered with a running frame (see
-    /// [`Self::running_collects`]).
-    fn running_window(&self, w: &Window) -> Option<bool> {
-        w.order.as_ref()?;
-        let partitioned = w.partition.is_some();
+    /// The frame of the (closed) specification `w`, see [`WindowFrame`].
+    fn frame_of(&self, w: &Window) -> WindowFrame {
+        if w.order.is_none() {
+            return WindowFrame::Unordered;
+        }
         let Some(f) = w.frame else {
-            return Some(partitioned);
+            return WindowFrame::Running;
         };
         let end = self.clauses().groups[w.group].inner(self.toks.len()).end;
         // Words and numbers from the frame keyword on (`ROWS BETWEEN 5 PRECEDING ..`).
@@ -862,17 +976,23 @@ impl SqlText {
             .filter(|t| matches!(t.kind, Kind::Word | Kind::Number))
             .map(|t| self.upper(t))
             .collect();
-        let (start, end) = if words.get(1) == Some(&"BETWEEN") {
-            let (start, used) = frame_bound_at(&words, 2)?;
-            if words.get(2 + used) != Some(&"AND") {
-                return None;
-            }
-            (start, frame_bound_at(&words, 3 + used)?.0)
+        let bounds = if words.get(1) == Some(&"BETWEEN") {
+            frame_bound_at(&words, 2).and_then(|(start, used)| {
+                (words.get(2 + used) == Some(&"AND"))
+                    .then(|| frame_bound_at(&words, 3 + used))
+                    .flatten()
+                    .map(|(end, _)| (start, end))
+            })
         } else {
             // `ROWS UNBOUNDED PRECEDING` = `.. BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`
-            (frame_bound_at(&words, 1)?.0, FrameBound::Finite)
+            frame_bound_at(&words, 1).map(|(start, _)| (start, FrameBound::Finite))
         };
-        (start == FrameBound::FromStart && end == FrameBound::Finite).then_some(partitioned)
+        match bounds {
+            None => WindowFrame::Unknown,
+            Some((FrameBound::FromStart, FrameBound::Finite)) => WindowFrame::Running,
+            Some((FrameBound::FromStart, FrameBound::ToEnd)) => WindowFrame::Whole,
+            Some(_) => WindowFrame::Bounded,
+        }
     }
 
     /// Whether the text starts with a call of `rand(`/`randn(`/`random(` (a sort key).
@@ -1019,9 +1139,8 @@ impl SqlText {
             let before = |k: usize| i.checked_sub(k).and_then(|j| self.word_at(j));
             !(before(1) == Some("IS") || before(1) == Some("NOT") && before(2) == Some("IS"))
         });
-        // `f(..) OVER (..)` or `OVER w`.
-        let window = !c.windows.is_empty()
-            || words("OVER").any(|i| self.toks.get(i + 1).is_some_and(|t| t.kind == Kind::Word));
+        // `f(..) OVER (..)` or `OVER w` (a `WINDOW w AS (..)` definition is a clause).
+        let window = !self.windows().is_empty();
         let clause = c.queries.iter().any(|q| {
             q.clauses.iter().any(|cl| {
                 matches!(
@@ -1046,8 +1165,45 @@ impl SqlText {
         let shape = match &p.kind {
             PredKind::Or(xs) => Shape::Or(all(xs)),
             PredKind::And(xs) => Shape::And(all(xs)),
-            PredKind::Not(x) => Shape::Not(Box::new(self.cond_node(x, at))),
-            PredKind::Atom(None) => Shape::SqlAtom,
+            PredKind::Not(x) => return condition::negate(at, true, self.cond_node(x, at)),
+            PredKind::Atom(None) => {
+                // `TRUE` / `FALSE` (in parentheses too): a literal.
+                let words: Vec<&str> = self.toks[p.range.clone()]
+                    .iter()
+                    .filter(|t| !self.is_punct(t, "(") && !self.is_punct(t, ")"))
+                    .map(|t| self.upper(t))
+                    .collect();
+                match words.as_slice() {
+                    ["TRUE"] => Shape::Literal(Some(true)),
+                    ["FALSE"] => Shape::Literal(Some(false)),
+                    _ => Shape::SqlAtom,
+                }
+            }
+            // Two literal sides compare nothing (`1 = 1`): Catalyst folds them to a
+            // constant; a NULL side stays a comparison.
+            PredKind::Atom(Some(c))
+                if c.left_literal && c.right_literal && !c.left_null && !c.right_null =>
+            {
+                let side = |r: &Range<usize>| -> Option<String> {
+                    let ts = &self.toks[r.clone()];
+                    (ts.iter().all(|t| t.kind != Kind::Str))
+                        .then(|| ts.iter().map(|t| self.upper(t)).collect())
+                };
+                let equal = match (side(&c.left), side(&c.right)) {
+                    (Some(l), Some(r)) if l == r => Some(true),
+                    _ => None,
+                };
+                Shape::Literal(match c.kind {
+                    clauses::CmpOp::Eq
+                    | clauses::CmpOp::NullSafeEq
+                    | clauses::CmpOp::Le
+                    | clauses::CmpOp::Ge => equal,
+                    clauses::CmpOp::Ne | clauses::CmpOp::Lt | clauses::CmpOp::Gt => {
+                        equal.map(|t| !t)
+                    }
+                    _ => None,
+                })
+            }
             PredKind::Atom(Some(c)) => {
                 let quoted = self.toks[p.range.clone()]
                     .iter()
@@ -1382,13 +1538,61 @@ pub struct NullComparison {
     pub negated: bool,
 }
 
-/// A running array aggregate found by [`SqlText::running_collects`].
+/// One window function use of a SQL text ([`SqlText::windows`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunningCollect {
-    /// Function name, lower-cased (`collect_list`).
-    pub name: String,
-    /// The window has `PARTITION BY` / `DISTRIBUTE BY`.
-    pub partitioned: bool,
+pub struct SqlWindow {
+    /// The windowed function's name, lower-cased (`row_number`), when read.
+    pub func: Option<String>,
+    /// The window name of `OVER w`, lower-cased.
+    pub name: Option<String>,
+    pub keys: SqlWindowKeys,
+    pub frame: WindowFrame,
+    /// The query block holding the window has `GROUP BY`: the window runs over the
+    /// grouped rows (`sum(count(*)) OVER ()` for a share of the total).
+    pub grouped: bool,
+}
+
+impl SqlWindow {
+    /// Every row of the window's input goes to one partition.
+    pub fn global(&self) -> bool {
+        self.keys == SqlWindowKeys::Global
+    }
+
+    /// The function name when this is a running array aggregate: `collect_list` /
+    /// `collect_set` / `array_agg` (the aggregates catalogue) over a
+    /// [`WindowFrame::Running`] frame, so every row gets its own, ever longer array.
+    pub fn running_collect(&self) -> Option<&str> {
+        let f = self.func.as_deref()?;
+        (self.frame == WindowFrame::Running && crate::aggregates::collects(f)).then_some(f)
+    }
+}
+
+/// How a SQL window is partitioned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlWindowKeys {
+    /// No partition keys: one partition for the whole input.
+    Global,
+    /// Partitioned by keys.
+    Keys,
+    /// Not read.
+    Unknown,
+}
+
+/// The frame of a SQL window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrame {
+    /// Ordered, from the partition start (`UNBOUNDED PRECEDING`, or at least
+    /// [`RUNNING_FRAME_OFFSET`] rows back) to a finite end; also the default frame of
+    /// an ordered window (`RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`).
+    Running,
+    /// Ordered, `UNBOUNDED PRECEDING` to `UNBOUNDED FOLLOWING`.
+    Whole,
+    /// Ordered, any other readable frame (`10 PRECEDING AND CURRENT ROW`).
+    Bounded,
+    /// No `ORDER BY` / `SORT BY`: the whole partition.
+    Unordered,
+    /// Not read (undefined window name, unclosed specification, `INTERVAL` bounds).
+    Unknown,
 }
 
 /// A window frame that reaches back at least this many rows from the current row
@@ -1910,11 +2114,50 @@ mod tests {
     }
 
     #[test]
+    fn global_windows() {
+        let g = |s: &str| q(s).windows().iter().any(|w| w.global() && !w.grouped);
+        assert!(g("row_number() OVER (ORDER BY ts)"));
+        assert!(g("sum(x) over () AS total"));
+        assert!(g("SELECT *, lag(x) OVER (ORDER BY ts) AS p FROM t"));
+        assert!(g(
+            "SELECT k, n FROM (SELECT k, rank() OVER (ORDER BY n) AS n FROM t) GROUP BY k, n"
+        ));
+        assert!(!g("row_number() OVER (PARTITION BY k ORDER BY ts)"));
+        assert!(!g(
+            "SELECT *, rank() OVER (DISTRIBUTE BY k SORT BY ts) AS r FROM t"
+        ));
+        assert!(!g(
+            "SELECT k, count(*) * 100.0 / sum(count(*)) OVER () AS pct FROM t GROUP BY k"
+        ));
+        // Named windows are read from the WINDOW clause.
+        assert!(g(
+            "SELECT *, rank() OVER w AS r FROM t WINDOW w AS (ORDER BY ts)"
+        ));
+        assert!(g("SELECT rank() OVER (w) FROM t WINDOW w AS (ORDER BY ts)"));
+        assert!(g(
+            "SELECT rank() OVER w2 FROM t WINDOW w1 AS (ORDER BY ts), w2 AS w1"
+        ));
+        assert!(!g(
+            "SELECT rank() OVER (w) FROM t WINDOW w AS (PARTITION BY k ORDER BY ts)"
+        ));
+        assert!(!g("SELECT rank() OVER w FROM t"));
+        assert!(!g("SELECT rank() OVER w2 FROM t WINDOW w1 AS w2, w2 AS w1"));
+        // Literal keys are one group.
+        assert!(g("row_number() OVER (PARTITION BY 1 ORDER BY ts)"));
+        assert!(g("rank() OVER (PARTITION BY 'x', NULL, -1 ORDER BY ts)"));
+        assert!(!g("rank() OVER (PARTITION BY 'x', k ORDER BY ts)"));
+        assert!(!g("rank() OVER (PARTITION BY k + 1 ORDER BY ts)"));
+        assert!(!g("sum(x) OVER (CLUSTER BY k)"));
+        assert!(!g("SELECT 'OVER (ORDER BY ts)' AS s FROM t"));
+        assert!(!g("SELECT k, sum(x) FROM t GROUP BY k ORDER BY k"));
+    }
+
+    #[test]
     fn running_collects() {
         let r = |s: &str| {
-            q(s).running_collects()
-                .into_iter()
-                .map(|c| (c.name, c.partitioned))
+            q(s).windows()
+                .iter()
+                .filter_map(|w| Some((w.running_collect()?.to_string(), !w.global())))
                 .collect::<Vec<_>>()
         };
         let one = |n: &str, p: bool| vec![(n.to_string(), p)];
@@ -1991,12 +2234,70 @@ mod tests {
         );
         assert_eq!(r("collect_list(v) over w"), none);
         assert_eq!(
+            r("select collect_list(v) over w from t window w as (partition by k order by ts)"),
+            one("collect_list", true)
+        );
+        assert_eq!(
+            r("select collect_list(v) over w from t window w as (partition by 1 order by ts)"),
+            one("collect_list", false)
+        );
+        assert_eq!(
             r("SELECT k, collect_list(v) FROM t GROUP BY k ORDER BY k"),
             none
         );
         assert_eq!(r("select 'collect_list(v) over (order by ts)' as s"), none);
         assert_eq!(r("my_collect_list(v) over (order by ts)"), none);
         assert_eq!(r("sum(v) over (partition by k order by ts)"), none);
+    }
+
+    #[test]
+    fn window_list() {
+        use super::{SqlWindowKeys as K, WindowFrame as F};
+        // (func, name, keys, frame, grouped) per window use
+        let w = |s: &str| {
+            q(s).windows()
+                .into_iter()
+                .map(|w| (w.func, w.name, w.keys, w.frame, w.grouped))
+                .collect::<Vec<_>>()
+        };
+        let s = |x: &str| Some(x.to_string());
+        assert_eq!(
+            w("SELECT rank() OVER (PARTITION BY k ORDER BY ts) r, sum(x) OVER () t FROM u"),
+            [
+                (s("rank"), None, K::Keys, F::Running, false),
+                (s("sum"), None, K::Global, F::Unordered, false),
+            ]
+        );
+        assert_eq!(
+            w(
+                "SELECT k, sum(count(*)) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t GROUP BY k"
+            ),
+            [(s("sum"), None, K::Global, F::Whole, true)]
+        );
+        assert_eq!(
+            w("lag(x) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW)"),
+            [(s("lag"), None, K::Keys, F::Bounded, false)]
+        );
+        assert_eq!(
+            w("lag(x) OVER (ORDER BY ts"),
+            [(s("lag"), None, K::Unknown, F::Unknown, false)]
+        );
+        assert_eq!(
+            w("SELECT rank() OVER w FROM t WINDOW w AS (PARTITION BY k ORDER BY ts)"),
+            [(s("rank"), s("w"), K::Keys, F::Running, false)]
+        );
+        assert_eq!(
+            w("SELECT rank() OVER w FROM t"),
+            [(s("rank"), s("w"), K::Unknown, F::Unknown, false)]
+        );
+        // The definition belongs to the window's own query block.
+        assert_eq!(
+            w(
+                "SELECT * FROM (SELECT rank() OVER w FROM t) WINDOW w AS (PARTITION BY k ORDER BY ts)"
+            ),
+            [(s("rank"), s("w"), K::Unknown, F::Unknown, false)]
+        );
+        assert!(w("SELECT over, window_start FROM t").is_empty());
     }
 
     #[test]

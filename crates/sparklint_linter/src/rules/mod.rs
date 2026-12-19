@@ -227,7 +227,6 @@ pub struct CountVar {
 #[derive(Debug, Default)]
 pub struct State {
     pub count_vars: FxHashMap<BindingId, CountVar>,
-    pub cache: FxHashMap<BindingId, lineage::CacheCandidate>,
     pub flow: flow::FlowState,
     /// How each site runs ([`exec_context`]), built on first use.
     pub exec: std::cell::OnceCell<exec_context::ExecIndex>,
@@ -235,8 +234,6 @@ pub struct State {
     pub prf001_loops: FxHashSet<TextRange>,
     pub prf002_loops: FxHashSet<TextRange>,
     pub prf012_seen: FxHashSet<TextRange>,
-    /// `spark.catalog.clearCache()` seen (PRF009).
-    pub clear_cache_seen: bool,
     /// PRF022: `SELECT *` results assigned to a binding, decided at the end.
     pub select_star: Vec<(BindingId, TextRange)>,
     /// Lower-cased names registered with `spark.udf.register` (UDF002).
@@ -251,15 +248,11 @@ pub struct State {
 /// Rules served by the shared def-use analyses (state built in [`init`], fed by
 /// every name load, read by the rules' finish hooks).
 const COUNT_VAR_RULES: &[&str] = &["ACT006", "ACT007"];
-const CACHE_RULES: &[&str] = &["PRF008", "PRF009"];
 const FLOW_RULES: &[&str] = &["PRF006", "PRF008", "PRF009", "PRF022"];
 
 pub(crate) fn init(ch: &mut Checker) {
     if ch.any_enabled(COUNT_VAR_RULES) {
         actions::init_count_vars(ch);
-    }
-    if ch.any_enabled(CACHE_RULES) {
-        lineage::init_cache_candidates(ch);
     }
     if ch.any_enabled(FLOW_RULES) {
         flow::init(ch);
@@ -281,9 +274,6 @@ pub(crate) fn on_expr(ch: &mut Checker, expr: &Expr) {
     if let Expr::Name(n) = expr {
         if !ch.state.count_vars.is_empty() {
             actions::count_var_use(ch, n, expr);
-        }
-        if !ch.state.cache.is_empty() {
-            lineage::cache_use(ch, n);
         }
         if !ch.state.flow.tracked.is_empty() {
             flow::on_name(ch, n);

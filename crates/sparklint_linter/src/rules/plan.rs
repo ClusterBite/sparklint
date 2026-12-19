@@ -9,7 +9,6 @@ use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use sparklint_semantic::aggregates::{self, ColumnTree, Distinct, Generator};
-use sparklint_semantic::call_run::RunKind;
 use sparklint_semantic::chain::{Walk, agreed};
 use sparklint_semantic::columns::{self, ColumnRefs, column_args, mentions_name};
 use sparklint_semantic::handle::Kind;
@@ -22,7 +21,7 @@ use sparklint_semantic::{
 
 use super::Rule;
 use super::describe::short;
-use super::flow::{self, Sink};
+use super::flow::{self, EveryColumn};
 use super::helpers::*;
 use super::msg::Msg;
 use super::plan_facts::small_side;
@@ -94,9 +93,9 @@ const PRF032: Msg = Msg::new(
 const PRF012: Msg = Msg::new(
     "PRF012",
     "explode-first",
-    "explode() runs before a filter that does not use the exploded values — filter first.",
+    "explode() rows are cached before a filter that does not use the exploded values — filter first.",
 )
-.help("Move the filter below the explode: df.filter(cond).withColumn(\"x\", F.explode(...)).");
+.help("Spark moves such a filter below the explode by itself, but not past cache(), persist() or a checkpoint: they store every exploded row. Filter before the explode: df.filter(cond).withColumn(\"x\", F.explode(...)).cache().");
 const PRF015_LIST: Msg = Msg::new(
     "PRF015",
     "collect-list",
@@ -387,10 +386,16 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
         [] => return,
     };
     let mut later: Vec<(String, &Expr)> = Vec::new();
+    // Spark's optimizer pushes a deterministic filter below Generate itself; it cannot
+    // move it past a cache or checkpoint (the row's `stops_pushdown`). Only one in the
+    // filter's own expression (no name in between that other code could read) is
+    // reported.
+    let mut cached = false;
     for step in &path.steps[..usable] {
         let Some(sc) = ch.model.spark_call(step.expr) else {
             return;
         };
+        cached |= transform::of_call(&sc).is_some_and(|r| r.stops_pushdown()) && !step.crossed;
         match sc.method {
             "withColumn" => {
                 let name = sc
@@ -410,7 +415,7 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
             _ => return,
         }
     }
-    if paths.len() != 1 {
+    if paths.len() != 1 || !cached {
         return;
     }
     let Some(root) = path.root else { return };
@@ -1094,16 +1099,11 @@ pub fn sql_select_star(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     if ch.model.ty_of(expr).size().fits_driver() {
         return; // `SELECT * FROM t LIMIT 10`: a few rows, the column count hardly matters
     }
-    match flow::classify_current(ch) {
-        Sink::Action {
-            kind: RunKind::Write | RunKind::DriverPull,
-            projected: false,
-            few_rows: false,
-            ..
-        } => report_select_star(ch, method_range(expr)),
-        Sink::Cache { .. } => report_select_star(ch, method_range(expr)),
-        Sink::Derived(b) => ch.state.select_star.push((b, method_range(expr))),
-        _ => {}
+    let range = method_range(expr);
+    match flow::classify_current(ch).every_column() {
+        EveryColumn::Read => report_select_star(ch, range),
+        EveryColumn::Via(b) => ch.state.select_star.push((b, range)),
+        EveryColumn::No => {}
     }
 }
 
@@ -1111,37 +1111,18 @@ fn report_select_star(ch: &mut Checker, range: TextRange) {
     ch.report(msg!(PRF022, range).with_severity(Severity::Info));
 }
 
+/// Every column of `b` reaches a sink that reads them all, through unprojected
+/// derived bindings.
 fn reaches_sink(ch: &Checker, b: BindingId, seen: &mut FxHashSet<BindingId>) -> bool {
     if !seen.insert(b) {
         return false;
     }
-    for u in ch.state.flow.uses.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
-        match &u.sink {
-            Sink::Action {
-                kind: RunKind::Write | RunKind::DriverPull,
-                projected: false,
-                few_rows: false,
-                ..
-            } => return true,
-            Sink::Cache { .. } => return true,
-            Sink::Derived(d) => {
-                // Only pass-through derivations keep `*`: a later select() prunes.
-                let pruned = ch
-                    .model
-                    .binding(*d)
-                    .value
-                    .and_then(method_call)
-                    .is_some_and(|(_, _, m)| {
-                        transform::frame_row(m).is_some_and(|r| r.prunes_columns())
-                    });
-                if !pruned && reaches_sink(ch, *d, seen) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    let uses = ch.state.flow.uses.get(&b).map(Vec::as_slice).unwrap_or(&[]);
+    uses.iter().any(|u| match u.every_column() {
+        EveryColumn::Read => true,
+        EveryColumn::Via(d) => reaches_sink(ch, d, seen),
+        EveryColumn::No => false,
+    })
 }
 
 pub fn finish_select_star(ch: &mut Checker) {

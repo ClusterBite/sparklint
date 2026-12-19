@@ -69,6 +69,12 @@ impl RunKind {
         }
     }
 
+    /// A batch action on a frame that Spark rejects on a streaming frame: a job, a
+    /// driver pull or a `show()` (streaming frames run only through `writeStream`).
+    pub fn batch_only(self) -> bool {
+        matches!(self, RunKind::Job | RunKind::DriverPull | RunKind::Display)
+    }
+
     /// Runs a batch Spark job over the data: a job action, a driver pull, a write or a
     /// Delta table operation (not a display, a stream start or a checkpoint).
     pub fn runs_job(self) -> bool {
@@ -423,6 +429,18 @@ const DELTA_MERGE_STEPS: &[&str] = &[
 /// `DeltaTable.create(spark)` builder factories ending in `execute()`.
 const DELTA_CREATE: &[&str] = &["create", "createIfNotExists", "replace", "createOrReplace"];
 
+/// A batch action on a streaming frame (`stream.count()`, `.collect()`, `.toPandas()`,
+/// `.show()`): Spark rejects it at analysis ("Queries with streaming sources must be
+/// executed with writeStream.start()"), so it runs no job and pulls nothing. The one
+/// streaming policy: [`SemanticModel::call_run`] answers `None` for it and the rules
+/// that read a method name instead of `call_run` ask this. `display(stream)` (a
+/// function row) is a real streaming display and stays.
+pub fn rejected_on_stream(sc: &SparkCall) -> bool {
+    sc.class() == Ty::DataFrame
+        && sc.receiver_ty.facts.streaming
+        && run_of_ty(Ty::DataFrame, sc.method).is_some_and(|r| r.kind.batch_only())
+}
+
 /// A call expression classified by [`SemanticModel::call_run`].
 #[derive(Debug, Clone, Copy)]
 pub struct CallRun<'e> {
@@ -576,6 +594,9 @@ impl<'a> SemanticModel<'a> {
         let r = row_of(Recv::Ty(sc.class()), m)?;
         // `spark.sql("OPTIMIZE t").show()`: the statement's result is already computed.
         if r.run.kind == RunKind::Display && self.statement_result(recv) {
+            return None;
+        }
+        if rejected_on_stream(&sc) {
             return None;
         }
         Some(CallRun {

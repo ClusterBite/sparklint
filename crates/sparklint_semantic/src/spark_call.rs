@@ -25,6 +25,7 @@ use ruff_python_ast::{self as ast, Expr};
 use crate::constant::Const;
 use crate::infer::call_arg;
 use crate::model::SemanticModel;
+use crate::transform::{self, Transform};
 use crate::types::{Confidence, Ty, TypeInfo};
 
 /// A method call on a Spark value.
@@ -200,6 +201,175 @@ impl SemanticModel<'_> {
             method,
             receiver_ty,
         })
+    }
+}
+
+// ------------------------------------------------------------- combine sides
+
+/// One frame side of a combine step (`a.join(F.broadcast(small), "k")`).
+#[derive(Debug, Clone, Copy)]
+pub struct FrameSide<'e> {
+    /// The argument as written (`F.broadcast(small)`, the value of `other=small`).
+    pub arg: &'e Expr,
+    /// The frame under the syntax-only wrappers ([`SemanticModel::frame_wrapper`]):
+    /// `small`.
+    pub frame: &'e Expr,
+}
+
+/// A step that combines its receiver with other frames: a transformation row with a
+/// [`crate::transform::Combine`] (`join`, `union`, `unionByName`, `intersect`, RDD
+/// `union` / `zip` / `cogroup`, ...).
+///
+/// Two spellings: the method call `a.union(b)` and the unbound DataFrame method
+/// called with both frames, `DataFrame.union(a, b)` (also through a name holding it).
+/// For the unbound spelling `call.receiver` is the first argument (`self`),
+/// `call.method` the method's name, and `call`'s positional arguments start one later
+/// than the method's: read the other frames from `others`, not `call.arg`.
+#[derive(Debug, Clone)]
+pub struct CombineSides<'e> {
+    pub call: SparkCall<'e>,
+    pub row: &'static Transform,
+    /// The receiver side when it is written as the first argument
+    /// (`DataFrame.union(a, b)`: `a`); `None` for a method call.
+    pub unbound_self: Option<FrameSide<'e>>,
+    /// The other frames, in argument order: the first positional argument or
+    /// `other=`, plus every further positional argument for a row that takes more
+    /// frames (`rdd.groupWith(b, c)`). A starred argument hides the rest.
+    pub others: Vec<FrameSide<'e>>,
+}
+
+impl<'e> CombineSides<'e> {
+    /// The other frame of a two-frame step (`other`).
+    pub fn other(&self) -> Option<&FrameSide<'e>> {
+        self.others.first()
+    }
+
+    /// The side written exactly as `arg` (`arg` is one of the call's arguments): an
+    /// other frame, or the receiver of the unbound spelling.
+    pub fn side_at(&self, arg: ruff_text_size::TextRange) -> Option<&FrameSide<'e>> {
+        use ruff_text_size::Ranged;
+        self.unbound_self
+            .iter()
+            .chain(&self.others)
+            .find(|s| s.arg.range() == arg)
+    }
+}
+
+/// The row takes any number of further frames after `other` (`rdd.groupWith(b, *others)`).
+fn takes_more_frames(row: &Transform) -> bool {
+    row.recv == Ty::Rdd && row.method == "groupWith"
+}
+
+impl SemanticModel<'_> {
+    /// The frame sides of the combine step `e`: which arguments of the call are frames
+    /// the step combines with its receiver, by position or keyword (`other=`). `None`
+    /// when `e` is neither a method call whose (receiver type, method) row combines
+    /// frames nor the unbound spelling of a combining DataFrame method
+    /// (`DataFrame.union(a, b)`: the receiver is `self`, the first argument, a
+    /// DataFrame or of unknown type).
+    pub fn combine_sides<'e>(&self, e: &'e Expr) -> Option<CombineSides<'e>> {
+        let Expr::Call(c) = e else { return None };
+        if let Some(sides) = self.unbound_combine_sides(c) {
+            return Some(sides);
+        }
+        let (call, receiver, method) = attribute_call(e)?;
+        // The row first (by name): the receiver is typed only for candidate methods.
+        if !transform::ROWS
+            .iter()
+            .any(|r| r.method == method && r.combine.is_some())
+        {
+            return None;
+        }
+        let sc = self.resolve(call, receiver, method)?;
+        let row = transform::of_call(&sc).filter(|r| r.combine.is_some())?;
+        let mut others = Vec::new();
+        if let Some(a) = sc.arg(0, "other") {
+            others.push(self.frame_side(a));
+            if takes_more_frames(row) {
+                for a in sc.args().iter().skip(1) {
+                    if matches!(a, Expr::Starred(_)) {
+                        break;
+                    }
+                    others.push(self.frame_side(a));
+                }
+            }
+        }
+        Some(CombineSides {
+            call: sc,
+            row,
+            unbound_self: None,
+            others,
+        })
+    }
+
+    /// `DataFrame.union(a, b)`: a qualified `pyspark.sql.DataFrame` method that
+    /// combines frames, called with `self` as its first argument.
+    pub(crate) fn unbound_combine_sides<'e>(
+        &self,
+        call: &'e ast::ExprCall,
+    ) -> Option<CombineSides<'e>> {
+        // By name first when the method is spelled out: the qualified name is resolved
+        // only for candidate methods (a name holding the method is always resolved).
+        if let Expr::Attribute(a) = &*call.func
+            && !transform::ROWS
+                .iter()
+                .any(|r| r.method == a.attr.as_str() && r.combine.is_some())
+        {
+            return None;
+        }
+        let q = self.qualified_name(&call.func)?;
+        let row = transform::frame_row(q.strip_prefix("pyspark.sql.DataFrame.")?)
+            .filter(|r| r.combine.is_some())?;
+        let this = call_arg(call, 0, "self")?;
+        let ty = self.ty_of(this);
+        let receiver_ty = if ty.is_dataframe() {
+            ty
+        } else if ty.is_unknown() {
+            // The function is a DataFrame method: `self` is one.
+            TypeInfo::likely(Ty::DataFrame)
+        } else {
+            return None;
+        };
+        let others = call_arg(call, 1, "other")
+            .map(|a| self.frame_side(a))
+            .into_iter()
+            .collect();
+        Some(CombineSides {
+            call: SparkCall {
+                call,
+                receiver: this,
+                method: row.method,
+                receiver_ty,
+            },
+            row,
+            unbound_self: Some(self.frame_side(this)),
+            others,
+        })
+    }
+
+    fn frame_side<'e>(&self, arg: &'e Expr) -> FrameSide<'e> {
+        let mut frame = arg;
+        while let Some(inner) = self.frame_wrapper(frame) {
+            frame = inner;
+        }
+        FrameSide { arg, frame }
+    }
+
+    /// The frame inside a syntax-only wrapper that hands the same rows on:
+    /// `F.broadcast(df)` (any import spelling), `df.hint(..)`, `df.alias(..)` (the
+    /// receiver a DataFrame or of unknown type). `None` for anything else.
+    pub fn frame_wrapper<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        let Expr::Call(c) = e else { return None };
+        if let Expr::Attribute(a) = &*c.func
+            && matches!(a.attr.as_str(), "hint" | "alias")
+        {
+            let t = self.ty_of(&a.value);
+            return (t.is_dataframe() || t.is_unknown()).then_some(&*a.value);
+        }
+        if self.is_spark_function(&c.func, "broadcast") {
+            return call_arg(c, 0, "df");
+        }
+        None
     }
 }
 
@@ -583,5 +753,100 @@ mod tests {
     fn plain_function_calls_are_not_method_calls() {
         let src = format!("{PRELUDE}df = spark.table('t')\nlen(df.collect())\n");
         assert_eq!(resolve(&src, "len(df.collect())"), None);
+    }
+
+    /// `arg->frame` per side of the combine call written as `needle` (`None` = not a
+    /// combine step).
+    fn sides_of(src: &str, needle: &str) -> Option<Vec<String>> {
+        let m = parse(src);
+        let model = build_model(
+            &m,
+            TextSize::of(src),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let mut v = Calls {
+            src,
+            found: Vec::new(),
+        };
+        v.visit_body(&m.body);
+        let (_, e) = v
+            .found
+            .iter()
+            .find(|(s, _)| *s == needle)
+            .unwrap_or_else(|| panic!("no call `{needle}`"));
+        let text = |x: &Expr| src[usize::from(x.start())..usize::from(x.end())].to_string();
+        model.combine_sides(e).map(|s| {
+            let this = s
+                .unbound_self
+                .map(|f| format!("self {}->{}", text(f.arg), text(f.frame)));
+            this.into_iter()
+                .chain(
+                    s.others
+                        .iter()
+                        .map(|f| format!("{}->{}", text(f.arg), text(f.frame))),
+                )
+                .collect()
+        })
+    }
+
+    #[test]
+    fn combine_sides_table() {
+        let pre = format!(
+            "{PRELUDE}from pyspark.sql import functions as F\n\
+             from pyspark.sql.functions import broadcast\n\
+             import pyspark.sql.functions as fn\n\
+             a = spark.table('a')\nb = spark.table('b')\nr = spark.sparkContext.parallelize([1])\n\
+             u = DataFrame.union\n"
+        );
+        let cases: &[(&str, Option<&[&str]>)] = &[
+            ("a.join(b, 'k')", Some(&["b->b"])),
+            ("a.join(other=b, on='k')", Some(&["b->b"])),
+            ("a.join(on='k', other=b)", Some(&["b->b"])),
+            ("a.join(F.broadcast(b), 'k')", Some(&["F.broadcast(b)->b"])),
+            ("a.join(broadcast(b), 'k')", Some(&["broadcast(b)->b"])),
+            (
+                "a.join(fn.broadcast(df=b), 'k')",
+                Some(&["fn.broadcast(df=b)->b"]),
+            ),
+            (
+                "a.join(b.hint('broadcast'), 'k')",
+                Some(&["b.hint('broadcast')->b"]),
+            ),
+            (
+                "a.join(F.broadcast(b.alias('r')), 'k')",
+                Some(&["F.broadcast(b.alias('r'))->b"]),
+            ),
+            ("a.crossJoin(b)", Some(&["b->b"])),
+            ("a.union(b)", Some(&["b->b"])),
+            ("a.unionByName(b, True)", Some(&["b->b"])),
+            ("a.exceptAll(other=b)", Some(&["b->b"])),
+            ("a.join(*xs)", Some(&[])),
+            ("r.union(r)", Some(&["r->r"])),
+            ("r.groupWith(r, r)", Some(&["r->r", "r->r"])),
+            ("a.select('k')", None),
+            ("[1].join(b)", None),
+            // the unbound spelling: `self` is the receiver side
+            ("DataFrame.union(a, b)", Some(&["self a->a", "b->b"])),
+            (
+                "DataFrame.join(a, F.broadcast(b), 'k')",
+                Some(&["self a->a", "F.broadcast(b)->b"]),
+            ),
+            (
+                "DataFrame.unionByName(self=a, other=b)",
+                Some(&["self a->a", "b->b"]),
+            ),
+            ("DataFrame.intersect(x, b)", Some(&["self x->x", "b->b"])),
+            ("DataFrame.union(a)", Some(&["self a->a"])),
+            ("u(a, b)", Some(&["self a->a", "b->b"])),
+            ("DataFrame.union(r, a)", None),
+            ("DataFrame.select(a, 'k')", None),
+            ("DataFrame.union(*xs)", None),
+        ];
+        for (call, want) in cases {
+            let src = format!("{pre}{call}\n");
+            let want = want.map(|w| w.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+            assert_eq!(sides_of(&src, call), want, "{call}");
+        }
     }
 }

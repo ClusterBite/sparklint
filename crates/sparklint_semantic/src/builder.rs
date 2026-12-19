@@ -56,6 +56,7 @@ pub fn build_model<'a>(
     // Pass 2: the final model.
     let mut m = Walker::run(module, source_len, opts, external, prior);
     m.registered_udfs = crate::udf_refs::registered_names(&m, module);
+    m.cache_clears = crate::transform::cache_clears(&m, module);
     m
 }
 
@@ -338,18 +339,60 @@ impl<'a> Walker<'a> {
         });
     }
 
+    fn block_range(body: &[Stmt]) -> Option<TextRange> {
+        match (body.first(), body.last()) {
+            (Some(f), Some(l)) => Some(TextRange::new(f.start(), l.end())),
+            _ => None,
+        }
+    }
+
     fn push_branch(&mut self, range: TextRange, arms: &[&'a [Stmt]]) {
+        let arms = arms
+            .iter()
+            .filter_map(|b| Self::block_range(b))
+            .map(|r| vec![r])
+            .collect();
+        self.push_branch_arms(range, arms);
+    }
+
+    fn push_branch_arms(&mut self, range: TextRange, arms: Vec<Vec<TextRange>>) {
         if !self.branch_by_range.insert(range) {
             return;
         }
-        let arms = arms
-            .iter()
-            .filter_map(|b| match (b.first(), b.last()) {
-                (Some(f), Some(l)) => Some(TextRange::new(f.start(), l.end())),
-                _ => None,
-            })
-            .collect();
         self.m.branches.push(BranchInfo { range, arms });
+    }
+
+    /// Early exits in `body`: an `if`/`match` statement with an arm that ends in
+    /// `return`/`raise`/`continue`/`break` and code after it in the same block. The
+    /// exiting arms and the rest of the block never run in one pass; the other arms
+    /// run before the rest, so they share its side.
+    fn push_early_exits(&mut self, body: &'a [Stmt]) {
+        for (i, stmt) in body.iter().enumerate() {
+            let Some(rest) = Self::block_range(&body[i + 1..]) else {
+                break;
+            };
+            let arms: Vec<&[Stmt]> = match stmt {
+                Stmt::If(s) => std::iter::once(&s.body[..])
+                    .chain(s.elif_else_clauses.iter().map(|c| &c.body[..]))
+                    .collect(),
+                Stmt::Match(s) => s.cases.iter().map(|c| &c.body[..]).collect(),
+                _ => continue,
+            };
+            let (exits, others): (Vec<&[Stmt]>, Vec<&[Stmt]>) =
+                arms.into_iter().partition(|a| Self::terminates(a));
+            if exits.is_empty() {
+                continue;
+            }
+            let side = |a: Vec<&[Stmt]>| -> Vec<TextRange> {
+                a.iter().filter_map(|b| Self::block_range(b)).collect()
+            };
+            let mut rest_side = side(others);
+            rest_side.push(rest);
+            self.push_branch_arms(
+                TextRange::new(stmt.start(), rest.end()),
+                vec![side(exits), rest_side],
+            );
+        }
     }
 
     fn func_scope_of(&self, mut s: ScopeId) -> ScopeId {
@@ -688,6 +731,7 @@ impl<'a> Walker<'a> {
             ty,
             Some(fscope),
         );
+        self.m.defs.insert(f.range, f);
         if self.deferred_seen.insert(f.range.start()) {
             self.deferred.push_back((f, fscope));
         }
@@ -1258,21 +1302,33 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// `df.cache()` / `df.persist()` / `df.unpersist()` as a statement mutates `df`.
+    /// `df.cache()` / `df.persist()` (a memory cache site) / `df.unpersist()` as a
+    /// statement mutates `df`. A checkpoint returns a new frame and marks nothing.
     fn cache_marker(&mut self, value: &'a Expr, stmt: &'a Stmt) {
         let Expr::Call(c) = value else { return };
         let Expr::Attribute(a) = &*c.func else { return };
         let Expr::Name(n) = &*a.value else { return };
-        let method = a.attr.as_str();
-        if !matches!(method, "cache" | "persist" | "unpersist") {
-            return;
-        }
-        let t = self.m.ty_of(&a.value);
+        let cached = if let Some(site) = self.m.cache_site(value) {
+            if site.kind != crate::transform::CacheKind::Memory {
+                return;
+            }
+            Some((site.call.receiver_ty, true))
+        } else {
+            let release = self
+                .m
+                .spark_call_where(value, crate::transform::releases_cache)
+                .filter(|sc| {
+                    crate::transform::of_call(sc)
+                        .is_some_and(|r| r.effect == Some(crate::transform::Effect::Unpersist))
+                });
+            release.map(|sc| (sc.receiver_ty, false))
+        };
+        let Some((t, cached)) = cached else { return };
         if !t.is_dataframe() {
             return;
         }
         let mut nt = t;
-        nt.facts.cached = method != "unpersist";
+        nt.facts.cached = cached;
         self.add_binding(
             n.id.as_str(),
             BindingKind::CacheMarker,
@@ -1471,6 +1527,11 @@ impl<'a> Visitor<'a> for Walker<'a> {
         self.visit_statement(stmt);
     }
 
+    fn visit_body(&mut self, body: &'a [Stmt]) {
+        self.push_early_exits(body);
+        visitor::walk_body(self, body);
+    }
+
     fn visit_expr(&mut self, expr: &'a Expr) {
         match expr {
             Expr::Name(n) => {
@@ -1604,6 +1665,11 @@ impl<'a> Visitor<'a> for Walker<'a> {
                     expr.range(),
                 );
                 self.scope = saved;
+            }
+            Expr::If(x) => {
+                self.push_branch_arms(x.range, vec![vec![x.body.range()], vec![x.orelse.range()]]);
+                self.pending_attr = None;
+                visitor::walk_expr(self, expr)
             }
             _ => {
                 self.pending_attr = None;

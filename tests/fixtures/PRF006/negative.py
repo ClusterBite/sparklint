@@ -29,3 +29,17 @@ base = spark.table("a").groupBy("k").count()
 small = base.filter(F.col("count") > 1).cache()
 small.count()
 small.collect()
+
+# one frame twice in one chain that ends in one action: one job
+both = spark.table("a").join(spark.table("b"), "k")
+both.union(both).count()
+pair = spark.table("a").groupBy("k").count()
+pair.join(pair, "k").write.saveAsTable("o4")
+
+
+# one write reads the frame, as a join side under a wrapper or by keyword
+def joined_once(a: DataFrame, b: DataFrame):
+    bc = spark.table("big").join(b, "k").groupBy("k").count()
+    a.join(F.broadcast(bc), "k").join(other=b, on="k").write.saveAsTable("o1")
+    kw = spark.table("big").join(b, "k").groupBy("k").count()
+    a.join(other=kw.hint("broadcast"), on="k").write.saveAsTable("o2")

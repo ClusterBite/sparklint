@@ -155,6 +155,8 @@ pub const DATAFRAME_ONLY_METHODS: &[&str] = &[
     "groupBy",
     "unionByName",
     "unionAll",
+    "intersectAll",
+    "exceptAll",
     "toPandas",
     "createOrReplaceTempView",
     "createTempView",

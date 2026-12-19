@@ -132,6 +132,33 @@ fn latest(ranges: &[TextRange]) -> Anchor {
     ranges.iter().map(|r| r.start()).max()
 }
 
+/// How many columns one `select` argument makes
+/// ([`SemanticModel::select_arity`](crate::SemanticModel::select_arity)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arity {
+    /// Exactly one column, whatever its name (`F.col("id")`, `"id"`,
+    /// `F.explode(xs).alias("x")`).
+    One,
+    /// Two or more (`F.col("addr.*")`, `F.json_tuple(js, "a", "b")`,
+    /// `F.posexplode(xs).alias("p", "v")`).
+    Many,
+    /// Not known (a parameter, `F.explode(xs)` over an array or a map, `F.inline(..)`).
+    Unknown,
+}
+
+/// One item of a [`ColumnList::spelled`] list.
+#[derive(Debug, Clone)]
+pub enum ListItem<'s> {
+    /// A string literal: the column name.
+    Literal(&'s str),
+    /// A name or an attribute chain with no calls, by its dotted parts, and the
+    /// bindings reaching its first name.
+    Ref {
+        path: Vec<&'s str>,
+        bindings: Vec<TextRange>,
+    },
+}
+
 /// The identity of an ordered column list: the names of a literal list
 /// (`select("a", "b")`, `select(["a", "b"])`), or the variable holding the list
 /// (`select(cols)`: the name and the bindings that reach it).
@@ -142,8 +169,15 @@ pub struct ColumnList {
 }
 
 impl ColumnList {
-    /// A literal list of column names, in order.
+    /// A literal list of column names, in order (one name without `*` is
+    /// [`Self::one`]).
     pub fn names<'s>(names: impl IntoIterator<Item = &'s str>) -> Self {
+        let names: Vec<&str> = names.into_iter().collect();
+        if let [n] = &*names
+            && !n.contains('*')
+        {
+            return Self::one();
+        }
         let mut h = std::hash::DefaultHasher::new();
         0u8.hash(&mut h);
         for n in names {
@@ -153,6 +187,36 @@ impl ColumnList {
             id: h.finish(),
             at: None,
         }
+    }
+
+    /// Exactly one column, whatever its name: by position, any two one-column
+    /// frames line up.
+    pub fn one() -> Self {
+        Self { id: 3, at: None }
+    }
+
+    /// A list of column references as written: string literals and names / attribute
+    /// chains with no calls (`select(self.user_col, self.item_col)`), each reference
+    /// identified by its dotted text and the bindings reaching its first name.
+    pub fn spelled<'s>(items: impl IntoIterator<Item = ListItem<'s>>) -> Self {
+        let mut h = std::hash::DefaultHasher::new();
+        2u8.hash(&mut h);
+        let mut at: Anchor = None;
+        for item in items {
+            match item {
+                ListItem::Literal(s) => {
+                    0u8.hash(&mut h);
+                    s.hash(&mut h);
+                }
+                ListItem::Ref { path, bindings } => {
+                    1u8.hash(&mut h);
+                    path.hash(&mut h);
+                    bindings.hash(&mut h);
+                    at = at.max(latest(&bindings));
+                }
+            }
+        }
+        Self { id: h.finish(), at }
     }
 
     /// The list a name holds, identified by the name and the bindings reaching it.

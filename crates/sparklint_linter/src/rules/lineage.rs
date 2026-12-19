@@ -3,25 +3,23 @@
 //! cache-never-unpersisted (the flow-based rules; see [`super::flow`]).
 //!
 //! - [`CountPolicy`]: the one answer to "does this consumer compute the frame's plan
-//!   again?" — asked by the per-file [`Counter`] (PRF006, PRF008's reuse count) and
-//!   by PRF008's direct-use weights.
+//!   again?" — asked by the per-file [`Counter`] (PRF006, PRF008's read count).
 //! - [`Counter`]: binding → the use sites ending its chains, through every derived
 //!   frame, deduplicated by site, and the most of them on one execution path.
 //! - [`cache_fate`]: whether a cache is unpersisted / escapes (PRF008, PRF009).
 
-use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
+use ruff_python_ast::Expr;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use sparklint_semantic::call_run::RunKind;
-use sparklint_semantic::transform::{Effect, FrameUse, frame_use};
-use sparklint_semantic::{BindingId, BindingKind, MODULE_SCOPE, SemanticModel, Ty};
+use sparklint_semantic::{BindingId, BindingKind, MODULE_SCOPE, SemanticModel};
 
 use super::Rule;
 use super::exec_context::Run;
 use super::flow::Sink;
 use super::helpers::*;
 use super::msg::Msg;
-use crate::checker::{Checker, Node};
+use crate::checker::Checker;
 use crate::diagnostic::{Edit, Fix};
 use crate::msg;
 
@@ -34,7 +32,6 @@ pub const RULES: &[Rule] = &[
         .finish(finish_cache)
         .msgs(&[PRF008_ONCE, PRF008_NEVER]),
     Rule::new("PRF009")
-        .call(note_clear_cache)
         .finish(finish_cache_never_unpersisted)
         .msgs(&[PRF009]),
 ];
@@ -53,7 +50,7 @@ const PRF008_ONCE: Msg = Msg::new(
 const PRF008_NEVER: Msg = Msg::new(
     "PRF008",
     "never-consumed",
-    "`{name}` is cached but never consumed — .{method}() costs a materialisation and memory with no reuse.",
+    "`{name}` is cached but never consumed — the .{method}() is never used (nothing reads it, so it never materialises).",
 );
 const PRF009: Msg = Msg::new(
     "PRF009",
@@ -75,7 +72,10 @@ pub(crate) enum Consumer {
     /// `cache()` / `persist()` / `checkpoint()`: computes the plan once; consumers of
     /// the cached frame read the cache, so the walk ends here.
     Cache,
-    /// Anything else (a metadata action, a streaming sink, ...).
+    /// A reader that runs any number of times: a streaming query (each micro-batch)
+    /// or a temp view (SQL text reads it, out of sight).
+    Rereads,
+    /// Anything else (a metadata action, a SQL command, ...).
     Other,
 }
 
@@ -84,6 +84,7 @@ impl Consumer {
         match kind {
             RunKind::Job | RunKind::DriverPull | RunKind::Write | RunKind::DeltaOp => Consumer::Job,
             RunKind::Display => Consumer::Display,
+            RunKind::StreamStart => Consumer::Rereads,
             _ => Consumer::Other,
         }
     }
@@ -92,7 +93,8 @@ impl Consumer {
 /// The one counting policy for "this consumer computes the frame's plan again".
 ///
 /// - Counted consumers: jobs and caches; `show()` / `display()` only with
-///   [`Self::displays`].
+///   [`Self::displays`]; streaming queries and temp views only with
+///   [`Self::rereads`], as two (they read the frame any number of times).
 /// - A site that never completes on the passing path ([`Run::completes`]: an
 ///   `assert` message, a `raise`, a `pytest.raises` body) contributes nothing, not
 ///   even the frames derived there.
@@ -105,13 +107,21 @@ impl Consumer {
 pub(crate) struct CountPolicy {
     /// `show()` / `display()` count as a consumer.
     pub displays: bool,
+    /// A streaming query / temp view counts as a consumer that reads repeatedly.
+    pub rereads: bool,
 }
 
 impl CountPolicy {
     /// PRF006: is the lineage recomputed? (display calls are debugging)
-    pub(crate) const RECOMPUTE: Self = Self { displays: false };
+    pub(crate) const RECOMPUTE: Self = Self {
+        displays: false,
+        rereads: false,
+    };
     /// PRF008: is the cache read again? (a `show()` of a derived frame reads it too)
-    pub(crate) const CACHE_REUSE: Self = Self { displays: true };
+    pub(crate) const CACHE_REUSE: Self = Self {
+        displays: true,
+        rereads: true,
+    };
 
     /// Whether a use at a site that runs like `run` takes part at all.
     pub(crate) fn site_counts(self, run: Run) -> bool {
@@ -123,6 +133,7 @@ impl CountPolicy {
         match c {
             Consumer::Job | Consumer::Cache => true,
             Consumer::Display => self.displays,
+            Consumer::Rereads => self.rereads,
             Consumer::Other => false,
         }
     }
@@ -195,17 +206,26 @@ impl<'c, 'a> Counter<'c, 'a> {
             }
             let f = if u.repeat { 2 } else { 1 };
             let own = Reached {
-                at: u.range,
+                at: u.end,
                 path: u.path.clone(),
                 w: f,
             };
             match &u.sink {
                 Sink::Action { kind, .. } if policy.consumer_counts(Consumer::of_action(*kind)) => {
-                    push(own)
+                    if Consumer::of_action(*kind) == Consumer::Rereads {
+                        push(Reached { w: 2 * f, ..own })
+                    } else {
+                        push(own)
+                    }
                 }
-                Sink::Derived(d) if *d != b => {
-                    // A derived frame that is cached itself ends the walk.
-                    if self.ch.model.binding(*d).ty.facts.cached {
+                Sink::View if policy.consumer_counts(Consumer::Rereads) => {
+                    push(Reached { w: 2 * f, ..own })
+                }
+                Sink::Derived { binding: d, .. } if *d != b => {
+                    // A derived frame that is cached itself ends the walk (a plain
+                    // copy of a cached frame, `y = cached`, is the same cache).
+                    let model = self.ch.model;
+                    if model.binding(*d).ty.facts.cached && !model.binding(b).ty.facts.cached {
                         if policy.consumer_counts(Consumer::Cache) {
                             push(own);
                         }
@@ -261,7 +281,9 @@ pub fn finish_recomputed_lineage(ch: &mut Checker) {
             .cloned()
             .unwrap_or_default();
         let child_carries = uses.iter().any(|u| match &u.sink {
-            Sink::Derived(d) if *d != b && !counter.ch.model.binding(*d).ty.facts.cached => {
+            Sink::Derived { binding: d, .. }
+                if *d != b && !counter.ch.model.binding(*d).ty.facts.cached =>
+            {
                 counter.count(*d) >= n
             }
             _ => false,
@@ -282,35 +304,21 @@ pub fn finish_recomputed_lineage(ch: &mut Checker) {
 
 // ------------------------------------------------------------------ PRF009
 
-pub fn note_clear_cache(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
-    if let Some(sc) = ch.model.spark_call_named(expr, &["clearCache"])
-        && matches!(sc.class(), Ty::Catalog | Ty::SparkSession | Ty::SqlContext)
-    {
-        ch.state.clear_cache_seen = true;
-    }
-}
-
 pub fn finish_cache_never_unpersisted(ch: &mut Checker) {
-    if ch.state.clear_cache_seen {
+    // File-wide policy: any session-wide cache clear in the file turns the rule off
+    // (a scope-aware policy would filter `cache_clears()` per cache here).
+    if !ch.model.cache_clears().is_empty() {
         return;
     }
     let model = ch.model;
     let mut out: Vec<(TextRange, String, String)> = Vec::new();
-    for (i, b) in model.bindings().iter().enumerate() {
-        let id = i as BindingId;
+    for cb in model.cache_bindings() {
+        let (id, b) = (cb.id, model.binding(cb.id));
+        if !cb.site.frame_memory() {
+            continue;
+        }
         let Some(v) = b.value else { continue };
-        let Some(sc) = model.spark_call_named(v, &["cache", "persist"]) else {
-            continue;
-        };
-        if !sc.is_dataframe() {
-            continue;
-        }
-        let (recv, m) = (sc.receiver, sc.method);
-        match b.kind {
-            BindingKind::Assign | BindingKind::AnnAssign | BindingKind::Walrus => {}
-            BindingKind::CacheMarker => {}
-            _ => continue,
-        }
+        let (recv, m) = (cb.site.receiver(), cb.site.call.method);
         if model.function_scope_at(b.stmt_range.start()) == MODULE_SCOPE && !ch.is_notebook() {
             continue; // a job's session ends with the job
         }
@@ -377,9 +385,10 @@ pub(crate) fn cache_fate(
             match &u.sink {
                 Sink::Unpersist if is_alias => unpersisted = true,
                 Sink::Escape => escapes = true,
-                Sink::Derived(d) | Sink::Cache { derived: Some(d) }
-                    if !seen.iter().any(|(x, _)| x == d) =>
-                {
+                Sink::Derived { binding: d, .. }
+                | Sink::Cache {
+                    derived: Some(d), ..
+                } if !seen.iter().any(|(x, _)| x == d) => {
                     let plain = matches!(model.binding(*d).value, Some(Expr::Name(_)));
                     seen.push((*d, is_alias && plain));
                 }
@@ -394,125 +403,65 @@ pub(crate) fn cache_fate(
 
 /// A cached DataFrame binding (PRF008).
 #[derive(Debug, Clone)]
-pub struct CacheCandidate {
-    pub report_range: TextRange,
-    pub name: String,
-    pub method: String,
-    pub weight: u32,
+struct CacheCandidate {
+    report_range: TextRange,
+    name: String,
+    method: String,
+    /// Reads of the cache on the busiest execution path.
+    reads: u32,
     /// Range to delete to drop the `.cache()` suffix (unsafe fix).
-    pub delete_range: Option<TextRange>,
+    delete_range: Option<TextRange>,
 }
 
-pub fn init_cache_candidates(ch: &mut Checker) {
-    let model = ch.model;
-    for (i, b) in model.bindings().iter().enumerate() {
-        let Some(v) = b.value else { continue };
-        let Some(sc) = model.spark_call_named(v, &["cache", "persist"]) else {
-            continue;
-        };
-        if !sc.is_dataframe() {
-            continue;
-        }
-        let (recv, m) = (sc.receiver, sc.method);
-        let delete_range = match b.kind {
-            BindingKind::Assign | BindingKind::AnnAssign | BindingKind::Walrus => {
-                Some(TextRange::new(recv.range().end(), v.range().end()))
-            }
-            BindingKind::CacheMarker => None,
-            _ => continue,
-        };
-        ch.state.cache.insert(
-            i as u32,
-            CacheCandidate {
-                report_range: method_range(v),
-                name: b.name.clone(),
-                method: m.to_string(),
-                weight: 0,
-                delete_range,
-            },
-        );
-    }
-}
-
-pub fn cache_use(ch: &mut Checker, n: &ast::ExprName) {
-    if n.ctx != ExprContext::Load {
-        return;
-    }
-    let reaching: Vec<u32> = ch
-        .model
-        .reaching(n)
-        .iter()
-        .copied()
-        .filter(|b| ch.state.cache.contains_key(b))
-        .collect();
-    if reaching.is_empty() {
-        return;
-    }
-    // Same policy as the derived-frame count: a use in an `assert` message, a
-    // `raise` or a `pytest.raises` body never completes on the passing path.
-    if !CountPolicy::CACHE_REUSE.site_counts(ch.run_at(n.range)) {
-        return;
-    }
-    let r = n.range;
-    let weight = match ch.parent() {
-        Some(Node::Expr(Expr::Attribute(a))) if a.value.range() == r => match frame_use(&a.attr) {
-            u if u.reads_no_rows() => 0,
-            FrameUse::Effect(Effect::View) => 2,
-            _ => 1,
-        },
-        Some(Node::Stmt(Stmt::Return(_))) => 2,
-        Some(Node::Expr(Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Lambda(_))) => 2,
-        Some(Node::Stmt(Stmt::Assign(_) | Stmt::AnnAssign(_))) => 2,
-        Some(Node::Expr(Expr::Call(c))) if c.func.range() != r => 2,
-        Some(Node::Expr(Expr::Starred(_) | Expr::List(_) | Expr::Tuple(_) | Expr::Dict(_))) => 2,
-        _ => 1,
-    };
-    for b in reaching {
-        let binding = ch.model.binding(b);
-        let mut w = weight;
-        if w > 0 {
-            let repeated = ch
-                .model
-                .runs_since(r.start(), binding.stmt_range.start())
-                .repeats();
-            let other_fn = ch.model.function_scope_at(r.start())
-                != ch.model.function_scope_at(binding.stmt_range.start());
-            if repeated || other_fn {
-                w = 2;
-            }
-        }
-        if let Some(c) = ch.state.cache.get_mut(&b) {
-            c.weight += w;
-        }
-    }
-}
-
+/// PRF008: a cached binding's reads are the chains its uses end in ([`Counter`]
+/// under [`CountPolicy::CACHE_REUSE`]: one read per chain end, through derived
+/// frames, on one execution path), so a frame read as a join/union side or by
+/// `display(df)` is read once, by the action ending that chain.
 pub fn finish_cache(ch: &mut Checker) {
     let model = ch.model;
-    let mut cands: Vec<CacheCandidate> = ch
-        .state
-        .cache
-        .iter()
-        .filter(|(_, c)| c.weight <= 1)
-        .filter(|(id, _)| {
-            // A cache whose frame (or a frame derived from it) is returned, yielded or
-            // stored is consumed by code we cannot see: no single-use claim.
-            let b = model.binding(**id);
-            let Some((_, recv, _)) = b.value.and_then(method_call) else {
-                return true;
-            };
-            // Read once, by a derived frame that feeds two actions
-            // (`s = df.agg(..); s.show(); s.collect()`): the cache is reused.
-            if Counter::new(ch, CountPolicy::CACHE_REUSE).count(**id) >= 2 {
-                return false;
-            }
-            !cache_fate(ch, **id, recv, b.stmt_range.start()).1
-        })
-        .map(|(_, c)| c.clone())
-        .collect();
+    let mut counter = Counter::new(ch, CountPolicy::CACHE_REUSE);
+    let mut cands: Vec<CacheCandidate> = Vec::new();
+    for cb in model.cache_bindings() {
+        let (id, b) = (cb.id, model.binding(cb.id));
+        if !cb.site.frame_memory() || !ch.state.flow.tracked.contains(&id) {
+            continue;
+        }
+        let Some(v) = b.value else { continue };
+        let (recv, m) = (cb.site.receiver(), cb.site.call.method);
+        let delete_range = match b.kind {
+            BindingKind::CacheMarker => None,
+            _ => Some(TextRange::new(recv.range().end(), v.range().end())),
+        };
+        let mut items: Vec<_> = counter
+            .reached(id)
+            .iter()
+            .map(|r| (r.path.clone(), r.w))
+            .collect();
+        // `(c := df.cache()).count()`: the walrus expression itself is a read.
+        if b.kind == BindingKind::Walrus {
+            items.push((model.branch_path(b.range.start()), 1));
+        }
+        let reads = SemanticModel::max_path_weight(&items);
+        if reads > 1 {
+            continue;
+        }
+        // A cache whose frame (or a frame derived from it) is returned, yielded,
+        // stored or passed to an unknown call is consumed by code we cannot see:
+        // no single-use claim.
+        if cache_fate(ch, id, recv, b.stmt_range.start()).1 {
+            continue;
+        }
+        cands.push(CacheCandidate {
+            report_range: method_range(v),
+            name: b.name.clone(),
+            method: m.to_string(),
+            reads,
+            delete_range,
+        });
+    }
     cands.sort_by_key(|c| c.report_range.start());
     for c in cands {
-        let v = if c.weight == 0 {
+        let v = if c.reads == 0 {
             &PRF008_NEVER
         } else {
             &PRF008_ONCE
@@ -625,6 +574,20 @@ mod tests {
             (
                 "x = spark.table('t')\nassert x.count() == x.distinct().count()\n",
                 (2, 2),
+            ),
+            // a join side is read by the action ending the chain
+            (
+                "x = spark.table('t')\nspark.table('u').join(x, 'k').count()\n",
+                (1, 1),
+            ),
+            // a streaming query / temp view reads the frame any number of times
+            (
+                "x = spark.table('t')\nspark.readStream.table('e').join(x, 'k').writeStream.toTable('o')\n",
+                (0, 2),
+            ),
+            (
+                "x = spark.table('t')\nx.filter('a').createOrReplaceTempView('v')\n",
+                (0, 2),
             ),
         ];
         for (body, want) in cases {

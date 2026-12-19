@@ -1,0 +1,10 @@
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder.getOrCreate()
+
+df = spark.read.parquet("/data")
+cols = get_cols()
+# A constant old name: only the first iteration renames, so no dict rewrite.
+for c in cols:
+    df = df.withColumnRenamed("value", f"value_{c}")  # expect: PRF002
+df = df.withColumnsRenamed({old: new for old, new in pairs})  # expect: PRF002

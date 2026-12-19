@@ -123,6 +123,10 @@ impl Hops {
     /// No names at all: a walk on this budget stops at the first name (syntax only).
     pub const NONE: Hops = Hops { left: 0 };
 
+    /// One name: a walk on this budget crosses the first name it meets and stops at
+    /// the next (a temp name in a loop body, [`crate::fold`]).
+    pub const ONE: Hops = Hops { left: 1 };
+
     /// Names that may still be followed.
     pub const fn left(&self) -> u32 {
         self.left

@@ -23,7 +23,7 @@
 
 use ruff_python_ast::Expr;
 
-use crate::call_run::{Returns, RunKind, Unrun, run_of_ty};
+use crate::call_run::{self, Returns, RunKind, Unrun, run_of_ty};
 use crate::evidence::reports_on;
 use crate::model::SemanticModel;
 use crate::spark_call::SparkCall;
@@ -160,6 +160,7 @@ pub fn result_action(sc: &SparkCall) -> bool {
 fn lost_job(sc: &SparkCall) -> bool {
     let m = sc.method;
     result_action(sc)
+        && !call_run::rejected_on_stream(sc)
         && !(m == "count" && !sc.has_no_args())
         && JOB_RECEIVERS.contains(&sc.class())
         && !sc.size().cheap_action()
@@ -211,6 +212,7 @@ rdd.saveAsTextFile('/o')
 spark.sparkContext.parallelize([1, 2]).collect()
 df.write.mode('overwrite')
 df.write.saveAsTable('t')
+spark.readStream.table('s').count()
 [1, 2].count(1)
 len('x')
 ";
@@ -264,6 +266,8 @@ len('x')
             ("spark.sparkContext.parallelize([1, 2]).collect()", Kept),
             ("df.write.mode('overwrite')", NeverRuns(Unrun::Write)),
             ("df.write.saveAsTable('t')", Kept),
+            // Spark rejects a batch action on a streaming frame: no job is lost.
+            ("spark.readStream.table('s').count()", Kept),
             ("[1, 2].count(1)", Kept),
             ("len('x')", Kept),
         ];

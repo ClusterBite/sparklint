@@ -3,7 +3,7 @@
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, CmpOp, Expr, ExprContext, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
-use sparklint_semantic::call_run::{Recv, Returns, RunKind};
+use sparklint_semantic::call_run::{self, Recv, Returns, RunKind};
 use sparklint_semantic::dropped::{Lost, result_action};
 use sparklint_semantic::evidence::reports_on;
 use sparklint_semantic::handle::Kind;
@@ -137,7 +137,11 @@ pub fn collect_unbounded(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let Some(sc) = ch.model.spark_call_named(expr, &["collect"]) else {
         return;
     };
-    if !sc.has_no_args() || !sc.is_dataframe() || sc.driver_sized() {
+    if !sc.has_no_args()
+        || !sc.is_dataframe()
+        || sc.driver_sized()
+        || call_run::rejected_on_stream(&sc)
+    {
         return;
     }
     let (recv, t) = (sc.receiver, sc.receiver_ty);

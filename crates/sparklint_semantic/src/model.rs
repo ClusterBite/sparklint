@@ -165,13 +165,26 @@ impl LoopInfo {
     }
 }
 
-/// An `if`/`elif`/`else` (or `match`) statement: its mutually exclusive arms.
+/// A choice between mutually exclusive arms: an `if`/`elif`/`else` or `match`
+/// statement, an if-expression (`a if t else b`), or an early exit (an arm that
+/// ends in `return`/`raise`/`continue`/`break` against the rest of its block).
 #[derive(Debug, Clone)]
 pub struct BranchInfo {
-    /// Whole statement.
+    /// Whole statement / expression; for an early exit, from the exiting
+    /// statement to the end of its block.
     pub range: TextRange,
-    /// One range per arm (the arm's body), in source order.
-    pub arms: Vec<TextRange>,
+    /// The source ranges of each arm, in arm order. An early exit has two arms:
+    /// the exiting arms, and the other arms plus the rest of the block.
+    pub arms: Vec<Vec<TextRange>>,
+}
+
+impl BranchInfo {
+    /// The arm whose code contains `offset`.
+    pub fn arm_at(&self, offset: TextSize) -> Option<usize> {
+        self.arms
+            .iter()
+            .position(|a| a.iter().any(|r| r.contains_inclusive(offset)))
+    }
 }
 
 /// One step of a branch path: (index into [`SemanticModel::branches`], arm index).
@@ -253,6 +266,9 @@ pub struct SemanticModel<'a> {
     /// Every `x.partitionBy(..)` call, by range: the calls the window keys fact
     /// ([`crate::facts::PartitionKeys::Call`]) names (see [`crate::transform`]).
     pub(crate) partition_calls: FxHashMap<TextRange, &'a ruff_python_ast::ExprCall>,
+    /// Every `def` statement, by its range (= the def binding's statement range):
+    /// the body a fold splices for `df.transform(f)` ([`crate::fold`]).
+    pub(crate) defs: FxHashMap<TextRange, &'a ruff_python_ast::StmtFunctionDef>,
     /// Every direct call of a name some same-file `def` reaches, by the callee
     /// name's offset (see [`Self::calls_of`]).
     pub(crate) calls: FxHashMap<TextSize, CallSite>,
@@ -281,6 +297,8 @@ pub struct SemanticModel<'a> {
     /// Names registered with `spark.udf.register("name", ..)` in the module
     /// (lower-case, source order; see [`crate::udf_refs`]).
     pub(crate) registered_udfs: Vec<String>,
+    /// Session-wide cache clears in the module (see [`Self::cache_clears`]).
+    pub(crate) cache_clears: Vec<crate::transform::CacheClear>,
 }
 
 impl<'a> SemanticModel<'a> {
@@ -295,6 +313,7 @@ impl<'a> SemanticModel<'a> {
             loops: Vec::new(),
             loop_nodes: FxHashMap::default(),
             partition_calls: FxHashMap::default(),
+            defs: FxHashMap::default(),
             calls: FxHashMap::default(),
             annotations: FxHashMap::default(),
             item_stores: FxHashSet::default(),
@@ -311,6 +330,7 @@ impl<'a> SemanticModel<'a> {
             star_functions: false,
             star_delta: false,
             registered_udfs: Vec::new(),
+            cache_clears: Vec::new(),
         }
     }
 
@@ -454,7 +474,8 @@ impl<'a> SemanticModel<'a> {
         &self.branches
     }
 
-    /// The `if`/`match` arms (same function) containing `offset`, outermost first.
+    /// The branch arms (same function) containing `offset`, outermost first: `if` /
+    /// `match` arms, if-expression arms, and early exits (see [`BranchInfo`]).
     pub fn branch_path(&self, offset: TextSize) -> Vec<BranchStep> {
         let fs = self.function_scope_at(offset);
         let mut v: Vec<(TextRange, BranchStep)> = self
@@ -462,7 +483,7 @@ impl<'a> SemanticModel<'a> {
             .iter()
             .enumerate()
             .filter_map(|(i, b)| {
-                let arm = b.arms.iter().position(|a| a.contains_inclusive(offset))?;
+                let arm = b.arm_at(offset)?;
                 (self.function_scope_at(b.range.start()) == fs)
                     .then_some((b.range, (i as u32, arm as u32)))
             })
@@ -472,7 +493,7 @@ impl<'a> SemanticModel<'a> {
     }
 
     /// Whether code at `a` and at `b` can never both run in one pass through their
-    /// function (they sit in different arms of the same `if`/`match`).
+    /// function (they sit in different arms of the same branch).
     pub fn mutually_exclusive(&self, a: TextSize, b: TextSize) -> bool {
         let pa = self.branch_path(a);
         let pb = self.branch_path(b);

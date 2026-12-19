@@ -8,6 +8,11 @@
 //! - `a & b`, a list / tuple of conditions and SQL `AND` are [`Shape::And`] (nested
 //!   ANDs flattened, so [`Cond::conjuncts`] are the operands Spark sees);
 //!   `a | b` / SQL `OR` are [`Shape::Or`], `~a` / SQL `NOT` [`Shape::Not`];
+//! - a name holding one list / tuple literal is the AND of its items
+//!   ([`SemanticModel::items_of`], later `append` / `extend` stores included; a list
+//!   not fully written out, or mixing column names and Columns, is [`Shape::Unknown`]);
+//!   `functools.reduce(operator.and_ / operator.or_, items[, init])` (or
+//!   `lambda x, y: x & y` / `x | y`) is the AND / OR of `init` and the items;
 //! - comparisons are [`Shape::Cmp`] (`a.eqNullSafe(b)` = `<=>`), their links read
 //!   by [`crate::comparison`]; a chained comparison that runs (`1 < 2 < c`) is
 //!   Python's `(1 < 2) and (2 < c)`, ANDed links; one that raises when Python runs
@@ -25,16 +30,18 @@
 //! (PRF032 / UDF014: how each conjunct constrains the keys) and
 //! [`Cond::comparisons`] (DBX016). A key is an equality of two non-literal sides
 //! ANDed into the condition (or into every branch of an OR: Catalyst factors it
-//! out); an equality inside an OR or under a NOT is no key.
+//! out); an equality inside an OR or under a NOT is no key. A NOT is read the way
+//! Catalyst simplifies it ([`negate`]): `NOT NOT x` is `x`, `NOT (a != b)` is `a = b`.
 
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr};
 
+use crate::constant::Const;
 use crate::model::SemanticModel;
 use crate::sql::SqlSiteKind;
 use crate::types::{Elem, Ty};
-use crate::values::Hops;
+use crate::values::{Hops, Item};
 
 /// One node of a condition.
 #[derive(Debug, Clone)]
@@ -65,8 +72,11 @@ pub enum Shape<'e> {
     Pred,
     /// A SQL predicate without its own comparison (`f(a)`, `EXISTS (..)`, `flag`).
     SqlAtom,
-    /// `F.lit(..)` / `True`: no condition on the sides.
-    Literal,
+    /// `F.lit(..)` / `True` / SQL `TRUE`, a name holding a bool constant, a
+    /// comparison of two literals (`F.lit(1) == F.lit(1)`, SQL `1 = 1`): no condition
+    /// on the sides. Its truth value when it can be read (`None`: `F.lit(1)`,
+    /// `F.lit(x) == F.lit(y)` with unread values).
+    Literal(Option<bool>),
     /// Calls something that is no Spark function or method (a user helper, a UDF):
     /// it may hold any condition.
     Opaque,
@@ -123,7 +133,7 @@ pub enum Sides<'e> {
     Sql(Option<(String, String)>),
 }
 
-/// How a join condition constrains the join keys (PRF004).
+/// How a join condition constrains the join keys (PRF003, PRF004).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinCond {
     /// A usable equi-key: an equality of two non-literal sides (or column names)
@@ -132,6 +142,10 @@ pub enum JoinCond {
     /// No key, and the condition compares the sides (range, `!=`, an OR of
     /// equalities...): a nested-loop join.
     NonEqui,
+    /// The condition constrains nothing: it is true for every pair of rows
+    /// (`F.lit(True)`, `F.expr("1 = 1")`, `F.lit(1) == F.lit(1)`), as Catalyst's
+    /// constant folding reads it. A Cartesian product.
+    Always,
     Unknown,
 }
 
@@ -280,7 +294,7 @@ impl<'e> Cond<'e> {
             Shape::Using => Conjunct::Equi,
             Shape::Cmp(c) if c.key_equality() => Conjunct::Equi,
             Shape::Cmp(c) if c.opaque => Conjunct::Unknown,
-            Shape::Cmp(_) | Shape::Pred | Shape::SqlAtom | Shape::Literal => Conjunct::Other,
+            Shape::Cmp(_) | Shape::Pred | Shape::SqlAtom | Shape::Literal(_) => Conjunct::Other,
             Shape::Opaque | Shape::Unknown => Conjunct::Unknown,
             Shape::Or(bs) => {
                 if Self::common_or_key(bs) {
@@ -313,10 +327,47 @@ impl<'e> Cond<'e> {
         self.conjuncts().iter().map(Cond::conjunct).collect()
     }
 
-    /// Whether the join has a usable equi-key: `Equi` when a conjunct is a key;
-    /// `Unknown` when some part cannot be read, or nothing compares the sides
-    /// (`F.lit(True)`, a SQL literal filter); `NonEqui` otherwise.
+    /// The condition's constant truth value, folded the way Catalyst folds
+    /// literals: a [`Shape::Literal`], AND / OR / NOT over known values (an AND is
+    /// false once one operand is, an OR true once one is). `None` when some part
+    /// depends on the rows or cannot be read, and for an empty list.
+    pub fn truth(&self) -> Option<bool> {
+        match &self.shape {
+            Shape::Literal(t) => *t,
+            Shape::Not(x) => x.truth().map(|t| !t),
+            Shape::And(xs) | Shape::Or(xs) if xs.is_empty() => None,
+            Shape::And(xs) => {
+                let ts: Vec<_> = xs.iter().map(Cond::truth).collect();
+                if ts.contains(&Some(false)) {
+                    Some(false)
+                } else if ts.iter().all(|t| *t == Some(true)) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            Shape::Or(xs) => {
+                let ts: Vec<_> = xs.iter().map(Cond::truth).collect();
+                if ts.contains(&Some(true)) {
+                    Some(true)
+                } else if ts.iter().all(|t| *t == Some(false)) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the join has a usable equi-key: `Always` when the condition is
+    /// true for every pair of rows ([`Cond::truth`]); `Equi` when a conjunct is a
+    /// key; `Unknown` when some part cannot be read, or nothing compares the sides
+    /// (`F.lit(False)`, a SQL literal filter); `NonEqui` otherwise.
     pub fn join_cond(&self) -> JoinCond {
+        if self.truth() == Some(true) {
+            return JoinCond::Always;
+        }
         if self.join_keys().contains(&Conjunct::Equi) {
             return JoinCond::Equi;
         }
@@ -372,11 +423,16 @@ impl<'a> SemanticModel<'a> {
                 Cond::new(Some(e), true, Shape::And(xs))
             }
             Expr::StringLiteral(_) => Cond::new(Some(e), true, Shape::Using),
-            Expr::BooleanLiteral(_) => Cond::new(Some(e), true, Shape::Literal),
+            Expr::BooleanLiteral(b) => Cond::new(Some(e), true, Shape::Literal(Some(b.value))),
             Expr::Call(c) if self.is_spark_function(&c.func, "lit") => {
-                Cond::new(Some(e), true, Shape::Literal)
+                let truth = c.arguments.args.first().and_then(|v| self.bool_constant(v));
+                Cond::new(Some(e), true, Shape::Literal(truth))
             }
             Expr::Name(_) => {
+                // A name holding a bool constant on every path (`ALWAYS = True`).
+                if let Some(v) = self.bool_constant(e) {
+                    return Cond::new(Some(e), true, Shape::Literal(Some(v)));
+                }
                 let t = self.ty_of(e);
                 match t.ty {
                     Ty::Str | Ty::List(Elem::Str) => Cond::new(Some(e), true, Shape::Using),
@@ -384,9 +440,22 @@ impl<'a> SemanticModel<'a> {
                         Some((v, h)) => self.read_cond(v, h),
                         None => Cond::new(Some(e), true, Shape::Unknown),
                     },
-                    _ => Cond::new(Some(e), true, Shape::Unknown),
+                    _ => {
+                        // A held condition list (`conds = [..]`, appended to).
+                        if let Some(xs) = self.held_conds(e, h) {
+                            return conds_of(e, xs);
+                        }
+                        // A held `functools.reduce(operator.and_, ..)`.
+                        if let Some((v @ Expr::Call(c), h)) = self.hop_one(e, h)
+                            && self.reduce_op(c).is_some()
+                        {
+                            return self.read_cond(v, h);
+                        }
+                        Cond::new(Some(e), true, Shape::Unknown)
+                    }
                 }
             }
+            Expr::Call(c) if self.reduce_op(c).is_some() => self.read_reduce(e, c, h),
             Expr::BinOp(b) if matches!(b.op, ast::Operator::BitAnd | ast::Operator::BitOr) => {
                 let and = b.op == ast::Operator::BitAnd;
                 let mut xs = Vec::new();
@@ -398,10 +467,10 @@ impl<'a> SemanticModel<'a> {
                     Cond::new(Some(e), self.column_operand(e), Shape::Or(xs))
                 }
             }
-            Expr::UnaryOp(u) if u.op == ast::UnaryOp::Invert => Cond::new(
+            Expr::UnaryOp(u) if u.op == ast::UnaryOp::Invert => negate(
                 Some(e),
                 self.column_operand(e),
-                Shape::Not(Box::new(self.read_cond(&u.operand, h))),
+                self.read_cond(&u.operand, h),
             ),
             Expr::Compare(c) => {
                 let column = self.column_operand(e);
@@ -412,11 +481,23 @@ impl<'a> SemanticModel<'a> {
                 let mut pairs: Vec<Cond<'e>> = Vec::new();
                 for link in cmp.links {
                     let (left, right) = (link.left, link.right);
+                    let op = py_op(link.op);
+                    // Two literal sides compare nothing: Catalyst folds them to a
+                    // constant (a NULL side stays a comparison, COR001 reads it).
+                    if self.literalish(left)
+                        && self.literalish(right)
+                        && !self.is_null(left)
+                        && !self.is_null(right)
+                    {
+                        let truth = fold_cmp(op, self.lit_value(left), self.lit_value(right));
+                        pairs.push(Cond::new(Some(e), column, Shape::Literal(truth)));
+                        continue;
+                    }
                     pairs.push(Cond::new(
                         Some(e),
                         column,
                         Shape::Cmp(Cmp {
-                            op: py_op(link.op),
+                            op,
                             left_literal: self.literalish(left),
                             right_literal: self.literalish(right),
                             left_null: self.is_null(left),
@@ -479,6 +560,156 @@ impl<'a> SemanticModel<'a> {
             || matches!(e, Expr::UnaryOp(u) if matches!(&*u.operand, Expr::NumberLiteral(_)))
     }
 
+    /// The constant a literal side holds (`1`, `F.lit("x")`, through names).
+    fn lit_value<'e>(&self, e: &'e Expr) -> Option<Const<'e>>
+    where
+        'a: 'e,
+    {
+        match e {
+            Expr::Call(c) if self.is_spark_function(&c.func, "lit") => {
+                self.constant(c.arguments.args.first()?)
+            }
+            _ => self.constant(e),
+        }
+    }
+
+    /// The bool constant `e` holds on every path (`True`, `ALWAYS = True`).
+    fn bool_constant(&self, e: &Expr) -> Option<bool> {
+        match self.constant(e)? {
+            Const::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// The conditions a name holding ONE list / tuple literal holds, read on the
+    /// budget left after the name ([`SemanticModel::items_of`]: later `append` /
+    /// `extend` / `insert` stores included). `None` when the name is bound more than
+    /// once, holds something else, or some item is not written out.
+    fn held_conds<'e>(&self, e: &'e Expr, h: Hops) -> Option<Vec<Cond<'e>>>
+    where
+        'a: 'e,
+    {
+        let (values, complete) = self.known_values(e, h);
+        let [(Expr::List(_) | Expr::Tuple(_), left)] = values[..] else {
+            return None;
+        };
+        if !complete {
+            return None;
+        }
+        let items = self.items_of(e, h)?;
+        if !items.complete {
+            return None;
+        }
+        items
+            .items
+            .iter()
+            .map(|it| match *it {
+                Item::Value(x) => Some(self.read_cond(x, left)),
+                Item::Pair(..) => None,
+            })
+            .collect()
+    }
+
+    /// `functools.reduce(f, items[, init])` folding conditions: `Some(true)` for
+    /// `f` = `operator.and_` (or `lambda x, y: x & y`), `Some(false)` for
+    /// `operator.or_` (or `lambda x, y: x | y`).
+    fn reduce_op(&self, c: &ast::ExprCall) -> Option<bool> {
+        if !c.arguments.keywords.is_empty()
+            || self.qualified_name(&c.func).as_deref() != Some("functools.reduce")
+        {
+            return None;
+        }
+        match c.arguments.args.first()? {
+            Expr::Lambda(l) => {
+                let ps = l.parameters.as_deref()?;
+                if ps.vararg.is_some()
+                    || ps.kwarg.is_some()
+                    || !ps.kwonlyargs.is_empty()
+                    || ps.posonlyargs.len() + ps.args.len() != 2
+                    || ps.iter_non_variadic_params().any(|p| p.default.is_some())
+                {
+                    return None;
+                }
+                let names: Vec<&str> = ps
+                    .iter_non_variadic_params()
+                    .map(|p| p.parameter.name.as_str())
+                    .collect();
+                let Expr::BinOp(b) = &*l.body else {
+                    return None;
+                };
+                fn name(x: &Expr) -> Option<&str> {
+                    match x {
+                        Expr::Name(n) => Some(n.id.as_str()),
+                        _ => None,
+                    }
+                }
+                if name(&b.left)? != names[0] || name(&b.right)? != names[1] {
+                    return None;
+                }
+                match b.op {
+                    ast::Operator::BitAnd => Some(true),
+                    ast::Operator::BitOr => Some(false),
+                    _ => None,
+                }
+            }
+            f => match self.qualified_name(f)?.as_str() {
+                "operator.and_" | "operator.__and__" => Some(true),
+                "operator.or_" | "operator.__or__" => Some(false),
+                _ => None,
+            },
+        }
+    }
+
+    /// `functools.reduce(operator.and_ / operator.or_, items[, init])`: an AND / OR
+    /// over `init` and the items (a list / tuple literal or a name holding one);
+    /// [`Shape::Unknown`] when the items cannot be read, there are none, or one is a
+    /// column name (`"id" & col` raises).
+    fn read_reduce<'e>(&self, e: &'e Expr, c: &'e ast::ExprCall, h: Hops) -> Cond<'e>
+    where
+        'a: 'e,
+    {
+        let unknown = || Cond::new(Some(e), true, Shape::Unknown);
+        let args = &c.arguments.args[..];
+        let Some(and) = self.reduce_op(c) else {
+            return unknown();
+        };
+        if !(2..=3).contains(&args.len()) || args.iter().any(Expr::is_starred_expr) {
+            return unknown();
+        }
+        let items = match &args[1] {
+            Expr::List(ast::ExprList { elts, .. }) | Expr::Tuple(ast::ExprTuple { elts, .. }) => {
+                Some(elts.iter().map(|x| self.read_cond(x, h)).collect())
+            }
+            x @ Expr::Name(_) => self.held_conds(x, h),
+            _ => None,
+        };
+        let Some(items) = items else {
+            return unknown();
+        };
+        let mut xs: Vec<Cond<'e>> = args
+            .get(2)
+            .map(|i| self.read_cond(i, h))
+            .into_iter()
+            .collect();
+        xs.extend(items);
+        if xs.is_empty() || xs.iter().any(|x| matches!(x.shape, Shape::Using)) {
+            return unknown();
+        }
+        if xs.len() == 1 {
+            return xs.pop().expect("one item");
+        }
+        let column = and || xs.iter().all(|x| x.column);
+        let mut out = Vec::new();
+        for x in xs {
+            push_flat(&mut out, x, and);
+        }
+        Cond::new(
+            Some(e),
+            column,
+            if and { Shape::And(out) } else { Shape::Or(out) },
+        )
+    }
+
     /// `e` calls something that is neither a `pyspark.sql.functions` function nor a
     /// method of a Spark-typed receiver (not entering lambdas). Column variables inside
     /// are followed on the condition's budget `h`; one that cannot be followed counts as
@@ -530,6 +761,65 @@ impl<'a> SemanticModel<'a> {
     }
 }
 
+/// `~x` / SQL `NOT x`, read the way Catalyst's BooleanSimplification reads it:
+/// `NOT NOT x` is `x`, and `NOT (a != b)` is the equality `a = b` (Spark's `!=` is
+/// `Not(EqualTo)`), so a key written that way is still a key.
+pub(crate) fn negate<'e>(expr: Option<&'e Expr>, column: bool, x: Cond<'e>) -> Cond<'e> {
+    match x.shape {
+        Shape::Not(y) => *y,
+        Shape::Cmp(c) if c.op == Op::Ne => Cond {
+            shape: Shape::Cmp(Cmp { op: Op::Eq, ..c }),
+            ..x
+        },
+        shape => Cond::new(expr, column, Shape::Not(Box::new(Cond { shape, ..x }))),
+    }
+}
+
+/// The truth of `a <op> b` over two constants (`None` when unread or not
+/// comparable): equal constants of one kind decide `=`, `<=>`, `!=`, `<=`, `>=`,
+/// `<`, `>`; different ones only `=`, `<=>`, `!=`.
+pub(crate) fn fold_cmp(op: Op, a: Option<Const>, b: Option<Const>) -> Option<bool> {
+    let (a, b) = (a?, b?);
+    let same_kind = matches!(
+        (a, b),
+        (Const::Str(_), Const::Str(_))
+            | (Const::Int(_), Const::Int(_))
+            | (Const::Bool(_), Const::Bool(_))
+    );
+    let equal = if a == b {
+        true
+    } else if same_kind {
+        false
+    } else {
+        return None;
+    };
+    match op {
+        Op::Eq | Op::NullSafeEq => Some(equal),
+        Op::Ne => Some(!equal),
+        Op::Le | Op::Ge if equal => Some(true),
+        Op::Lt | Op::Gt if equal => Some(false),
+        _ => None,
+    }
+}
+
+/// A held list of conditions: an AND over the items (spliced like a list literal);
+/// [`Shape::Unknown`] when it mixes column names and Columns (Spark reads a list
+/// whose first item is a name as names only, so the mix raises).
+fn conds_of<'e>(e: &'e Expr, xs: Vec<Cond<'e>>) -> Cond<'e> {
+    let names = xs
+        .iter()
+        .filter(|x| matches!(x.shape, Shape::Using))
+        .count();
+    if names != 0 && names != xs.len() {
+        return Cond::new(Some(e), true, Shape::Unknown);
+    }
+    let mut out = Vec::new();
+    for x in xs {
+        push_flat(&mut out, x, true);
+    }
+    Cond::new(Some(e), true, Shape::And(out))
+}
+
 /// Push `c` into an AND (`and`) / OR operand list, splicing a node of the same kind.
 fn push_flat<'e>(xs: &mut Vec<Cond<'e>>, c: Cond<'e>, and: bool) {
     match c.shape {
@@ -575,7 +865,22 @@ mod tests {
         c4 = c3\n\
         c5 = c4\n\
         if flag:\n    twice = a.k == b.k\nelse:\n    twice = a.j == b.j\n\
-        name = \"tableName\"\n";
+        name = \"tableName\"\n\
+        ALWAYS = True\n\
+        import operator\n\
+        import functools\n\
+        from functools import reduce\n\
+        conds = [a.x < b.y]\n\
+        eqs = (a.k == b.k,)\n\
+        grown = []\n\
+        grown.append(a.x < b.y)\n\
+        grown.append(key)\n\
+        names = [\"id\", \"day\"]\n\
+        mixed = [\"id\", a.k == b.k]\n\
+        unread = [a.x < b.y]\n\
+        unread.extend(helper(a, b))\n\
+        if flag:\n    two = [a.k == b.k]\nelse:\n    two = [a.x < b.y]\n\
+        red = reduce(operator.and_, [a.x < b.y, a.z > b.z])\n";
 
     fn with_cond<R>(body: &str, f: impl for<'x> FnOnce(&Cond<'x>) -> R) -> R {
         let src = format!("{PRELUDE}{body}\n");
@@ -624,7 +929,8 @@ mod tests {
             Shape::Using => "using".into(),
             Shape::Pred => "pred".into(),
             Shape::SqlAtom => "atom".into(),
-            Shape::Literal => "lit".into(),
+            Shape::Literal(None) => "lit".into(),
+            Shape::Literal(Some(t)) => format!("lit:{}", if *t { "t" } else { "f" }),
             Shape::Opaque => "opaque".into(),
             Shape::Unknown => "?".into(),
         };
@@ -634,7 +940,7 @@ mod tests {
     #[test]
     fn shapes() {
         use Conjunct::{Equi as E, OrWithEq as O, Other as X, Unknown as U};
-        use JoinCond::{Equi, NonEqui, Unknown};
+        use JoinCond::{Always, Equi, NonEqui, Unknown};
         #[rustfmt::skip]
         let cases: &[(&str, &str, JoinCond, &[Conjunct])] = &[
             ("a.k == b.k", "k==", Equi, &[E]),
@@ -665,9 +971,32 @@ mod tests {
             ("twice", "?", Unknown, &[U]),
             ("unk", "?", Unknown, &[U]),
             ("~unk", "u:not(?)", Unknown, &[U]),
-            ("helper(a.k, b.k) | F.lit(False)", "or(u:opaque, lit)", Unknown, &[X]),
+            // Catalyst drops a double NOT, and `!=` is `NOT =`: still a key.
+            ("~~key", "k==", Equi, &[E]),
+            ("~(a.k != b.k)", "k==", Equi, &[E]),
+            ("~(a.ts < b.lo)", "not(<>)", NonEqui, &[X]),
+            ("F.expr(\"NOT (a.k <> b.k)\")", "ksql==", Equi, &[E]),
+            ("F.expr(\"NOT NOT (a.k = b.k)\")", "ksql==", Equi, &[E]),
+            ("helper(a.k, b.k) | F.lit(False)", "or(u:opaque, lit:f)", Unknown, &[X]),
             ("(a.k == b.k) & helper(a.x, b.x)", "and(k==, u:opaque)", Equi, &[E, U]),
-            ("F.lit(True)", "lit", Unknown, &[X]),
+            // A condition true for every pair of rows constrains nothing (PRF003).
+            ("F.lit(True)", "lit:t", Always, &[X]),
+            ("ALWAYS", "lit:t", Always, &[X]),
+            ("F.lit(ALWAYS)", "lit:t", Always, &[X]),
+            ("F.lit(1) == F.lit(1)", "lit:t", Always, &[X]),
+            ("F.lit(\"x\") != F.lit(\"y\")", "lit:t", Always, &[X]),
+            ("F.lit(1) == F.lit(2)", "lit:f", Unknown, &[X]),
+            ("F.lit(v) == F.lit(1)", "lit", Unknown, &[X]),
+            ("F.lit(1)", "lit", Unknown, &[X]),
+            ("F.expr(\"true\")", "lit:t", Always, &[X]),
+            ("F.expr(\"(TRUE)\")", "lit:t", Always, &[X]),
+            ("F.expr(\"1 = 1\")", "lit:t", Always, &[X]),
+            ("F.expr(\"1 = 1 AND 2 = 2\")", "and(lit:t, lit:t)", Always, &[X, X]),
+            ("F.expr(\"1 = 2\")", "lit", Unknown, &[X]),
+            ("F.expr(\"false\")", "lit:f", Unknown, &[X]),
+            ("(a.k == b.k) | F.lit(True)", "or(k==, lit:t)", Always, &[O]),
+            ("(a.k == b.k) & F.lit(True)", "and(k==, lit:t)", Equi, &[E, X]),
+            ("~F.lit(False)", "not(lit:f)", Always, &[X]),
             // A comparison over an opaque call is read only as a key equality.
             ("helper(a.x, b.x) > 1", "u:<>", Unknown, &[U]),
             ("helper(a.x, b.x) == b.k", "k==", Equi, &[E]),
@@ -684,6 +1013,28 @@ mod tests {
                 "or(and(ksql==, sql==), and(ksql==, sql==))", Equi, &[E]),
             ("(a.ts >= b.lo) & F.expr(\"a.id = b.id\")", "and(<>, ksql==)", Equi, &[X, E]),
             ("F.expr(unknown_text)", "?", Unknown, &[U]),
+            // A name holding ONE condition list (later stores included) is an AND
+            // over its items; names stay a using join; a mix, an unread store or a
+            // name bound twice is unknown.
+            ("conds", "and(<>)", NonEqui, &[X]),
+            ("eqs", "and(k==)", Equi, &[E]),
+            ("grown", "and(<>, k==)", Equi, &[X, E]),
+            ("names", "using", Equi, &[E]),
+            ("mixed", "?", Unknown, &[U]),
+            ("unread", "?", Unknown, &[U]),
+            ("two", "?", Unknown, &[U]),
+            // functools.reduce over `&` / `|` is an AND / OR over the items.
+            ("reduce(operator.and_, [a.x < b.y, a.z > b.z])", "and(<>, <>)", NonEqui, &[X, X]),
+            ("functools.reduce(operator.or_, [a.k == b.k, a.x < b.y])", "or(k==, <>)", NonEqui, &[O]),
+            ("reduce(operator.and_, [a.x < b.y], a.k == b.k)", "and(k==, <>)", Equi, &[E, X]),
+            ("reduce(lambda x, y: x & y, grown)", "and(<>, k==)", Equi, &[X, E]),
+            ("reduce(lambda x, y: x | y, conds)", "<>", NonEqui, &[X]),
+            ("red", "and(<>, <>)", NonEqui, &[X, X]),
+            ("reduce(lambda x, y: y & x, conds)", "u:opaque", Unknown, &[U]),
+            ("reduce(operator.add, conds)", "u:opaque", Unknown, &[U]),
+            ("reduce(operator.and_, [])", "?", Unknown, &[U]),
+            ("reduce(operator.and_, names)", "?", Unknown, &[U]),
+            ("reduce(operator.and_, unread)", "?", Unknown, &[U]),
         ];
         let mut bad = Vec::new();
         for (body, shape, cond, keys) in cases {

@@ -2,7 +2,7 @@
 
 use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::{Ranged, TextRange};
-use sparklint_semantic::call_run::{Returns, RunKind, run_of_ty};
+use sparklint_semantic::call_run::{self, Returns, RunKind, run_of_ty};
 use sparklint_semantic::handle::Kind;
 use sparklint_semantic::pulled::{Holds, PathStep, Pull, Pulled};
 use sparklint_semantic::returns;
@@ -92,7 +92,7 @@ pub fn topandas_unbounded(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
         Some(Returns::Values) => true,
         _ => false,
     };
-    if !hit || sc.driver_sized() {
+    if !hit || sc.driver_sized() || call_run::rejected_on_stream(&sc) {
         return;
     }
     let (m, sev) = topandas_message(sc.method, sc.receiver_ty.ty, sc.receiver_ty.facts.reduced);
@@ -149,9 +149,8 @@ pub fn action_in_loop(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
     if site.polling {
         return;
     }
-    let small_literal = site
-        .repetition
-        .small(ch.settings.driver_loop_small_max as usize);
+    // A few runs in all (the runs module's small-loop question).
+    let small_literal = site.small(ch.settings.driver_loop_small_max as usize);
     let varies = site.source_varies;
     let bounded = ch.model.ty_of(recv).size().cheap_action();
     let m = if kind == RunKind::Write {

@@ -22,9 +22,12 @@ pub const RULES: &[Rule] = &[
     Rule::new("COR007")
         .stmt(cor007_stmt)
         .msgs(&[COR007, COR007_SOURCE, COR007_RDD, COR007_UNRUN]),
-    Rule::new("COR010")
-        .call(union_by_position)
-        .msgs(&[COR010, COR010_REDUCE]),
+    Rule::new("COR010").call(union_by_position).msgs(&[
+        COR010,
+        COR010_REDUCE,
+        COR010_SET_OP,
+        COR010_REDUCE_SET_OP,
+    ]),
     Rule::new("COR016")
         .call(suspicious_regex_escape)
         .expr(cor016_expr)
@@ -73,6 +76,18 @@ const COR010_REDUCE: Msg = Msg::new(
     "reduce(DataFrame.union, …) matches columns by position — use DataFrame.unionByName.",
 )
 .help("reduce(DataFrame.unionByName, frames)");
+const COR010_SET_OP: Msg = Msg::new(
+    "COR010",
+    "set-op",
+    ".{method}() matches columns by position — a different column order silently compares values of different columns.",
+)
+.help("Select the same column list on both sides first: a.select(*cols).{method}(b.select(*cols)).");
+const COR010_REDUCE_SET_OP: Msg = Msg::new(
+    "COR010",
+    "reduce-set-op",
+    "reduce(DataFrame.{method}, …) matches columns by position — frames with a different column order are compared column by column in the wrong places.",
+)
+.help("Select the same column list on every frame first: reduce(DataFrame.{method}, [f.select(*cols) for f in frames]).");
 const COR016_INVALID: Msg = Msg::new(
     "COR016",
     "invalid-escape",
@@ -195,7 +210,11 @@ pub fn union_by_position(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     }
     let Some((left, right)) = pc.sides else {
         // A fold over items: the frames are not spelled out.
-        ch.report(msg!(COR010_REDUCE, pc.expr.range()));
+        let d = match pc.by_name() {
+            Some(_) => msg!(COR010_REDUCE, pc.expr.range()),
+            None => msg!(COR010_REDUCE_SET_OP, pc.expr.range(), method = pc.method),
+        };
+        ch.report(d);
         return;
     };
     // Both sides have the same columns in the same order by construction: the same
@@ -208,11 +227,20 @@ pub fn union_by_position(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     {
         return;
     }
+    // A set operation has no by-name variant: no fix.
+    let Some(by_name) = pc.by_name() else {
+        ch.report(msg!(
+            COR010_SET_OP,
+            method_range(pc.expr),
+            method = pc.method
+        ));
+        return;
+    };
     let mut d = msg!(COR010, method_range(pc.expr), method = pc.method);
     if let Some(a) = pc.attr {
         d = d.with_fix(Fix::unsafe_(
-            "Replace with `unionByName`",
-            vec![Edit::replace(a.attr.range, "unionByName")],
+            format!("Replace with `{by_name}`"),
+            vec![Edit::replace(a.attr.range, by_name)],
         ));
     }
     ch.report(d);

@@ -7,13 +7,12 @@ use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::Ranged;
 use sparklint_semantic::call_run::Recv;
 use sparklint_semantic::columns::column_args;
-use sparklint_semantic::literal;
 use sparklint_semantic::{Hops, Ty, str_literal};
 
 use super::Rule;
 use super::conf::{Conf, Finding, Setting};
 use super::helpers::*;
-use super::io_settings::{Effective, IoSettings};
+use super::io_settings::{Effective, IoSettings, PartitionsControl};
 use super::msg::Msg;
 use super::write_partitioning::{Count, Pass, at_write};
 use crate::checker::Checker;
@@ -294,28 +293,6 @@ fn schema_probe(ch: &Checker) -> bool {
 
 // ------------------------------------------------------------------ IOD015
 
-/// The non-splittable compression codec a (constant-folded) path names by its
-/// extension, also through a glob such as `*.csv.gz`: Hadoop picks the codec from the
-/// extension and only bzip2 is splittable, so gzip (`.gz` / `.gzip`), zstd (`.zst` /
-/// `.zstd`, both decoded since Spark 4.1),
-/// LZ4 (`.lz4`), Snappy (`.snappy`) and deflate (`.deflate`) text files are read by
-/// one task each.
-fn unsplittable_codec(p: &str) -> Option<&'static str> {
-    let p = p.trim().trim_end_matches('/').to_ascii_lowercase();
-    [
-        (".gz", "gzip"),
-        (".gzip", "gzip"),
-        (".zst", "zstd"),
-        (".zstd", "zstd"),
-        (".lz4", "lz4"),
-        (".snappy", "snappy"),
-        (".deflate", "deflate"),
-    ]
-    .into_iter()
-    .find(|(ext, _)| p.ends_with(ext))
-    .map(|(_, codec)| codec)
-}
-
 /// `spark.read.csv("x.csv.gz")` / `format("json").load("x.json.gz")`: gzip is not
 /// splittable, so each file is read by one task whatever its size.
 pub fn unsplittable_compressed_read(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
@@ -342,14 +319,25 @@ pub fn unsplittable_compressed_read(ch: &mut Checker, _c: &ast::ExprCall, expr: 
         return;
     }
     // The paths read (the path argument, `paths=` for a batch `text` read, a list of
-    // them, or a `path` option): the exact text, else the extension an f-string ends
-    // with (`f"/raw/{day}.csv.gz"`, shown as written).
+    // them, or a `path` option): the fixed text every reading ends with, names followed
+    // (`f"/raw/{day}.csv.gz"`, or `p` bound to it). Shown: the exact text, else as
+    // written at the read; a name shows its template (`/raw/{}.csv.gz`).
     let Some((path, codec)) = io.address().paths().iter().find_map(|p| {
-        let (text, shown) = match ch.model.exact_text(p) {
-            Some(t) => (t.clone(), t),
-            None => (literal::fixed_tail(p)?, ch.slice(p.range()).to_string()),
-        };
-        unsplittable_codec(&text).map(|c| (shown, c))
+        let r = ch.model.template(p);
+        let codec = reader::unsplittable_codec(&r.tail()?)?;
+        let shown = r.exact().unwrap_or_else(|| {
+            let written = ch.slice(p.range()).to_string();
+            if !matches!(p, Expr::Name(_)) {
+                return written;
+            }
+            let first = r.paths[0].shown();
+            if r.paths.iter().all(|t| t.shown() == first) {
+                first
+            } else {
+                written
+            }
+        });
+        Some((shown, codec))
     }) else {
         return;
     };
@@ -472,7 +460,10 @@ pub fn jdbc_write_unbounded_connections(ch: &mut Checker, _c: &ast::ExprCall, ex
     let Some(io) = IoSettings::write(ch, expr) else {
         return;
     };
-    if io.format() != Some("jdbc") || !io.complete() || io.has("numpartitions") {
+    if io.partitions_control() != PartitionsControl::Connections
+        || !io.complete()
+        || io.has("numpartitions")
+    {
         return;
     }
     if io.df.is_some_and(|df| partitions_capped(ch, df)) {

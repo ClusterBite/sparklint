@@ -57,6 +57,26 @@ impl Times {
             Times::Unknown => None,
         }
     }
+
+    /// The small-loop policy: a known count of at most `max` (pass the
+    /// `driver-loop-small-max` setting): a few runs, not N.
+    pub fn small(self, max: usize) -> bool {
+        self.count().is_some_and(|n| n <= max as u64)
+    }
+}
+
+/// A loop's item count when the code shows one ([`crate::loop_character::Repetition::count`]).
+impl From<Option<usize>> for Times {
+    fn from(n: Option<usize>) -> Self {
+        n.map_or(Times::Unknown, |n| Times::Count(n as u64))
+    }
+}
+
+/// Code outside any loop runs once.
+impl Default for Times {
+    fn default() -> Self {
+        Times::ONCE
+    }
 }
 
 /// Helper levels [`SemanticModel::runs_counted`] follows.
@@ -85,6 +105,15 @@ impl<'m, 'a> Runs<'m, 'a> {
         self.loops
             .iter()
             .fold(Times::ONCE, |acc, l| acc.times(self.model.loop_times(l)))
+    }
+
+    /// "Is this site in a small loop?": every repeating loop around it has a
+    /// literal / constant item count and their product ([`Self::times`]) is at
+    /// most `max` ([`Times::small`]). A literal pair inside a loop over a parameter
+    /// runs N x 2 times: not small. ACT005, IOD006, PRF001, PRF002 (and the other
+    /// loop-size checks) ask this, never one loop's count.
+    pub fn small(&self, max: usize) -> bool {
+        self.times().small(max)
     }
 }
 
@@ -118,10 +147,7 @@ impl<'a> SemanticModel<'a> {
 
     /// Item count of one loop (unknown for a `while` loop or a data-sized iterable).
     pub fn loop_times(&self, l: &LoopInfo) -> Times {
-        self.loop_character(l)
-            .repetition()
-            .count()
-            .map_or(Times::Unknown, |n| Times::Count(n as u64))
+        Times::from(self.loop_character(l).repetition().count())
     }
 
     /// How often the code at `offset` runs at every function level: its own loops
@@ -402,6 +428,53 @@ mod tests {
                 *via,
                 "via: {src}"
             );
+        }
+    }
+
+    /// `(source, runs at SITE small under 10)`: every repeating loop counts.
+    const SMALL: &[(&str, bool)] = &[
+        ("for t in ['a', 'b']:\n    SITE()\n", true),
+        ("for t in ts:\n    SITE()\n", false),
+        // a literal pair inside a loop over a parameter runs N x 2 times
+        (
+            "for d in ds:\n    for t in ['a', 'b']:\n        SITE()\n",
+            false,
+        ),
+        (
+            "for t in ['a', 'b']:\n    for d in ds:\n        SITE()\n",
+            false,
+        ),
+        // known counts multiply: 2 x 3 is small, 3 x 4 is not
+        (
+            "for a in [1, 2]:\n    for b in (1, 2, 3):\n        SITE()\n",
+            true,
+        ),
+        (
+            "for a in [1, 2, 3]:\n    for b in (1, 2, 3, 4):\n        SITE()\n",
+            false,
+        ),
+        // a loop left by `break` does not repeat the site: only the outer one counts
+        (
+            "for a in [1, 2]:\n    for b in xs:\n        SITE()\n        break\n",
+            true,
+        ),
+        // a loop around the function is another level: not counted here
+        ("def f():\n    SITE()\nfor t in ts:\n    f()\n", true),
+    ];
+
+    #[test]
+    fn small() {
+        for (src, small) in SMALL {
+            let m = ruff_python_parser::parse_module(src)
+                .expect("valid test source")
+                .into_syntax();
+            let model = build_model(
+                &m,
+                TextSize::of(*src),
+                SemanticOptions::default(),
+                &NoSummaries,
+            );
+            assert_eq!(model.runs(at(src, "SITE")).small(10), *small, "{src}");
         }
     }
 

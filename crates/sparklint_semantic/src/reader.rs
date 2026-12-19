@@ -3,8 +3,8 @@
 //!
 //! [`FORMATS`] holds what the linter knows per data source format: whether a
 //! reader/writer method is named after it (`spark.read.csv(..)`), whether it scans files,
-//! where its schema comes from and whether its scan is costly (text parsing, a remote
-//! database). [`format_arg`] / [`step_format`] are the one spelling table of how a call
+//! where its schema comes from, whether its scan is costly (text parsing, a remote
+//! database) and what one written partition becomes ([`Lands`]). [`format_arg`] / [`step_format`] are the one spelling table of how a call
 //! names a format (`format(..)`, `using(..)`, a format-named terminal, the terminal's
 //! `format=` / positional format argument), and [`Chain::read`] gathers a whole chain from
 //! its terminal call: format, options, schema, target expression and completeness.
@@ -83,6 +83,24 @@ pub struct Format {
     pub costly: bool,
     /// What a streaming query writing to it does with its output.
     pub sink: SinkKind,
+    /// What one partition of a frame written to it becomes.
+    pub lands: Lands,
+}
+
+/// What one partition of a written frame becomes at a sink ([`Format::lands`],
+/// [`Chain::lands`]): the question behind "does the partition count set a file count
+/// here?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lands {
+    /// Output files (paths, catalog tables, a format nothing more is known about).
+    Files,
+    /// Concurrent database connections (`jdbc`).
+    Connections,
+    /// Message-bus producers (`kafka`, or a topic option).
+    Producers,
+    /// Nothing that lasts: a sink that prints, keeps in memory or drops its rows
+    /// (`console`, `memory`, `noop`).
+    Nothing,
 }
 
 /// What a streaming sink format does with a query's output ([`Format::sink`],
@@ -113,6 +131,15 @@ const fn fmt(
         schema,
         costly,
         sink: SinkKind::Stored,
+        lands: Lands::Files,
+    }
+}
+
+/// A remote database: each written partition opens its own connection.
+const fn database(name: &'static str, schema: SchemaFrom, costly: bool) -> Format {
+    Format {
+        lands: Lands::Connections,
+        ..fmt(name, true, false, schema, costly)
     }
 }
 
@@ -120,6 +147,16 @@ const fn fmt(
 const fn sink(name: &'static str, sink: SinkKind) -> Format {
     Format {
         sink,
+        lands: Lands::Nothing,
+        ..fmt(name, false, false, SchemaFrom::Source, false)
+    }
+}
+
+/// A message bus: no reader/writer method, no files, the source fixes the columns,
+/// a written partition is one producer.
+const fn bus(name: &'static str) -> Format {
+    Format {
+        lands: Lands::Producers,
         ..fmt(name, false, false, SchemaFrom::Source, false)
     }
 }
@@ -132,8 +169,9 @@ pub const FORMATS: &[Format] = &[
     fmt("orc", true, true, SchemaFrom::FileMetadata, false),
     fmt("xml", true, true, SchemaFrom::Sampled, true),
     fmt("text", true, true, SchemaFrom::Source, false),
-    fmt("jdbc", true, false, SchemaFrom::Source, true),
+    database("jdbc", SchemaFrom::Source, true),
     fmt("avro", true, true, SchemaFrom::FileMetadata, false),
+    bus("kafka"),
     sink("console", SinkKind::Debug),
     sink("memory", SinkKind::Debug),
     sink("noop", SinkKind::Benchmark),
@@ -249,9 +287,36 @@ pub fn sink_kind(name: &str) -> SinkKind {
     format(name).map_or(SinkKind::Stored, |f| f.sink)
 }
 
+/// What one written partition becomes at a format (any case) ([`Format::lands`]);
+/// `None` for a format without a row.
+pub fn lands(name: &str) -> Option<Lands> {
+    format(name).map(|f| f.lands)
+}
+
 /// Whether a format (any case) reads files ([`Format::file_based`]).
 pub fn file_format(name: &str) -> bool {
     format(name).is_some_and(|f| f.file_based)
+}
+
+/// The non-splittable compression codec a file path names by its extension, also
+/// through a glob such as `*.csv.gz`: Hadoop picks the codec of a text-based file
+/// from the extension and only bzip2 is splittable, so gzip (`.gz` / `.gzip`), zstd
+/// (`.zst` / `.zstd`, both decoded since Spark 4.1), LZ4 (`.lz4`), Snappy (`.snappy`)
+/// and deflate (`.deflate`) files are read by one task each.
+pub fn unsplittable_codec(path: &str) -> Option<&'static str> {
+    let p = path.trim().trim_end_matches('/').to_ascii_lowercase();
+    [
+        (".gz", "gzip"),
+        (".gzip", "gzip"),
+        (".zst", "zstd"),
+        (".zstd", "zstd"),
+        (".lz4", "lz4"),
+        (".snappy", "snappy"),
+        (".deflate", "deflate"),
+    ]
+    .into_iter()
+    .find(|(ext, _)| p.ends_with(ext))
+    .map(|(_, codec)| codec)
 }
 
 /// Reader methods that end the chain in a DataFrame: `load`, `table` and the
@@ -555,6 +620,12 @@ impl<'e> Chain<'e> {
     /// [`Self::format`] ([`SinkKind::Stored`] when unknown).
     pub fn sink_kind(&self) -> SinkKind {
         self.format().map_or(SinkKind::Stored, sink_kind)
+    }
+
+    /// What one partition written through the chain becomes, from [`Self::format`]'s
+    /// row ([`Format::lands`]); `None` when the format is unknown or has no row.
+    pub fn lands(&self) -> Option<Lands> {
+        self.format().and_then(lands)
     }
 
     /// The format of the files scanned, lower-cased: [`Self::format`], or for Auto
@@ -1059,6 +1130,31 @@ mod tests {
         );
         assert_eq!(sink_kind("Console"), SinkKind::Debug);
         assert_eq!(sink_kind("delta"), SinkKind::Stored);
+        assert_eq!(names(|f| f.lands == Lands::Connections), ["jdbc"]);
+        assert_eq!(names(|f| f.lands == Lands::Producers), ["kafka"]);
+        assert_eq!(
+            names(|f| f.lands == Lands::Nothing),
+            ["console", "memory", "noop"]
+        );
+        assert!(
+            FORMATS
+                .iter()
+                .all(|f| (f.lands == Lands::Files) == f.file_based)
+        );
+        assert!(
+            FORMATS
+                .iter()
+                .all(|f| (f.lands == Lands::Nothing) == (f.sink != SinkKind::Stored))
+        );
+        assert_eq!(lands("KAFKA"), Some(Lands::Producers));
+        assert_eq!(lands("delta"), None);
+        // the kafka row answers every other question like a format without a row
+        let kafka = format("kafka").unwrap();
+        assert!(!kafka.method && !kafka.file_based && !kafka.costly);
+        assert_eq!(kafka.sink, SinkKind::Stored);
+        assert!(
+            format_method("kafka").is_none() && !file_format("kafka") && !costly_format("kafka")
+        );
         assert!(is_read_terminal("load") && is_read_terminal("table") && is_read_terminal("avro"));
         assert!(!is_read_terminal("format") && !is_read_terminal("save"));
     }

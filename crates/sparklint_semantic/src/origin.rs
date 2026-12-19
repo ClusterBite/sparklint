@@ -30,6 +30,9 @@ pub enum Maker {
     /// A method of another library's class ([`crate::library`]) that returns a
     /// DataFrame.
     Library,
+    /// A pipeline-module function ([`crate::pipeline::MODULES`]: `dlt.read(..)`,
+    /// `dp.read_stream(..)`).
+    Pipeline,
 }
 
 /// How the rows of an origin are known.
@@ -52,6 +55,8 @@ pub enum Rows {
     /// Read by Spark (a table or file read, a concat, a query not read here): no
     /// starting facts.
     Read,
+    /// Read by Spark as a stream (`dlt.read_stream(name)`): the streaming fact set.
+    Stream,
     /// A builder whose keyword `kw` set to `True` makes a streaming frame
     /// (`spec.build(withStreaming=True)`).
     StreamingFlag(&'static str),
@@ -85,7 +90,7 @@ const fn data(pos: usize, kw: &'static str) -> Rows {
     }
 }
 
-use Maker::{Context, Library, PandasOnSpark, Session};
+use Maker::{Context, Library, PandasOnSpark, Pipeline, Session};
 
 /// Every origin.
 pub const ORIGINS: &[OriginRow] = &[
@@ -132,6 +137,11 @@ pub const ORIGINS: &[OriginRow] = &[
         Rows::StreamingFlag("withStreaming"),
         false,
     ),
+    // Pipeline reads of a dataset or table by name (`dlt` names; `dp.read*` is the
+    // Databricks re-export). `readStream` is an older `dlt` spelling of `read_stream`.
+    row(Pipeline, "read", Rows::Read, false),
+    row(Pipeline, "read_stream", Rows::Stream, false),
+    row(Pipeline, "readStream", Rows::Stream, false),
 ];
 
 impl OriginRow {
@@ -174,9 +184,15 @@ pub fn pandas_on_spark(q: &str) -> Option<&'static OriginRow> {
     origin(PandasOnSpark, q.strip_prefix("pyspark.pandas.")?)
 }
 
+/// The pipeline read a qualified name calls (`dlt.read_stream`,
+/// `pyspark.pipelines.read`).
+pub fn pipeline(q: &str) -> Option<&'static OriginRow> {
+    origin(Pipeline, crate::pipeline::function(q)?)
+}
+
 impl<'a> SemanticModel<'a> {
     /// The origin the call `e` makes: a session / context method on a typed receiver,
-    /// or a pandas-on-Spark function or class.
+    /// a pandas-on-Spark function or class, or a pipeline read.
     pub fn origin(&self, e: &Expr) -> Option<&'static OriginRow> {
         let Expr::Call(c) = e else { return None };
         if let Some(sc) = self.spark_call(e) {
@@ -189,7 +205,8 @@ impl<'a> SemanticModel<'a> {
                 return Some(o);
             }
         }
-        pandas_on_spark(&self.qualified_name(&c.func)?)
+        let q = self.qualified_name(&c.func)?;
+        pandas_on_spark(&q).or_else(|| pipeline(&q))
     }
 
     /// The facts the origin `o`, called as `c`, gives its result, starting from `base`
@@ -237,6 +254,7 @@ impl<'a> SemanticModel<'a> {
                     .find_keyword(kw)
                     .is_some_and(|k| matches!(&k.value, Expr::BooleanLiteral(b) if b.value));
             }
+            Rows::Stream => f.streaming = true,
             Rows::Read => {}
         }
         f
@@ -282,6 +300,7 @@ mod tests {
 
     const HEAD: &str = "from pyspark.sql import SparkSession\nimport pyspark.pandas as ps\n\
         import pyspark.pandas.frame as psf\nimport pandas as pd\nimport dbldatagen as dg\n\
+        import dlt\nfrom pyspark import pipelines as dp\n\
         spark = SparkSession.builder.getOrCreate()\nsc = spark.sparkContext\n\
         spec = dg.DataGenerator(spark)\nrows = [(1,), (2,)]\npdf = pd.DataFrame()\n";
 
@@ -418,6 +437,21 @@ mod tests {
             ("spark.table('t')", (None, None, F, F, F, F)),
             ("spec.build(withStreaming=True)", (None, None, F, F, F, T)),
             ("spec.build()", (None, None, F, F, F, F)),
+            ("dlt.read('t')", (Some("read"), None, F, F, F, F)),
+            ("dp.read('t')", (Some("read"), None, F, F, F, F)),
+            (
+                "dlt.read_stream('t')",
+                (Some("read_stream"), None, F, F, F, T),
+            ),
+            (
+                "dp.read_stream(name='t')",
+                (Some("read_stream"), None, F, F, F, T),
+            ),
+            (
+                "dlt.readStream('t')",
+                (Some("readStream"), None, F, F, F, T),
+            ),
+            ("dlt.expect('a', 'b')", (None, None, F, F, F, F)),
         ];
         for (call, want) in cases {
             assert_eq!(answer(call), *want, "{call}");
@@ -430,6 +464,10 @@ mod tests {
         assert!(pandas_on_spark("pyspark.pandas.read_csv").is_some_and(|o| o.label() == "read_*"));
         assert!(origin(Session, "table").is_none());
         assert!(origin(Library, "build").is_some());
+        assert!(pipeline("dlt.read").is_some_and(|o| !o.makes_rows() && !o.rebuild));
+        assert!(pipeline("pyspark.pipelines.read_stream").is_some_and(|o| o.rows == Rows::Stream));
+        assert!(pipeline("dlt.table").is_none());
+        assert!(pipeline("foo.read").is_none());
         let rebuilds: Vec<_> = ORIGINS
             .iter()
             .filter(|o| o.rebuild)
