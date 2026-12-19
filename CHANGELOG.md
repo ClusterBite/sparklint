@@ -7,6 +7,8 @@ output).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-19
+
 - PRF022 (off by default) no longer reports a `SELECT *` query whose result is assigned through a projection that is not the chain's last step (`y = x.select("a").filter("a > 1")`, then `y.write..`): the select already pruned the columns.
 - PRF010 no longer reports a `repartition(n)` before a Kafka write without a `topic` option (`df.repartition(8).write.format("kafka").option("kafka.bootstrap.servers", s).save()`, each row naming its topic): the partition count sets the number of producers there, not files, as it already did with a `topic` option.
 - PRF022 (off by default) now also reports a `SELECT *` query cached and then run right away (`spark.sql("SELECT * FROM t").cache().count()`): the cache still stores every column. It no longer reports a cache that comes after a `select(..)` of some columns (`spark.sql("SELECT * FROM t").select("a").cache()`): that cache holds only those columns.
