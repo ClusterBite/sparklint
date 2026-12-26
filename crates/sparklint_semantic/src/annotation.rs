@@ -21,6 +21,7 @@ use ruff_python_ast::{self as ast, Expr};
 use ruff_text_size::Ranged;
 
 use crate::api;
+use crate::look_alike;
 use crate::model::SemanticModel;
 use crate::returns::{Kind, Kinds, kind_of_ty};
 use crate::types::{Elem, Ty, TypeInfo};
@@ -228,6 +229,11 @@ impl Annotation {
                 if let Some(q) = &n.q {
                     if q.starts_with("py4j.") {
                         // JVM handles (`self._jdf: JavaObject`) are never Spark values.
+                        return Some(TypeInfo::certain(Ty::Object));
+                    }
+                    if look_alike::is(q) {
+                        // Another library's frame with Spark's method names, whatever
+                        // its uses look like.
                         return Some(TypeInfo::certain(Ty::Object));
                     }
                     return api::annotation_type(q).map(TypeInfo::certain);

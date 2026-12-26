@@ -18,7 +18,7 @@ use super::Rule;
 use super::helpers::*;
 use super::msg::Msg;
 use super::udf_target::{
-    Factory, PandasKind, UdfFn, decorated_udf, is_pandas_udf, shown_name, udf_target, wrapped_fns,
+    Factory, PandasKind, Resolved, UdfFn, decorated_udf, shown_name, udf_target, wrapped_fns,
 };
 use crate::checker::Checker;
 use crate::msg;
@@ -482,13 +482,6 @@ fn hit_text(h: &Hit) -> String {
     }
 }
 
-fn decorator_callee(d: &ast::Decorator) -> &Expr {
-    match &d.expression {
-        Expr::Call(c) => &c.func,
-        other => other,
-    }
-}
-
 // ------------------------------------------------------------------ UDF011
 
 #[derive(Clone, Copy)]
@@ -550,9 +543,7 @@ pub fn pandas_udf_call(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
         // every function the argument may be (each binding of a name)
         for w in &ut.resolved.fns {
             if let UdfFn::Def(f) = w.func
-                && f.decorator_list
-                    .iter()
-                    .any(|d| is_pandas_udf(ch, decorator_callee(d)))
+                && decorated_udf(ch, f, Factory::PandasUdf).is_some()
             {
                 continue; // reported by the decorator path
             }
@@ -597,13 +588,11 @@ fn report_udf012(ch: &mut Checker, hits: Vec<Hit>, sink: &str, name: &str) {
     }
 }
 
-/// Every function `arg` may be (each binding of a name), scanned per row.
-fn row_target(ch: &mut Checker, arg: &Expr, sink: &str) {
-    for w in wrapped_fns(ch, arg).fns {
+/// Every function `arg` may be (`fns`: each binding of a name), scanned per row.
+fn row_target(ch: &mut Checker, arg: &Expr, fns: Resolved, sink: &str) {
+    for w in fns.fns {
         if let UdfFn::Def(f) = w.func
-            && f.decorator_list
-                .iter()
-                .any(|d| is_pandas_udf(ch, decorator_callee(d)))
+            && decorated_udf(ch, f, Factory::PandasUdf).is_some()
         {
             continue; // a pandas UDF works on batches (UDF011)
         }
@@ -705,7 +694,7 @@ pub fn row_sink_call(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
         if t.factory == Factory::Udf
             && let Some(arg) = t.arg
         {
-            row_target(ch, arg, "udf");
+            row_target(ch, arg, t.resolved, "udf");
         }
         return;
     }
@@ -726,6 +715,7 @@ pub fn row_sink_call(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     {
         foreach_writer_class(ch, class);
     } else {
-        row_target(ch, arg, row.shown);
+        let fns = wrapped_fns(ch, arg);
+        row_target(ch, arg, fns, row.shown);
     }
 }

@@ -1,7 +1,12 @@
 //! UDF001 udf-has-builtin.
+//!
+//! The function is read through [`sparklint_semantic::fn_body`]: a body that does more than
+//! test, name values and return is never reported. Its `if` statements and an
+//! if-expression give the same [`Step`]s, so one policy ([`equivalent`]) judges both.
 
 use ruff_python_ast::{self as ast, CmpOp, Expr, Operator, Stmt};
 use ruff_text_size::{Ranged, TextRange};
+use sparklint_semantic::fn_body::{FnBody, Func, Next, Paths, Value};
 
 use super::Rule;
 use super::helpers::*;
@@ -41,25 +46,11 @@ pub fn udf_call(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     }
     let mut found = None;
     for w in &t.resolved.fns {
-        let (params, body): (Vec<String>, &Expr) = match w.func {
-            UdfFn::Lambda(l) => {
-                let params = l
-                    .parameters
-                    .as_ref()
-                    .map(|p| {
-                        p.iter_non_variadic_params()
-                            .map(|p| p.parameter.name.as_str().to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                (params, &l.body)
-            }
-            UdfFn::Def(def) => match single_return(def) {
-                Some((p, e)) => (p, e),
-                None => return,
-            },
+        let func = match w.func {
+            UdfFn::Lambda(l) => Func::Lambda(l),
+            UdfFn::Def(d) => Func::Def(d),
         };
-        let Some(builtin) = builtin_equivalent(ch, body, &params) else {
+        let Some(builtin) = builtin_equivalent(ch, func) else {
             return;
         };
         if found.is_some_and(|f| f != builtin) {
@@ -77,10 +68,7 @@ pub fn udf_decorator(ch: &mut Checker, f: &ast::StmtFunctionDef) {
     let Some(dec) = decorated_udf(ch, f, Factory::Udf).and_then(|t| t.decorator) else {
         return;
     };
-    let Some((params, body)) = single_return(f) else {
-        return;
-    };
-    if let Some(builtin) = builtin_equivalent(ch, body, &params) {
+    if let Some(builtin) = builtin_equivalent(ch, Func::Def(f)) {
         report(
             ch,
             builtin,
@@ -93,36 +81,37 @@ fn report(ch: &mut Checker, builtin: &str, range: TextRange) {
     ch.report(msg!(UDF001, range, builtin));
 }
 
-/// Parameters and the single returned expression of a def (docstring allowed).
-fn single_return(f: &ast::StmtFunctionDef) -> Option<(Vec<String>, &Expr)> {
-    let mut body = f.body.iter().filter(|s| {
-        !matches!(s, Stmt::Expr(e) if e.value.is_string_literal_expr())
-            && !matches!(s, Stmt::Pass(_))
-    });
-    let first = body.next()?;
-    if body.next().is_some() {
-        return None;
-    }
-    let Stmt::Return(r) = first else { return None };
-    let params = f
-        .parameters
-        .iter_non_variadic_params()
-        .map(|p| p.parameter.name.as_str().to_string())
-        .collect();
-    Some((params, r.value.as_deref()?))
+pub(super) struct Ctx<'c, 'a> {
+    pub(super) ch: &'c Checker<'a>,
+    pub(super) body: FnBody<'c>,
 }
 
-struct Ctx<'c, 'a> {
-    ch: &'c Checker<'a>,
-    params: &'c [String],
-}
-
-impl Ctx<'_, '_> {
-    fn is_param(&self, e: &Expr) -> bool {
-        matches!(e, Expr::Name(n) if self.params.iter().any(|p| p == n.id.as_str()))
+impl<'c> Ctx<'c, '_> {
+    /// `e` is still a parameter of the UDF (not a name the body rebinds).
+    pub(super) fn is_param(&self, e: &'c Expr) -> bool {
+        self.param(e).is_some()
     }
 
-    fn is_literal(e: &Expr) -> bool {
+    pub(super) fn param(&self, e: &'c Expr) -> Option<usize> {
+        self.body.param(self.ch.model, e)
+    }
+
+    /// `e` through the local names the body assigns once.
+    pub(super) fn follow(&self, e: &'c Expr) -> &'c Expr {
+        self.body.follow(self.ch.model, e)
+    }
+
+    /// `e` reads a local name that is no parameter or literal (`n = helper(s)`,
+    /// `s = s.strip()`): work the shape of `e` alone does not show.
+    fn reads_local_work(&self, e: &'c Expr) -> bool {
+        let mut found = false;
+        walk_exprs(e, &mut |x| {
+            found |= self.body.is_local(self.ch.model, x) && !self.simple(x);
+        });
+        found
+    }
+
+    pub(super) fn is_literal(e: &Expr) -> bool {
         matches!(
             e,
             Expr::StringLiteral(_)
@@ -132,16 +121,16 @@ impl Ctx<'_, '_> {
         ) || matches!(e, Expr::UnaryOp(u) if matches!(&*u.operand, Expr::NumberLiteral(_)))
     }
 
-    fn simple(&self, e: &Expr) -> bool {
-        self.is_param(e) || Self::is_literal(e)
+    fn simple(&self, e: &'c Expr) -> bool {
+        self.is_param(e) || Self::is_literal(self.follow(e))
     }
 
-    fn simple_args(&self, c: &ast::ExprCall) -> bool {
+    fn simple_args(&self, c: &'c ast::ExprCall) -> bool {
         c.arguments.args.iter().all(|a| self.simple(a))
             && c.arguments.keywords.iter().all(|k| self.simple(&k.value))
     }
 
-    fn mentions_param(&self, e: &Expr) -> bool {
+    fn mentions_param(&self, e: &'c Expr) -> bool {
         let mut found = false;
         walk_exprs(e, &mut |x| {
             if self.is_param(x) {
@@ -152,7 +141,7 @@ impl Ctx<'_, '_> {
     }
 
     /// Arithmetic over params and numeric literals.
-    fn arith(&self, e: &Expr) -> bool {
+    fn arith(&self, e: &'c Expr) -> bool {
         match e {
             Expr::BinOp(b) => {
                 matches!(
@@ -168,54 +157,208 @@ impl Ctx<'_, '_> {
                     && self.arith(&b.right)
             }
             Expr::UnaryOp(u) => self.arith(&u.operand),
-            Expr::NumberLiteral(_) => true,
+            other => self.is_param(other) || self.follow(other).is_number_literal_expr(),
+        }
+    }
+
+    /// A value `F.when(..)` takes as it is: a parameter, a literal or arithmetic on them.
+    fn plain_value(&self, e: &'c Expr) -> bool {
+        self.simple(e) || self.arith(e)
+    }
+
+    /// A test `F.when(..)` takes as it is: a comparison of plain values, or a parameter.
+    fn plain_test(&self, e: &'c Expr) -> bool {
+        match e {
+            Expr::Compare(t) => t.operands.iter().all(|o| self.plain_value(o)),
             other => self.is_param(other),
         }
     }
 
-    fn qualified(&self, e: &Expr) -> Option<String> {
+    pub(super) fn qualified(&self, e: &Expr) -> Option<String> {
         self.ch.model.qualified_name(e)
     }
+
+    /// `e` calls something no built-in is known for (`salt_of(s)`, `json.dumps(s)`,
+    /// `open(s).read()`): anything but string methods and conversions.
+    fn calls_other_code(&self, e: &Expr) -> bool {
+        let mut found = false;
+        walk_exprs(e, &mut |x| {
+            let Expr::Call(c) = x else { return };
+            found |= !match (self.qualified(&c.func).as_deref(), &*c.func) {
+                (Some(q), _) => matches!(
+                    q,
+                    "builtins.len"
+                        | "builtins.str"
+                        | "builtins.int"
+                        | "builtins.float"
+                        | "builtins.bytes"
+                        | "builtins.abs"
+                        | "builtins.round"
+                ),
+                (None, Expr::Attribute(a)) => {
+                    let name = a.attr.as_str();
+                    matches!(name, "encode" | "join" | "format") || str_method(name).is_some()
+                }
+                (None, _) => false,
+            };
+        });
+        found
+    }
 }
 
-/// The built-in Spark function a UDF body is equivalent to, if any.
-pub fn builtin_equivalent(ch: &Checker, body: &Expr, params: &[String]) -> Option<&'static str> {
-    if params.is_empty() {
+/// The built-in for a string (or date) method.
+pub(super) fn str_method(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "lower" | "casefold" => "F.lower()",
+        "upper" => "F.upper()",
+        "strip" => "F.trim()",
+        "lstrip" => "F.ltrim()",
+        "rstrip" => "F.rtrim()",
+        "title" | "capitalize" => "F.initcap()",
+        "startswith" => "Column.startswith()",
+        "endswith" => "Column.endswith()",
+        "replace" => "F.replace() / F.regexp_replace()",
+        "split" => "F.split()",
+        "zfill" => "F.lpad()",
+        "find" | "index" => "F.instr()",
+        "strftime" => "F.date_format()",
+        _ => return None,
+    })
+}
+
+/// The built-in Spark function the UDF's function is equivalent to, if any.
+fn builtin_equivalent<'c>(ch: &'c Checker, func: Func<'c>) -> Option<&'static str> {
+    let body = ch.model.fn_body(func);
+    if !body.takes_params() {
         return None;
     }
-    let cx = Ctx { ch, params };
-    equivalent(&cx, body)
+    let cx = Ctx { ch, body };
+    equivalent(&cx, &Arm::Paths(cx.body.paths()?))
 }
 
-fn equivalent(cx: &Ctx, e: &Expr) -> Option<&'static str> {
+/// What is returned from some point on: an expression (an if-expression's arm), or the
+/// paths below an `if` statement.
+pub(super) enum Arm<'b, 'c> {
+    Expr(&'c Expr),
+    Paths(Paths<'b, 'c>),
+}
+
+/// What an [`Arm`] does first.
+pub(super) enum Step<'b, 'c> {
+    None,
+    /// Returns this expression (no if-expression, local names followed).
+    Value(&'c Expr),
+    /// A test (never a `not`: its arms are swapped instead) decides.
+    Test {
+        test: &'c Expr,
+        holds: Arm<'b, 'c>,
+        fails: Arm<'b, 'c>,
+    },
+}
+
+impl<'b, 'c> Arm<'b, 'c> {
+    pub(super) fn step(&self, cx: &Ctx<'c, '_>) -> Option<Step<'b, 'c>> {
+        let (test, mut holds, mut fails) = match self {
+            Arm::Expr(e) => match cx.follow(e) {
+                Expr::If(i) => (&*i.test, Arm::Expr(&i.body), Arm::Expr(&i.orelse)),
+                Expr::NoneLiteral(_) => return Some(Step::None),
+                e => return Some(Step::Value(e)),
+            },
+            Arm::Paths(p) => match p.next()? {
+                Next::Value(Value::Expr(e)) => return Arm::Expr(e).step(cx),
+                Next::Value(Value::Bare | Value::End) => return Some(Step::None),
+                Next::Test { test, holds, fails } => (test, Arm::Paths(holds), Arm::Paths(fails)),
+            },
+        };
+        let mut test = cx.follow(test);
+        while let Expr::UnaryOp(u) = test
+            && u.op == ast::UnaryOp::Not
+        {
+            test = cx.follow(&u.operand);
+            std::mem::swap(&mut holds, &mut fails);
+        }
+        Some(Step::Test { test, holds, fails })
+    }
+
+    fn is_none(&self, cx: &Ctx<'c, '_>) -> bool {
+        matches!(self.step(cx), Some(Step::None))
+    }
+
+    /// Only plain values, behind plain tests.
+    fn is_plain(&self, cx: &Ctx<'c, '_>) -> bool {
+        match self.step(cx) {
+            Some(Step::None) => true,
+            Some(Step::Value(e)) => cx.plain_value(e),
+            Some(Step::Test { test, holds, fails }) => {
+                cx.plain_test(test) && holds.is_plain(cx) && fails.is_plain(cx)
+            }
+            None => false,
+        }
+    }
+}
+
+/// The built-in for what `arm` returns.
+fn equivalent<'c>(cx: &Ctx<'c, '_>, arm: &Arm<'_, 'c>) -> Option<&'static str> {
+    let (test, holds, fails) = match arm.step(cx)? {
+        Step::None => return None,
+        Step::Value(e) => return value_equivalent(cx, e),
+        Step::Test { test, holds, fails } => (test, holds, fails),
+    };
+    // `x is None` / `x is not None`
+    if let Expr::Compare(t) = test
+        && let [op @ (CmpOp::Is | CmpOp::IsNot)] = &*t.ops
+        && let Some(p) = cx.param(&t.operands[0])
+        && t.operands[1].is_none_literal_expr()
+    {
+        let (null, value) = if *op == CmpOp::Is {
+            (&holds, &fails)
+        } else {
+            (&fails, &holds)
+        };
+        let simple = match null.step(cx) {
+            Some(Step::None) => true,
+            Some(Step::Value(e)) => cx.simple(e),
+            _ => false,
+        };
+        // `x if x is not None else d`
+        if simple && matches!(value.step(cx), Some(Step::Value(v)) if cx.param(v) == Some(p)) {
+            return Some("F.coalesce()");
+        }
+        if null.is_none(cx) {
+            return equivalent(cx, value);
+        }
+    }
+    // null guard `x.upper() if x else None`
+    if cx.is_param(test) && fails.is_none(cx) {
+        return equivalent(cx, &holds);
+    }
+    (cx.plain_test(test) && holds.is_plain(cx) && fails.is_plain(cx))
+        .then_some("F.when().otherwise()")
+}
+
+/// The built-in for one returned expression.
+fn value_equivalent<'c>(cx: &Ctx<'c, '_>, e: &'c Expr) -> Option<&'static str> {
+    if cx.reads_local_work(e) {
+        return None;
+    }
     match e {
         Expr::Call(c) => {
             // str methods on a parameter
             if let Expr::Attribute(a) = &*c.func {
                 if cx.is_param(&a.value) && cx.simple_args(c) {
-                    let f = match a.attr.as_str() {
-                        "lower" | "casefold" => "F.lower()",
-                        "upper" => "F.upper()",
-                        "strip" => "F.trim()",
-                        "lstrip" => "F.ltrim()",
-                        "rstrip" => "F.rtrim()",
-                        "title" | "capitalize" => "F.initcap()",
-                        "startswith" => "Column.startswith()",
-                        "endswith" => "Column.endswith()",
-                        "replace" => "F.replace() / F.regexp_replace()",
-                        "split" => "F.split()",
-                        "zfill" => "F.lpad()",
-                        "find" | "index" => "F.instr()",
-                        "strftime" => "F.date_format()",
-                        _ => return None,
-                    };
-                    return Some(f);
+                    let name = a.attr.as_str();
+                    // `s.replace(a, b, n)`: the built-ins replace every match.
+                    if name == "replace" && c.arguments.len() > 2 {
+                        return None;
+                    }
+                    return str_method(name);
                 }
                 // hashlib.md5(x.encode()).hexdigest()
                 if a.attr.as_str() == "hexdigest"
                     && let Expr::Call(inner) = &*a.value
                     && let Some(q) = cx.qualified(&inner.func)
                     && cx.mentions_param(&a.value)
+                    && !inner.arguments.args.iter().any(|x| cx.calls_other_code(x))
                 {
                     return match q.as_str() {
                         "hashlib.md5" => Some("F.md5()"),
@@ -240,6 +383,9 @@ fn equivalent(cx: &Ctx, e: &Expr) -> Option<&'static str> {
                 }
                 "builtins.abs" if args_ok => Some("F.abs()"),
                 "builtins.round" if args_ok => Some("F.round()"),
+                // `str(b, "utf-8")`, `int(s, 16)`
+                "builtins.str" if args_ok && c.arguments.len() > 1 => Some("F.decode()"),
+                "builtins.int" if args_ok && c.arguments.len() > 1 => Some("F.conv()"),
                 "builtins.str" if args_ok => Some("Column.cast(\"string\")"),
                 "builtins.int" if args_ok => Some("Column.cast(\"int\")"),
                 "builtins.float" if args_ok => Some("Column.cast(\"double\")"),
@@ -247,7 +393,9 @@ fn equivalent(cx: &Ctx, e: &Expr) -> Option<&'static str> {
                 "math.sqrt" if args_ok => Some("F.sqrt()"),
                 "math.floor" if args_ok => Some("F.floor()"),
                 "math.ceil" if args_ok => Some("F.ceil()"),
-                "math.log" | "math.log10" | "math.log2" if args_ok => Some("F.log()"),
+                "math.log" if args_ok => Some("F.log()"),
+                "math.log10" if args_ok => Some("F.log10()"),
+                "math.log2" if args_ok => Some("F.log2()"),
                 "math.exp" if args_ok => Some("F.exp()"),
                 "math.pow" if args_ok => Some("F.pow()"),
                 "math.fabs" if args_ok => Some("F.abs()"),
@@ -264,6 +412,9 @@ fn equivalent(cx: &Ctx, e: &Expr) -> Option<&'static str> {
             if cx.is_param(&s.value)
                 && let Expr::Slice(sl) = &*s.slice
             {
+                if cx.calls_other_code(&s.slice) {
+                    return None;
+                }
                 return match sl.step.as_deref() {
                     None => Some("F.substring()"),
                     // `x[::-1]`
@@ -304,7 +455,8 @@ fn equivalent(cx: &Ctx, e: &Expr) -> Option<&'static str> {
                 }
                 CmpOp::In | CmpOp::NotIn
                     if cx.is_param(l)
-                        && matches!(r, Expr::List(_) | Expr::Tuple(_) | Expr::Set(_)) =>
+                        && matches!(r, Expr::List(_) | Expr::Tuple(_) | Expr::Set(_))
+                        && !cx.calls_other_code(r) =>
                 {
                     Some("Column.isin()")
                 }
@@ -317,47 +469,11 @@ fn equivalent(cx: &Ctx, e: &Expr) -> Option<&'static str> {
                 _ => None,
             }
         }
-        Expr::If(i) => {
-            // `x if x is not None else d` → coalesce
-            if let Expr::Compare(t) = &*i.test
-                && t.ops.len() == 1
-                && cx.is_param(&t.operands[0])
-                && t.operands[1].is_none_literal_expr()
-            {
-                let p = &t.operands[0];
-                let same = |e: &Expr| {
-                    cx.is_param(e)
-                        && e.as_name_expr().map(|n| &n.id) == p.as_name_expr().map(|n| &n.id)
-                };
-                match t.ops[0] {
-                    CmpOp::IsNot if same(&i.body) && cx.simple(&i.orelse) => {
-                        return Some("F.coalesce()");
-                    }
-                    CmpOp::Is if same(&i.orelse) && cx.simple(&i.body) => {
-                        return Some("F.coalesce()");
-                    }
-                    CmpOp::IsNot if i.orelse.is_none_literal_expr() => {
-                        return equivalent(cx, &i.body);
-                    }
-                    CmpOp::Is if i.body.is_none_literal_expr() => return equivalent(cx, &i.orelse),
-                    _ => {}
-                }
-            }
-            // null guard `x.upper() if x else None`
-            if cx.is_param(&i.test) && i.orelse.is_none_literal_expr() {
-                return equivalent(cx, &i.body);
-            }
-            let simple_or_arith = |e: &Expr| cx.simple(e) || cx.arith(e);
-            let test_ok = match &*i.test {
-                Expr::Compare(t) => t.operands.iter().all(simple_or_arith),
-                other => cx.is_param(other),
-            };
-            if test_ok && simple_or_arith(&i.body) && simple_or_arith(&i.orelse) {
-                return Some("F.when().otherwise()");
-            }
-            None
-        }
         Expr::BinOp(b) => {
+            // `a + b`: numbers or strings, and Spark's `+` does not join strings.
+            if b.op == Operator::Add && cx.is_param(&b.left) && cx.is_param(&b.right) {
+                return Some("Column + / F.concat()");
+            }
             if cx.arith(e) && cx.mentions_param(e) {
                 return Some("Column arithmetic (+ - * /)");
             }
@@ -375,7 +491,7 @@ fn equivalent(cx: &Ctx, e: &Expr) -> Option<&'static str> {
 }
 
 /// `re.match|search|fullmatch(<simple args>)` with a parameter among the arguments.
-fn is_re_test(cx: &Ctx, e: &Expr) -> bool {
+fn is_re_test<'c>(cx: &Ctx<'c, '_>, e: &'c Expr) -> bool {
     let Expr::Call(c) = e else { return false };
     matches!(
         cx.qualified(&c.func).as_deref(),

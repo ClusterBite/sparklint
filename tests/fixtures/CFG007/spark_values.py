@@ -2,8 +2,7 @@
 from pyspark.sql import SparkSession
 
 spark = SparkSession.builder.getOrCreate()
-# a fraction is an error in Spark: not read (written before the 1t below, which it
-# would otherwise set back: Databricks keys still count as a write)
+# a fraction is an error in Spark: not read, and never a write (on a Databricks key too)
 spark.conf.set("spark.databricks.adaptive.autoBroadcastJoinThreshold", "1.5g")
 spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "2g")  # expect: CFG007
 spark.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", "1t")  # expect: CFG007[error]

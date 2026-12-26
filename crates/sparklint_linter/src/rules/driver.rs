@@ -21,6 +21,7 @@ pub const RULES: &[Rule] = &[
     Rule::new("ACT003").call(topandas_unbounded).msgs(&[
         ACT003,
         ACT003_ARROW,
+        ACT003_MODEL,
         ACT003_PS,
         ACT003_REDUCED,
         ACT003_PS_REDUCED,
@@ -37,7 +38,7 @@ pub const RULES: &[Rule] = &[
         .msgs(&[ACT009_AGGREGATE, ACT009_INDEX, ACT009_LAST, ACT009_SLICE]),
     Rule::new("ACT011")
         .call(rdd_collect)
-        .msgs(&[ACT011, ACT011_STEPS]),
+        .msgs(&[ACT011, ACT011_FEW, ACT011_STEPS]),
 ];
 
 fn act009_expr(ch: &mut Checker, expr: &Expr) {
@@ -61,6 +62,12 @@ const ACT003_ARROW: Msg = Msg::new(
     ".toArrow() on an unbounded DataFrame materialises it in driver memory as one Arrow table.",
 )
 .help(ACT003_HELP);
+const ACT003_MODEL: Msg = Msg::new(
+    "ACT003",
+    "one-machine-model",
+    ".{method}() on an unbounded DataFrame materialises it in driver memory for a model library that runs on one machine.",
+)
+.help("Fine while the rows fit the driver: select only the columns the model uses, and sample (`.sample(..)`) or train with pyspark.ml or a distributed trainer once the table outgrows it.");
 const ACT003_PS: Msg = Msg::new(
     "ACT003",
     "unbounded-pandas-on-spark",
@@ -92,10 +99,15 @@ pub fn topandas_unbounded(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
         Some(Returns::Values) => true,
         _ => false,
     };
-    if !hit || sc.driver_sized() || call_run::rejected_on_stream(&sc) {
+    if !hit || ch.model.frame_size(sc.receiver).fits_driver() || call_run::rejected_on_stream(&sc) {
         return;
     }
-    let (m, sev) = topandas_message(sc.method, sc.receiver_ty.ty, sc.receiver_ty.facts.reduced);
+    let (mut m, mut sev) =
+        topandas_message(sc.method, sc.receiver_ty.ty, sc.receiver_ty.facts.reduced);
+    // sklearn and the like take their rows in driver memory: no Spark call to use instead.
+    if sev == Severity::Warning && super::platform::feeds_model(ch, expr.range()) {
+        (m, sev) = (&ACT003_MODEL, Severity::Info);
+    }
     ch.report(
         msg!(m, method_range(expr), method = sc.method)
             .with_site(expr.range())
@@ -349,7 +361,17 @@ pub fn collect_driver_compute(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) 
     if let Some(f) = fix {
         d = d.with_fix(f);
     }
-    ch.report(d);
+    ch.report(d.with_severity(act009_severity(ch)));
+}
+
+/// A test usually pulls a few rows it made itself, often by way of other files where the
+/// linter cannot see how many: there the finding is a note.
+fn act009_severity(ch: &Checker) -> Severity {
+    if sparklint_source::is_test_path(&ch.source.path) {
+        Severity::Info
+    } else {
+        Severity::Warning
+    }
 }
 
 /// `df.collect()[0]`, `[-1]` and `[:n]` (also through a name bound once to the
@@ -412,7 +434,7 @@ pub fn collect_subscript(ch: &mut Checker, s: &ast::ExprSubscript, expr: &Expr) 
             vec![Edit::replace(expr.range(), text)],
         ));
     }
-    ch.report(d);
+    ch.report(d.with_severity(act009_severity(ch)));
 }
 
 // ------------------------------------------------------------------ ACT011
@@ -430,6 +452,13 @@ const ACT011_STEPS: Msg = Msg::new(
     "{call} runs the RDD steps in Python workers: every row is pickled out of the JVM and back, one row at a time.",
 )
 .help("Write the steps as DataFrame operations (select, pyspark.sql.functions, groupBy().agg()) or mapInPandas / mapInArrow (Arrow batches), then collect; .rdd is also unavailable on Spark Connect, serverless and standard access mode.");
+
+const ACT011_FEW: Msg = Msg::new(
+    "ACT011",
+    "rdd-steps-few-rows",
+    "{call} runs the RDD steps in Python workers, for the few rows it returns.",
+)
+.help("Write the steps as DataFrame operations (select, pyspark.sql.functions); .rdd is unavailable on Spark Connect, serverless and standard access mode.");
 
 pub fn rdd_collect(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     let Some(sc) = ch.model.spark_call(expr) else {
@@ -463,7 +492,7 @@ pub fn rdd_collect(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     let (held, steps, base) = (under.held(), under.steps, under.first().frame);
     // A frame that fits on the driver (row bound, catalog metadata, local data) costs
     // nothing either way; DBX002 still reports the `.rdd` access.
-    if under.any_fits_driver() {
+    if under.any_fits_driver(ch.model) {
         return;
     }
     let direct = !steps;
@@ -471,6 +500,8 @@ pub fn rdd_collect(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
         return;
     }
     let call = describe::call(ch, expr);
+    // `take(5)` right on the frame's rows, or after per-row steps, reads a few of them.
+    let few = run_of_ty(Ty::Rdd, m).is_some_and(|r| r.probe) && ch.model.rdd_steps_stop_early(recv);
     let d = if direct && held {
         let fixed = describe::method(ch, base, m, Some(&c.arguments));
         msg!(ACT011, method_range(expr), call, fixed)
@@ -482,8 +513,15 @@ pub fn rdd_collect(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
             format!("Replace with `{text}`"),
             vec![Edit::replace(expr.range(), text)],
         ))
+    } else if few {
+        msg!(ACT011_FEW, method_range(expr), call)
     } else {
         msg!(ACT011_STEPS, method_range(expr), call)
+    };
+    let d = if few {
+        d.with_severity(Severity::Info)
+    } else {
+        d
     };
     ch.report(d);
 }

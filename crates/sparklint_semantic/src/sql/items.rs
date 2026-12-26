@@ -12,8 +12,12 @@
 
 use std::ops::Range;
 
+use super::clauses::{ClauseKind, Query};
 use super::{Kind, SqlText};
-use crate::aggregates::{Generator, Node, PerGroup, Tree, generators, list_per_group};
+use crate::aggregates::{
+    Dates, Distinct, Generator, Makes, Node, PerGroup, Tree, distinct_sets, generators, is_date_fn,
+    length, list_per_group, makes, nondeterministic, random_order,
+};
 
 /// Words between operands.
 const OPERATOR_WORDS: &[&str] = &[
@@ -36,11 +40,45 @@ const CONSTANT_WORDS: &[&str] = &[
     "CURRENT_TIMEZONE",
 ];
 
+/// Functions whose first argument can be a bare date part (`datediff(DAY, a, b)`).
+const DATE_PART_FNS: &[&str] = &[
+    "DATEADD",
+    "DATE_ADD",
+    "DATEDIFF",
+    "DATE_DIFF",
+    "TIMESTAMPADD",
+    "TIMESTAMPDIFF",
+];
+
+/// The date parts [`DATE_PART_FNS`] take.
+const DATE_PARTS: &[&str] = &[
+    "MICROSECOND",
+    "MILLISECOND",
+    "SECOND",
+    "MINUTE",
+    "HOUR",
+    "DAY",
+    "DAYOFYEAR",
+    "WEEK",
+    "MONTH",
+    "QUARTER",
+    "YEAR",
+];
+
 /// Words before a string that make a typed literal (`DATE '2024-01-01'`).
 const TYPED_LITERALS: &[&str] = &["DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "X"];
 
 /// Words that are never a bare alias at the end of an item.
 const NOT_ALIAS: &[&str] = &["END", "NULL", "NULLS", "TRUE", "FALSE"];
+
+/// Two row numbers stay different in the type `name` (lower-case): not in a boolean, nor in
+/// one so small that the numbers wrap around.
+pub(crate) fn keeps_row_numbers(name: &str) -> bool {
+    [
+        "int", "integer", "bigint", "long", "string", "decimal", "double",
+    ]
+    .contains(&name)
+}
 
 /// One expression of a SQL text (token range) read as a [`Tree`].
 pub(super) struct SqlTree<'t> {
@@ -81,13 +119,338 @@ impl SqlText {
             .collect()
     }
 
+    /// Whether the select list of some query block has a generator (`SELECT explode(xs)`).
+    pub(super) fn query_generators(&self) -> bool {
+        self.clauses()
+            .queries
+            .iter()
+            .filter_map(|q| q.clause(ClauseKind::Select))
+            .any(|l| self.makes_rows(&l.items))
+    }
+
+    /// One of the select items makes rows (`explode(sequence(1, n))`).
+    pub(super) fn makes_rows(&self, items: &[Range<usize>]) -> bool {
+        items
+            .iter()
+            .any(|r| !generators(&self.tree(r.clone(), true)).is_empty())
+    }
+
+    /// How many rows select items `items` make of each row ([`Makes`]).
+    pub(super) fn items_make(&self, items: &[Range<usize>]) -> Makes {
+        let each = items.iter().map(|r| makes(&self.tree(r.clone(), true)));
+        each.max().unwrap_or(Makes::One)
+    }
+
+    /// [`Self::items_make`] of the whole text read as a select list; a query is none.
+    pub(crate) fn select_list_makes(&self) -> Makes {
+        if !self.clauses().queries.is_empty() {
+            return Makes::One;
+        }
+        self.items_make(&self.clauses().items)
+    }
+
+    /// The whole text is one select item that numbers rows (`row_number() OVER (..) AS n`,
+    /// [`Self::numbers_rows_at`]).
+    pub(crate) fn numbers_rows(&self) -> Option<bool> {
+        let c = self.clauses();
+        match &c.items[..] {
+            [one] if c.queries.is_empty() => self.numbers_rows_at(one.clone(), true),
+            _ => None,
+        }
+    }
+
+    /// Tokens `r` (a select `item`, or an expression) are `row_number() OVER (..)`, also cast
+    /// to a type that keeps the numbers apart: `Some(true)` when it numbers the whole input,
+    /// `Some(false)` within each key, or when the keys are not known. `rank` and
+    /// `dense_rank` give tied rows one number.
+    pub(super) fn numbers_rows_at(&self, r: Range<usize>, item: bool) -> Option<bool> {
+        let r = if item {
+            self.tree(r, true).strip_item().0
+        } else {
+            r
+        };
+        let last = r.end.checked_sub(1)?;
+        let closes = |open: usize| {
+            self.punct_at(open, "(")
+                && (self.clauses().group_at(open)).is_some_and(|g| g.close == Some(last))
+        };
+        if matches!(self.word_at(r.start), Some("CAST" | "TRY_CAST")) && closes(r.start + 1) {
+            // `CAST(row_number() OVER (..) AS INT)`
+            let to = last.checked_sub(2)?;
+            let kept = self.word_at(to) == Some("AS")
+                && self
+                    .word_at(to + 1)
+                    .is_some_and(|t| keeps_row_numbers(&t.to_ascii_lowercase()));
+            return kept.then(|| self.numbers_rows_at(r.start + 2..to, false))?;
+        }
+        let over = r.start + 3;
+        let call = self.word_at(r.start) == Some("ROW_NUMBER")
+            && self.punct_at(r.start + 1, "(")
+            && self.punct_at(r.start + 2, ")")
+            && self.word_at(over) == Some("OVER")
+            // `OVER (..)`, `OVER w`
+            && (closes(over + 1) || last == over + 1);
+        let windows = call.then(|| self.windows())?;
+        Some(windows.iter().any(|w| w.over == over && w.global()))
+    }
+
+    /// How long the array is that the whole text computes.
+    pub(crate) fn array_length(&self) -> Makes {
+        length(&self.tree(0..self.toks.len(), false))
+    }
+
+    /// What the dates and intervals written in the text count in.
+    pub(crate) fn dates(&self) -> Option<Dates> {
+        self.dates_in(0..self.toks.len())
+    }
+
+    fn dates_in(&self, r: Range<usize>) -> Option<Dates> {
+        let (Some(a), Some(b)) = (self.toks.get(r.start), self.toks.get(r.end.checked_sub(1)?))
+        else {
+            return None;
+        };
+        let mut dated = false;
+        for i in r {
+            let Some(w) = self.word_at(i) else { continue };
+            // `to_date(..)`, `DATE '2024-01-01'`, `CAST(x AS DATE)`, `x::date`.
+            dated |= w == "INTERVAL"
+                || (is_date_fn(w)
+                    && (w == "CURRENT_DATE"
+                        || self.punct_at(i + 1, "(")
+                        || self.toks.get(i + 1).is_some_and(|t| t.kind == Kind::Str)))
+                || (w == "DATE"
+                    && (self.toks.len() == 1
+                        || i > 0
+                            && (self.word_at(i - 1) == Some("AS") || self.punct_at(i - 1, ":"))));
+        }
+        let text = self.raw[a.start..b.end].to_ascii_lowercase();
+        let clock = ["hour", "minute", "second"]
+            .iter()
+            .any(|u| text.contains(u));
+        dated.then_some(if clock { Dates::Clock } else { Dates::Days })
+    }
+
     /// How many values per group select items `items` have.
     pub(super) fn items_per_group(&self, items: &[Range<usize>]) -> PerGroup {
-        list_per_group(items.iter().map(|r| SqlTree {
-            t: self,
-            r: r.clone(),
-            item: true,
-        }))
+        list_per_group(items.iter().map(|r| self.tree(r.clone(), true)))
+    }
+
+    /// Whether the query has a global random order: the leading `ORDER BY` key of a
+    /// query block (subqueries and CTEs included) is a random order
+    /// ([`random_order`]: `ORDER BY rand()`, `ORDER BY rand() * 100`, `ORDER BY
+    /// uuid()`; not `ORDER BY ts + rand()`). Window specifications (`OVER (PARTITION
+    /// BY k ORDER BY rand())`) and `SORT BY` are not global sorts, and neither is a
+    /// capped block ([`Self::capped`]): Spark plans `ORDER BY .. LIMIT n` as a top-K
+    /// (`TakeOrderedAndProject`), n rows kept per task.
+    pub fn order_by_rand(&self) -> bool {
+        self.clauses()
+            .queries
+            .iter()
+            .filter(|q| !self.capped(q, 0))
+            .flat_map(|q| &q.clauses)
+            .filter(|c| c.kind == ClauseKind::OrderBy)
+            .filter_map(|c| c.items.first())
+            .any(|r| random_order(&self.tree(self.sort_key(r.clone()), false)))
+    }
+
+    /// The block's rows are cut by a `LIMIT n` (not `LIMIT ALL`): its own, or that of
+    /// the one block reading it (`SELECT * FROM (<block>) s LIMIT 10`, `WITH s AS
+    /// (<block>) SELECT a FROM s WHERE b LIMIT 10`) when that block only projects and
+    /// filters: Spark merges the two, so the limit reaches the block's sort.
+    fn capped(&self, q: &Query, depth: u32) -> bool {
+        if let Some(l) = q.clause(ClauseKind::Limit) {
+            return self.word_at(l.body.start) != Some("ALL");
+        }
+        let c = self.clauses();
+        let Some(g) = q.scope.filter(|_| depth < 8) else {
+            return false;
+        };
+        // The group holds this block only (no set operator).
+        if c.queries.iter().filter(|o| o.scope == Some(g)).count() != 1 {
+            return false;
+        }
+        let mut readers = c.queries.iter().filter(|o| {
+            o.clause(ClauseKind::From)
+                .is_some_and(|f| self.reads_group(f.body.clone(), g))
+        });
+        let (Some(o), None) = (readers.next(), readers.next()) else {
+            return false;
+        };
+        let plain = o.clauses.iter().all(|cl| {
+            matches!(
+                cl.kind,
+                ClauseKind::Select | ClauseKind::From | ClauseKind::Where | ClauseKind::Limit
+            )
+        });
+        let list = o.clause(ClauseKind::Select);
+        plain
+            && list.is_some_and(|l| {
+                self.word_at(l.body.start) != Some("DISTINCT")
+                    && self.items_per_group(&l.items) != PerGroup::Aggregate
+                    && !c
+                        .windows
+                        .iter()
+                        .any(|w| w.over.is_some_and(|i| l.body.contains(&i)))
+                    && !c.named.iter().any(|w| l.body.contains(&w.over))
+                    && l.items
+                        .iter()
+                        .all(|r| generators(&self.tree(r.clone(), true)).is_empty())
+            })
+            && self.capped(o, depth + 1)
+    }
+
+    /// The `FROM` body `f` reads the subquery in group `g` and nothing else: the group
+    /// itself (`(..) AS s`), or the name of the common table expression it defines,
+    /// read nowhere else in the statement.
+    fn reads_group(&self, f: Range<usize>, g: usize) -> bool {
+        let c = self.clauses();
+        if f.is_empty() {
+            return false;
+        }
+        if c.opened_at(f.start) == Some(g) {
+            return c.groups[g]
+                .close
+                .is_some_and(|e| e < f.end && self.alias_only(e + 1..f.end));
+        }
+        // `WITH name AS (<g>)`.
+        let name = self.ident_text(&self.toks[f.start]).to_ascii_lowercase();
+        self.cte_group(&name) == Some(g)
+            && self.alias_only(f.start + 1..f.end)
+            && (0..self.toks.len())
+                .filter(|&i| {
+                    matches!(self.toks[i].kind, Kind::Word | Kind::Ident)
+                        && self.ident_text(&self.toks[i]).eq_ignore_ascii_case(&name)
+                        && matches!(self.word_at(i.wrapping_sub(1)), Some("FROM" | "JOIN"))
+                })
+                .count()
+                == 1
+    }
+
+    /// Whether the whole text is one select item that is a random order
+    /// ([`random_order`]: `rand() * 100`, `uuid() AS id`); none for a query.
+    pub fn select_item_random_order(&self) -> bool {
+        let c = self.clauses();
+        c.queries.is_empty()
+            && matches!(c.items.as_slice(), [one] if random_order(&self.tree(one.clone(), true)))
+    }
+
+    /// Whether any item of the whole text read as a select list reads a random or
+    /// nondeterministic function ([`nondeterministic`]); none for a query.
+    pub fn select_list_nondeterministic(&self) -> bool {
+        let c = self.clauses();
+        c.queries.is_empty()
+            && c.items
+                .iter()
+                .any(|r| nondeterministic(&self.tree(r.clone(), true)))
+    }
+
+    /// The exact distinct aggregates of each query block (its select items, `HAVING`
+    /// and `ORDER BY`; a scalar subquery is its own block), or of the whole text read
+    /// as a select list (`selectExpr("..")`, `F.expr("..")`). An aggregate is a
+    /// distinct spelling of the aggregates catalogue or a catalogue aggregate called
+    /// with `DISTINCT` (`my_udf(DISTINCT a)` is none). Each one is its argument set as
+    /// a key: arguments lower-cased, backticks and spaces removed, sorted and joined by
+    /// `,`, so `COUNT(DISTINCT `A`)` and `sum(distinct a)` share a key (Spark groups
+    /// distinct aggregates by their argument set). Keys are unique per block, in text
+    /// order; blocks without one are left out.
+    pub fn distinct_sets(&self) -> Vec<Vec<String>> {
+        let c = self.clauses();
+        let blocks: Vec<Vec<SqlTree>> = if c.queries.is_empty() {
+            vec![c.items.iter().map(|r| self.tree(r.clone(), true)).collect()]
+        } else {
+            c.queries
+                .iter()
+                .map(|q| {
+                    q.clauses
+                        .iter()
+                        .flat_map(|cl| match cl.kind {
+                            ClauseKind::Select => cl
+                                .items
+                                .iter()
+                                .map(|r| self.tree(r.clone(), true))
+                                .collect(),
+                            ClauseKind::Having => vec![self.tree(cl.body.clone(), false)],
+                            ClauseKind::OrderBy => cl
+                                .items
+                                .iter()
+                                .map(|r| self.tree(self.sort_key(r.clone()), false))
+                                .collect(),
+                            _ => Vec::new(),
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        blocks
+            .iter()
+            .map(|trees| {
+                let mut keys: Vec<String> = Vec::new();
+                for d in trees.iter().flat_map(distinct_sets) {
+                    let new = match d {
+                        Distinct::Call(args) => {
+                            let mut cols: Vec<String> = args
+                                .iter()
+                                .map(|a| self.arg_key(a.r.clone()))
+                                .filter(|k| !k.is_empty())
+                                .collect();
+                            if cols.is_empty() {
+                                continue;
+                            }
+                            cols.sort();
+                            vec![cols.join(",")]
+                        }
+                        Distinct::Text(ks) => ks,
+                    };
+                    for k in new {
+                        if !keys.contains(&k) {
+                            keys.push(k);
+                        }
+                    }
+                }
+                keys
+            })
+            .filter(|keys| !keys.is_empty())
+            .collect()
+    }
+
+    /// The names the select item `r` is given.
+    pub(super) fn alias_of(&self, r: Range<usize>) -> Vec<String> {
+        let t = self.tree(r, true);
+        t.alias_names(t.strip_item().1)
+    }
+
+    fn tree(&self, r: Range<usize>, item: bool) -> SqlTree<'_> {
+        SqlTree { t: self, r, item }
+    }
+
+    /// An `ORDER BY` item without its `ASC` / `DESC` / `NULLS FIRST|LAST` tail.
+    fn sort_key(&self, r: Range<usize>) -> Range<usize> {
+        let mut end = r.end;
+        if end >= r.start + 2
+            && self.word_at(end - 2) == Some("NULLS")
+            && matches!(self.word_at(end - 1), Some("FIRST" | "LAST"))
+        {
+            end -= 2;
+        }
+        if end > r.start && matches!(self.word_at(end - 1), Some("ASC" | "DESC")) {
+            end -= 1;
+        }
+        r.start..end
+    }
+
+    /// Tokens `r` as a distinct-set key part: lower-cased, backticks and spaces removed.
+    fn arg_key(&self, r: Range<usize>) -> String {
+        if r.is_empty() {
+            return String::new();
+        }
+        let (s, e) = (self.toks[r.start].start, self.toks[r.end - 1].end);
+        self.raw
+            .get(s..e)
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '`')
+            .collect::<String>()
+            .to_lowercase()
     }
 
     fn is_word_tok(&self, i: usize) -> bool {
@@ -268,8 +631,13 @@ impl<'t> SqlTree<'t> {
             let Some(g) = self.t.clauses().group_at(r.start) else {
                 return Node::Other;
             };
-            if g.close != Some(r.end - 1) || g.query {
+            if g.close != Some(r.end - 1) {
                 return Node::Other;
+            }
+            // A scalar subquery: one value for the whole block (Spark rejects one that
+            // reads the block's ungrouped columns next to an aggregate).
+            if g.query {
+                return Node::Constant;
             }
             let items: Vec<_> = g.items.iter().filter(|x| !x.is_empty()).cloned().collect();
             return match items.as_slice() {
@@ -322,21 +690,36 @@ impl<'t> SqlTree<'t> {
                 _ => Node::Other,
             };
         }
+        // `timestampdiff(HOUR, min(t), max(t))`: the part is a word, not a column.
+        if DATE_PART_FNS.contains(&name)
+            && args.len() == 3
+            && args[0].len() == 1
+            && self
+                .word(args[0].start)
+                .is_some_and(|w| DATE_PARTS.contains(&w))
+        {
+            args.remove(0);
+        }
         // `count(DISTINCT k)`, `sum(ALL x)`.
+        let mut distinct = false;
         if let Some(first) = args.first_mut()
             && first.len() > 1
-            && matches!(self.word(first.start), Some("DISTINCT" | "ALL"))
+            && let Some(w @ ("DISTINCT" | "ALL")) = self.word(first.start)
         {
+            distinct = w == "DISTINCT";
             first.start += 1;
         }
         Node::Call {
             name: name.to_string(),
             args: args.into_iter().map(|x| self.at(x)).collect(),
+            distinct,
         }
     }
 }
 
 impl Tree for SqlTree<'_> {
+    const NAMES_COLUMNS: bool = false;
+
     fn node(&self) -> Node<Self> {
         if self.item {
             let (x, alias) = self.strip_item();
@@ -361,6 +744,16 @@ impl Tree for SqlTree<'_> {
             _ => Node::Operator(ops.into_iter().map(|r| self.at(r)).collect()),
         }
     }
+
+    fn int(&self) -> Option<i64> {
+        let t = self.t.toks.get(self.r.start)?;
+        let one = self.r.len() == 1 && t.kind == Kind::Number;
+        one.then(|| self.t.raw[t.start..t.end].parse().ok())?
+    }
+
+    fn dates(&self) -> Option<Dates> {
+        self.t.dates_in(self.r.clone())
+    }
 }
 
 #[cfg(test)]
@@ -370,6 +763,81 @@ mod tests {
 
     fn list(s: &str) -> PerGroup {
         SqlText::new(s).select_list_per_group()
+    }
+
+    /// Distinct aggregate keys per query block (or of a select-list text).
+    #[test]
+    fn distinct_sets_table() {
+        let v = |b: &[&[&str]]| -> Vec<Vec<String>> {
+            b.iter()
+                .map(|k| k.iter().map(|s| s.to_string()).collect())
+                .collect()
+        };
+        for (text, want) in [
+            (
+                "SELECT k, COUNT(DISTINCT a), count(distinct `B`), SUM(DISTINCT a), approx_count_distinct(c) FROM t GROUP BY k",
+                v(&[&["a", "b"]]),
+            ),
+            ("count(distinct b, a)", v(&[&["a,b"]])),
+            (
+                "count(DISTINCT a) AS n, sum(DISTINCT b) s, avg(c)",
+                v(&[&["a", "b"]]),
+            ),
+            (
+                "SELECT count(DISTINCT x) FROM (SELECT count(distinct y), count(distinct z) FROM t)",
+                v(&[&["x"], &["y", "z"]]),
+            ),
+            // A scalar subquery is its own block and does not split the outer one.
+            (
+                "SELECT count(DISTINCT a), (SELECT max(x) FROM u), count(DISTINCT b), count(DISTINCT c) FROM t",
+                v(&[&["a", "b", "c"]]),
+            ),
+            (
+                "SELECT count(DISTINCT a), (SELECT count(DISTINCT x) FROM u), count(DISTINCT b) FROM t",
+                v(&[&["a", "b"], &["x"]]),
+            ),
+            (
+                "SELECT count(DISTINCT a) FROM t UNION ALL SELECT count(DISTINCT b) FROM u",
+                v(&[&["a"], &["b"]]),
+            ),
+            (
+                "WITH c AS (SELECT count(DISTINCT a) n FROM t) SELECT count(DISTINCT b) FROM c",
+                v(&[&["b"], &["a"]]),
+            ),
+            // HAVING and ORDER BY aggregates join the block's aggregation.
+            (
+                "SELECT k, count(DISTINCT a) FROM t GROUP BY k HAVING count(DISTINCT b) > 1 ORDER BY count(DISTINCT c) DESC NULLS LAST",
+                v(&[&["a", "b", "c"]]),
+            ),
+            (
+                "SELECT round(sum(DISTINCT a) / 2), CASE WHEN count(DISTINCT b) > 1 THEN 1 END, count(DISTINCT c) FILTER (WHERE d > 0) FROM t",
+                v(&[&["a", "b", "c"]]),
+            ),
+            (
+                "SELECT count(distinct lower(a)), count(distinct é), count(DISTINCT *) FROM t",
+                v(&[&["lower(a)", "é", "*"]]),
+            ),
+            // Only catalogue aggregates: a UDF called with DISTINCT is none.
+            (
+                "SELECT count(DISTINCT a), array_join(collect_set(b), ','), my_udf(DISTINCT c), count(DISTINCT d) FROM t",
+                v(&[&["a", "d"]]),
+            ),
+            // Duplicate-agnostic aggregates lose DISTINCT in the optimizer.
+            (
+                "SELECT MAX(DISTINCT a), min(distinct b), collect_set(DISTINCT c), first(DISTINCT d), bool_or(DISTINCT e), count(DISTINCT f) FROM t",
+                v(&[&["f"]]),
+            ),
+            ("count(DISTINCT a) OVER (PARTITION BY k)", v(&[])),
+            ("SELECT DISTINCT a, b FROM t", v(&[])),
+            (
+                "SELECT 'count(distinct a)' FROM t -- count(distinct b)\n",
+                v(&[]),
+            ),
+            ("SELECT count(a), count(ALL b) FROM t", v(&[])),
+            ("count(DISTINCT)", v(&[])),
+        ] {
+            assert_eq!(SqlText::new(text).distinct_sets(), want, "{text}");
+        }
     }
 
     #[test]
@@ -384,6 +852,13 @@ mod tests {
             ("1 + sum(x)", Aggregate),
             ("-sum(x)", Aggregate),
             ("sum(x) / nullif(count(*), 0) AS r", Aggregate),
+            (
+                "timestampdiff(HOUR, max(t), current_timestamp()) AS h",
+                Aggregate,
+            ),
+            ("datediff(day, min(d), max(d))", Aggregate),
+            ("datediff(day, min(d), d)", Varies),
+            ("datediff(day, d)", Varies),
             ("cast(sum(x) AS DECIMAL(10, 2))", Aggregate),
             ("sum(x)::double", Aggregate),
             ("coalesce(max(d), DATE '2020-01-01')", Aggregate),

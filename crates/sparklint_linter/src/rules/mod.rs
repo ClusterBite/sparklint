@@ -30,10 +30,12 @@ pub mod correctness2;
 pub mod describe;
 pub mod driver;
 pub mod exec_context;
+pub(crate) mod experiment;
 pub mod flow;
 pub mod helpers;
 pub mod io;
 pub mod io_settings;
+pub mod json_paths;
 pub mod lineage;
 pub mod msg;
 pub mod pandas_on_spark;
@@ -42,12 +44,14 @@ pub mod pipelines;
 pub mod plan;
 pub mod plan_facts;
 pub mod platform;
+mod session_state;
 pub mod settings;
 pub mod style;
 pub mod style2;
 pub mod table_properties;
 pub mod truth_use;
 pub mod udf;
+pub mod udf_array;
 pub mod udf_init;
 pub mod udf_target;
 pub mod udf_types;
@@ -137,10 +141,12 @@ pub const TABLE: &[&[Rule]] = &[
     driver::RULES,
     perf::RULES,
     plan::RULES,
+    json_paths::RULES,
     lineage::RULES,
     writes::RULES,
     io::RULES,
     udf::RULES,
+    udf_array::RULES,
     udf_types::RULES,
     udf_init::RULES,
     config_stream::RULES,
@@ -221,6 +227,10 @@ pub struct CountVar {
     pub uses: u32,
     pub emptiness_uses: u32,
     pub logging_uses: u32,
+    /// The counted frame is cached: the count fills the cache for its other readers.
+    pub fills_cache: bool,
+    /// The count reads no rows (file metadata).
+    pub from_metadata: bool,
 }
 
 /// Per-file state of deferred rules.
@@ -236,11 +246,19 @@ pub struct State {
     pub prf012_seen: FxHashSet<TextRange>,
     /// PRF022: `SELECT *` results assigned to a binding, decided at the end.
     pub select_star: Vec<(BindingId, TextRange)>,
+    /// PRF027: random sorts held in a name, decided at the end by what caps its uses.
+    pub random_sorts: Vec<(flow::RowCap, crate::Diagnostic)>,
     /// Lower-cased names registered with `spark.udf.register` (UDF002).
     /// UDF011/UDF012 call sites already reported (a function can reach several sinks).
     pub udf_init_seen: FxHashSet<(TextRange, &'static str)>,
     /// The file's settings timeline (`settings::timeline`, built on first use).
     pub(crate) settings: std::cell::OnceCell<settings::Timeline>,
+    /// STM010: no streaming query of the file has a checkpoint (read on first use).
+    pub(crate) streams_uncheckpointed: std::cell::OnceCell<bool>,
+    /// DBX001 / DBX002: what ties the file to a cluster of its own ([`platform`]).
+    pub(crate) own_cluster: std::cell::OnceCell<platform::OwnCluster>,
+    /// Whether the file measures Spark ([`experiment`]), read on first use.
+    pub(crate) experiment: std::cell::OnceCell<experiment::Experiment>,
     /// IOD019: the file's writes and those setting their own row cap.
     pub record_caps: io::RecordCapWrites,
 }
@@ -248,7 +266,7 @@ pub struct State {
 /// Rules served by the shared def-use analyses (state built in [`init`], fed by
 /// every name load, read by the rules' finish hooks).
 const COUNT_VAR_RULES: &[&str] = &["ACT006", "ACT007"];
-const FLOW_RULES: &[&str] = &["PRF006", "PRF008", "PRF009", "PRF022"];
+const FLOW_RULES: &[&str] = &["PRF006", "PRF008", "PRF009", "PRF022", "PRF027"];
 
 pub(crate) fn init(ch: &mut Checker) {
     if ch.any_enabled(COUNT_VAR_RULES) {

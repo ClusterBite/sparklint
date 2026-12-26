@@ -21,7 +21,7 @@
 //! displays a cell's final value, a `try:` body probes for an error) is the linter's
 //! question, not this module's. A new effect call is one transform / call_run row.
 
-use ruff_python_ast::Expr;
+use ruff_python_ast::{self as ast, Expr};
 
 use crate::call_run::{self, Returns, RunKind, Unrun, run_of_ty};
 use crate::evidence::reports_on;
@@ -30,6 +30,7 @@ use crate::spark_call::SparkCall;
 use crate::sql::StatementKind;
 use crate::transform::{self, Narrow};
 use crate::types::Ty;
+use crate::values::Hops;
 
 /// What is lost when a call's value is dropped: [`SemanticModel::dropped`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,7 +72,17 @@ impl<'a> SemanticModel<'a> {
         let Some(sc) = self.spark_call(e) else {
             return Lost::Kept;
         };
-        if lost_job(&sc) {
+        // `spark.sql("REFRESH TABLE t").collect()`: the statement was the work, also when
+        // it is one this reader has no name for (`CALL ..`).
+        let answered = || {
+            (self.sql_behind(sc.receiver)).is_some_and(|c| {
+                self.sql_statement(c).is_some_and(|q| {
+                    let other = q.statement().kind == StatementKind::Other;
+                    q.row_steps().answer || other && !q.starts_unread()
+                })
+            })
+        };
+        if lost_job(&sc) && !answered() {
             return Lost::Job;
         }
         if let Some(lazy) = self.lazy_source_or_rdd(&sc, e) {
@@ -81,6 +92,22 @@ impl<'a> SemanticModel<'a> {
             return Lost::LazyStep(Lazy::Frame);
         }
         Lost::Kept
+    }
+
+    /// The `spark.sql(..)` call the frame `e` is, through a name.
+    fn sql_behind<'e>(&'e self, e: &'e Expr) -> Option<&'e ast::ExprCall> {
+        let c = self.value_of(e, Hops::DEFAULT).as_call_expr()?;
+        matches!(&*c.func, Expr::Attribute(a) if a.attr.as_str() == "sql").then_some(c)
+    }
+
+    /// The frame `e` is the answer of a SQL statement whose text is not in sight
+    /// (`spark.sql(query)`): it may be a query, or a command that is the work itself.
+    pub fn unread_statement(&self, e: &Expr) -> bool {
+        self.sql_behind(e).is_some_and(|c| {
+            // `f"{query}"`: the part that would say what it is, is not in sight.
+            self.sql_statement(c)
+                .is_none_or(|q| q.statement().kind == StatementKind::Other && q.starts_unread())
+        })
     }
 
     /// A dropped call that only defines data: a session / context / reader source or
@@ -201,6 +228,10 @@ spark.read.parquet('/r')
 spark.sql('SELECT a FROM t')
 spark.sql('CREATE TABLE t (a INT)')
 spark.sql('INSERT INTO t SELECT 1')
+spark.sql('REFRESH TABLE t').collect()
+spark.sql('USE SCHEMA s').collect()
+spark.sql('INSERT INTO t SELECT 1').collect()
+spark.sql('SELECT a FROM t').collect()
 spark.sparkContext.textFile('/r')
 rdd.map(len)
 rdd.cache()
@@ -255,6 +286,10 @@ len('x')
             ("spark.sql('SELECT a FROM t')", LazyStep(Source)),
             ("spark.sql('CREATE TABLE t (a INT)')", Kept),
             ("spark.sql('INSERT INTO t SELECT 1')", Kept),
+            ("spark.sql('REFRESH TABLE t').collect()", Kept),
+            ("spark.sql('USE SCHEMA s').collect()", Kept),
+            ("spark.sql('INSERT INTO t SELECT 1').collect()", Kept),
+            ("spark.sql('SELECT a FROM t').collect()", Job),
             ("spark.sparkContext.textFile('/r')", LazyStep(Rdd)),
             ("rdd.map(len)", LazyStep(Rdd)),
             ("rdd.cache()", Kept),

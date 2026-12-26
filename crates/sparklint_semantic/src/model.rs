@@ -120,6 +120,9 @@ pub struct CallSite {
     pub name: TextRange,
     /// Types of the positional arguments, as the walk saw them at the call.
     pub args: Vec<TypeInfo>,
+    /// How many items each positional argument can hold at most
+    /// ([`SemanticModel::item_count`]).
+    pub items: Vec<Option<u64>>,
 }
 
 /// One read of a name.
@@ -187,6 +190,16 @@ impl BranchInfo {
     }
 }
 
+/// Code that only runs once a test said the value of a name is not `None`
+/// (`if x is not None:`, `x and ..`, after `assert x` or `if x is None: return`).
+#[derive(Debug, Clone)]
+pub(crate) struct NotNone {
+    pub name: String,
+    /// The bindings reaching the name at the test: another binding is another value.
+    pub reaching: Vec<BindingId>,
+    pub region: TextRange,
+}
+
 /// One step of a branch path: (index into [`SemanticModel::branches`], arm index).
 pub type BranchStep = (u32, u32);
 
@@ -201,6 +214,12 @@ pub struct FunctionSummary {
     pub returns: TypeInfo,
     pub has_return_value: bool,
     pub annotated_return: Option<TypeInfo>,
+    /// How many rows the frames it returns hold ([`Facts::row_counts`]
+    /// (crate::facts::Facts::row_counts)), what all of them agree on. Filled for a
+    /// `-> DataFrame` annotation: the annotation says the type, the body the rows.
+    pub returned_rows: Option<crate::facts::Facts>,
+    /// Its body was walked to the end: what it returns is known.
+    pub walked: bool,
     pub is_udf: bool,
     pub range: TextRange,
 }
@@ -209,7 +228,10 @@ impl FunctionSummary {
     /// The effective return type.
     pub fn return_type(&self) -> TypeInfo {
         let mut t = if let Some(a) = self.annotated_return {
-            a
+            match self.returned_rows {
+                Some(rows) if self.walked && a.is_dataframe() => a.with_facts(rows),
+                _ => a,
+            }
         } else if self.has_return_value {
             self.returns
         } else {
@@ -217,7 +239,10 @@ impl FunctionSummary {
         };
         // Column identities are local to one call (a returned frame's origin may be a
         // parameter or an expression of this body): each call result is its own origin.
-        t.facts.columns = crate::facts::Columns::Unknown;
+        // Column names written out in the body are the same in every call.
+        if !t.facts.columns.is_fixed() {
+            t.facts.columns = crate::facts::Columns::Unknown;
+        }
         t
     }
 }
@@ -228,6 +253,10 @@ impl FunctionSummary {
 pub(crate) struct Callbacks {
     pub defs: FxHashMap<ScopeId, Vec<crate::callback::Called>>,
     pub lambdas: FxHashMap<TextSize, Vec<crate::callback::Called>>,
+    /// Defs handed to Spark to run on the executors (`udf(f)`, `rdd.map(f)`): their
+    /// parameters hold Python values, whatever the call of the wrapped function (a UDF
+    /// takes Columns) or a `Column` annotation says.
+    pub executor_defs: FxHashSet<ScopeId>,
 }
 
 /// Knowledge carried from the first inference pass into the second.
@@ -248,6 +277,14 @@ pub(crate) struct Prior {
     /// after the current statement are not known yet. Only bindings with a store or
     /// removal are listed; `None` in pass 1 itself (no count through stores then).
     pub stored_counts: Option<FxHashMap<(TextRange, BindingKind), crate::values::Count>>,
+    /// How each name holding a reader / writer or a dict literal is used, as pass 1's
+    /// finished model saw it ([`crate::reader`]); `None` in pass 1 itself.
+    pub holder_uses: Option<crate::reader::HolderUsesMap>,
+    /// [`SemanticModel::subclasses`] and [`SemanticModel::abstract_classes`] of pass 1.
+    pub subclasses: FxHashMap<ScopeId, Vec<ScopeId>>,
+    pub abstract_classes: FxHashSet<ScopeId>,
+    /// The temp views pass 1 saw registered ([`SemanticModel::views`]).
+    pub views: FxHashMap<String, Vec<(TextRange, crate::facts::Facts)>>,
 }
 
 /// The semantic model of one module: scopes, bindings, uses, loops and summaries,
@@ -266,6 +303,10 @@ pub struct SemanticModel<'a> {
     /// Every `x.partitionBy(..)` call, by range: the calls the window keys fact
     /// ([`crate::facts::PartitionKeys::Call`]) names (see [`crate::transform`]).
     pub(crate) partition_calls: FxHashMap<TextRange, &'a ruff_python_ast::ExprCall>,
+    /// Every call named like a narrow DataFrame step (`x.select(..)`,
+    /// `x.withColumn(..)`), by range: where a Column can be computed
+    /// ([`crate::computed_over`]).
+    pub(crate) frame_steps: FxHashMap<TextRange, &'a ruff_python_ast::ExprCall>,
     /// Every `def` statement, by its range (= the def binding's statement range):
     /// the body a fold splices for `df.transform(f)` ([`crate::fold`]).
     pub(crate) defs: FxHashMap<TextRange, &'a ruff_python_ast::StmtFunctionDef>,
@@ -277,26 +318,80 @@ pub struct SemanticModel<'a> {
     pub(crate) annotations: FxHashMap<TextRange, crate::annotation::Annotation>,
     /// Names whose item is assigned (`d[k] = v`, `d[k] += v`), by use offset.
     pub(crate) item_stores: FxHashSet<TextSize>,
+    /// Values assigned to something other than a name (`self.x = v`, `d[k] = v`,
+    /// `a, b = v`), by value range: also when a name holds them too (`x = self.x = v`).
+    pub(crate) stored_values: FxHashSet<TextRange>,
     /// What each in-place store puts into a container, by the container name's
     /// offset (see [`crate::values::Store`]).
     pub(crate) stores: FxHashMap<TextSize, crate::values::Store<'a>>,
     pub(crate) branches: Vec<BranchInfo>,
+    /// Where a test proves a name is not `None` (see [`crate::null_value`]).
+    pub(crate) not_none: Vec<NotNone>,
+    /// Module names some function assigns through `global`.
+    pub(crate) global_writes: FxHashSet<String>,
+    /// Bindings (by target range) tested with `isinstance` against a class of another
+    /// library (`isinstance(df, pl.DataFrame)`): the value may be no Spark object.
+    pub(crate) foreign_tested: FxHashSet<TextRange>,
+    /// Arguments of calls that give a Spark value (`df.filter(<here>)`,
+    /// `F.when(<here>, ..)`): the code there is Spark code, whatever `df` was guessed
+    /// from.
+    pub(crate) spark_args: Vec<TextRange>,
     pub(crate) functions: Vec<FunctionSummary>,
     pub(crate) func_by_scope: FxHashMap<ScopeId, usize>,
     pub(crate) class_attrs: FxHashMap<(ScopeId, String), TypeInfo>,
     pub(crate) class_methods: FxHashMap<(ScopeId, String), ScopeId>,
+    /// Expressions no pulled rows reach, with the depth and name hops the walk was at
+    /// ([`crate::pulled`]): a frame changed on many branches is reached again behind each.
+    pub(crate) not_pulled: std::cell::RefCell<FxHashSet<(TextRange, u32, u32)>>,
+    /// The classes of this file that name each class as a base.
+    pub(crate) subclasses: FxHashMap<ScopeId, Vec<ScopeId>>,
+    /// Classes made to be derived from: an `ABC` / `Protocol` base, an abstract method.
+    pub(crate) abstract_classes: FxHashSet<ScopeId>,
     pub(crate) arg_evidence: FxHashMap<ScopeId, Vec<TypeInfo>>,
     pub(crate) callbacks: Callbacks,
     pub(crate) prior: Prior,
     pub(crate) external: &'a dyn SummaryProvider,
+    /// Names (by offset) in `assert <name>.count() == 1`.
+    pub(crate) asserted_one_row: FxHashSet<TextSize>,
     /// `from pyspark.sql.functions import *` seen.
     pub(crate) star_functions: bool,
     /// `from delta.tables import *` (or `from delta import *`) seen: a bare
     /// `DeltaTable` is `delta.tables.DeltaTable`.
     pub(crate) star_delta: bool,
+    /// Every temp view registered in the module: name (lower-case) -> the registering
+    /// calls and their frames' facts (see [`Self::view_facts`]).
+    pub(crate) views: FxHashMap<String, Vec<(TextRange, crate::facts::Facts)>>,
+    /// The arguments of pipeline expectation decorators
+    /// ([`SemanticModel::makes_expectations`]).
+    pub(crate) expectations: Vec<&'a Expr>,
+    /// An untyped expression's chain is being read for its facts
+    /// (`SemanticModel::assume` in the oracle): not again from inside.
+    pub(crate) assuming: std::cell::Cell<bool>,
+    /// The untyped values of the names whose row counts are being asked for
+    /// (`beside_untyped`).
+    pub(crate) untyped_paths: std::cell::RefCell<Vec<Vec<BindingId>>>,
+    /// What the question being asked found so far, by expression and depth left
+    /// (`assume`): a name set on many branches is reached again behind each of them.
+    pub(crate) assumed: std::cell::RefCell<FxHashMap<(TextRange, u32), crate::facts::Facts>>,
+    /// The steps of a reader / writer chain are being walked ([`crate::reader`]): only
+    /// types are asked, and a read met on the way does not read its own chain.
+    pub(crate) walking_builder: std::cell::Cell<bool>,
+    /// The facts of each read already typed since the model was finished, by the range
+    /// of the call.
+    pub(crate) read_facts: std::cell::RefCell<FxHashMap<TextRange, crate::facts::Facts>>,
     /// Names registered with `spark.udf.register("name", ..)` in the module
     /// (lower-case, source order; see [`crate::udf_refs`]).
     pub(crate) registered_udfs: Vec<String>,
+    /// The names behind each known column list ([`crate::frame_names`]).
+    pub(crate) column_names: std::cell::RefCell<FxHashMap<crate::facts::Columns, Vec<String>>>,
+    /// Columns are asked for one round of the loops they are made in
+    /// ([`SemanticModel::made_alike`]).
+    pub(crate) one_round: std::cell::Cell<bool>,
+    /// How deep the name readers of [`crate::frame_names`] are nested right now, and
+    /// whether a `select` on an untyped frame is being read: a loop can make a value
+    /// reach itself.
+    pub(crate) names_depth: std::cell::Cell<u32>,
+    pub(crate) in_untyped: std::cell::Cell<bool>,
     /// Session-wide cache clears in the module (see [`Self::cache_clears`]).
     pub(crate) cache_clears: Vec<crate::transform::CacheClear>,
 }
@@ -313,23 +408,44 @@ impl<'a> SemanticModel<'a> {
             loops: Vec::new(),
             loop_nodes: FxHashMap::default(),
             partition_calls: FxHashMap::default(),
+            frame_steps: FxHashMap::default(),
             defs: FxHashMap::default(),
             calls: FxHashMap::default(),
             annotations: FxHashMap::default(),
             item_stores: FxHashSet::default(),
+            stored_values: FxHashSet::default(),
             stores: FxHashMap::default(),
             branches: Vec::new(),
+            not_none: Vec::new(),
+            global_writes: FxHashSet::default(),
+            foreign_tested: FxHashSet::default(),
+            spark_args: Vec::new(),
             functions: Vec::new(),
             func_by_scope: FxHashMap::default(),
             class_attrs: FxHashMap::default(),
             class_methods: FxHashMap::default(),
+            not_pulled: Default::default(),
+            subclasses: FxHashMap::default(),
+            abstract_classes: FxHashSet::default(),
             arg_evidence: FxHashMap::default(),
             callbacks: Callbacks::default(),
             prior: Prior::default(),
             external,
+            asserted_one_row: FxHashSet::default(),
             star_functions: false,
+            assuming: std::cell::Cell::new(false),
+            assumed: Default::default(),
+            untyped_paths: Default::default(),
+            walking_builder: std::cell::Cell::new(false),
+            read_facts: Default::default(),
+            views: FxHashMap::default(),
+            expectations: Vec::new(),
             star_delta: false,
             registered_udfs: Vec::new(),
+            column_names: Default::default(),
+            one_round: Default::default(),
+            names_depth: Default::default(),
+            in_untyped: Default::default(),
             cache_clears: Vec::new(),
         }
     }
@@ -381,6 +497,28 @@ impl<'a> SemanticModel<'a> {
         self.func_by_scope
             .get(&scope)
             .and_then(|i| self.functions.get(*i))
+    }
+
+    /// A call of method `name` on an instance of `class` may run another class's: one
+    /// derived from it in this file has its own, or the class is made to be derived from.
+    pub(crate) fn may_be_overridden(&self, class: ScopeId, name: &str) -> bool {
+        if self.abstract_classes.contains(&class) || self.prior.abstract_classes.contains(&class) {
+            return true;
+        }
+        let (mut todo, mut seen) = (vec![class], FxHashSet::default());
+        while let Some(c) = todo.pop() {
+            for map in [&self.subclasses, &self.prior.subclasses] {
+                for s in map.get(&c).into_iter().flatten() {
+                    if self.class_method(*s, name).is_some() {
+                        return true;
+                    }
+                    if seen.insert(*s) {
+                        todo.push(*s);
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// The body scope of method `name` of the class whose scope is `class`.
@@ -549,6 +687,8 @@ impl<'a> SemanticModel<'a> {
                 let mut r = f.return_type();
                 // The window keys fact names a call of this file.
                 r.facts.win_keys = r.facts.win_keys.exported();
+                // So do the parameters a result's rows depend on.
+                r.facts.few_when = r.facts.few_when.filter(|p| p.is_none_needed());
                 (!r.is_unknown()).then_some((p, r))
             })
             .collect()

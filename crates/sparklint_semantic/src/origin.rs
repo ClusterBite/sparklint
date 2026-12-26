@@ -10,12 +10,12 @@ use ruff_python_ast::{self as ast, Expr};
 use crate::facts::{Facts, Local};
 use crate::infer::call_arg;
 use crate::model::SemanticModel;
-use crate::sql::SqlText;
+use crate::sql::{QueryRows, SqlText};
 use crate::types::Ty;
 use crate::values::Hops;
 
 /// The largest `range(..)` with a row bound.
-const SMALL_RANGE: i64 = 10_000;
+pub(crate) const SMALL_RANGE: i64 = 10_000;
 
 /// Who makes the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,10 +227,13 @@ impl<'a> SemanticModel<'a> {
                 // dict's items are the columns.
                 f.bounded = match d {
                     Ty::Dict => None,
+                    // `createDataFrame(sc.parallelize(rows))`: the RDD's rows.
+                    Ty::Rdd => self.ty_of(data).facts.bounded,
                     _ => self.item_count(data, Hops::DEFAULT).at_most(),
                 };
                 f.row_limited = f.bounded.is_some();
                 f.local = f.bounded.is_some()
+                    || (d == Ty::Rdd && self.ty_of(data).facts.local)
                     || (Local::of_data(d) && !(lazy_range && self.builtin_range(data)));
             }
             Rows::Range => {
@@ -240,12 +243,31 @@ impl<'a> SemanticModel<'a> {
                 }
             }
             Rows::Sql { pos, kw } => {
-                let q = call_arg(c, pos, kw)
-                    .and_then(|q| self.resolve_text(q))
-                    .map(|t| SqlText::new(&t));
-                // The query's steps, folded like DataFrame steps.
-                if let Some(q) = q {
-                    f = q.row_steps().facts(f);
+                // The query's steps, folded like DataFrame steps. A text that differs per
+                // path (`q = "SHOW TABLES"`, else `q = f"SHOW TABLES IN {db}"`): what
+                // every one of them says.
+                let rows = |e: &Expr| {
+                    let text = SqlText::new(&self.resolve_text(e)?);
+                    Some(self.query_facts(&text.row_steps(), base))
+                };
+                if let Some(q) = call_arg(c, pos, kw) {
+                    let each = || {
+                        self.values_of(q, Hops::DEFAULT)?
+                            .into_iter()
+                            .map(rows)
+                            .collect::<Option<Vec<_>>>()?
+                            .into_iter()
+                            .reduce(Facts::meet)
+                    };
+                    // A text grown on some path (`q += " AND s = 'x'"`): what every
+                    // finished text says.
+                    let grown = || {
+                        self.grown_texts(q, Hops::DEFAULT)?
+                            .iter()
+                            .map(|t| self.query_facts(&SqlText::new(t).row_steps(), base))
+                            .reduce(Facts::meet)
+                    };
+                    f = rows(q).or_else(each).or_else(grown).unwrap_or(f);
                 }
             }
             Rows::StreamingFlag(kw) => {
@@ -260,6 +282,82 @@ impl<'a> SemanticModel<'a> {
         f
     }
 
+    /// The facts of a query's rows ([`crate::sql::QueryRows`]) starting from `base`: of
+    /// the temp view it reads, when the file makes that view ([`Self::view_facts`]), or
+    /// catalog metadata ([`catalog_relation`]).
+    pub fn query_facts(&self, q: &QueryRows, base: Facts) -> Facts {
+        let mut f = base;
+        if let Some(t) = &q.source {
+            if catalog_relation(t) {
+                f.local = true;
+            } else if let Some(v) = self.view_facts(t) {
+                f = v;
+            }
+        }
+        q.facts(f)
+    }
+
+    /// The row-count facts of the temp view `name` (lower-case), when this file
+    /// registers one: what every registration under that name agrees on. A name with an
+    /// unread part (`CREATE TEMP VIEW {name}`, `FROM {tbl}`: both read `{}`) is no name.
+    pub(crate) fn view_facts(&self, name: &str) -> Option<Facts> {
+        if name.contains('{') {
+            return None;
+        }
+        let views = if self.uses_final {
+            &self.views
+        } else {
+            // Mid-walk: the previous pass saw every registration.
+            &self.prior.views
+        };
+        let name = name.strip_prefix("global_temp.").unwrap_or(name);
+        let f = views
+            .get(name)?
+            .iter()
+            .map(|(_, f)| *f)
+            .reduce(Facts::meet)?;
+        Some(f.row_counts())
+    }
+
+    /// Whether `e` = `<session or reader>.table(name)` names a temp view this file
+    /// registers.
+    pub(crate) fn reads_own_view(&self, e: &Expr) -> bool {
+        let Expr::Call(c) = e else { return false };
+        matches!(&*c.func, Expr::Attribute(a) if a.attr.as_str() == "table")
+            && crate::call_arg(c, 0, "tableName")
+                .and_then(|n| self.exact_text(n))
+                .is_some_and(|n| {
+                    let n = n.to_lowercase();
+                    self.views
+                        .contains_key(n.strip_prefix("global_temp.").unwrap_or(&n))
+                })
+    }
+
+    /// The temp view the call `c` registers, if any: `df.createOrReplaceTempView("v")`,
+    /// `spark.sql("CREATE TEMP VIEW v AS SELECT ..")`.
+    pub fn registered_view(&self, c: &ast::ExprCall) -> Option<(String, Facts)> {
+        let Expr::Attribute(a) = &*c.func else {
+            return None;
+        };
+        let m = a.attr.as_str();
+        if crate::transform::frame_row(m)
+            .is_some_and(|r| r.effect == Some(crate::transform::Effect::View))
+        {
+            let name = call_arg(c, 0, "name").and_then(|n| self.exact_text(n))?;
+            let t = self.ty_of(&a.value);
+            let known = t.is_dataframe();
+            return Some((
+                name.to_ascii_lowercase(),
+                if known { t.facts } else { Facts::NONE },
+            ));
+        }
+        if m == "sql" && self.ty_of(&a.value).ty.is_session() {
+            let (name, rows) = self.sql_statement(c)?.temp_view()?;
+            return Some((name, self.query_facts(&rows, Facts::NONE)));
+        }
+        None
+    }
+
     /// `range(..)` on some path (the builtin).
     fn builtin_range(&self, e: &Expr) -> bool {
         self.known_values(e, Hops::DEFAULT).0.iter().any(|(v, _)| {
@@ -272,7 +370,7 @@ impl<'a> SemanticModel<'a> {
     /// `start=` / `end=` / `step=` keywords) when it is a constant of at most
     /// [`SMALL_RANGE`] rows. A step that is not a positive constant keeps
     /// `end - start` (an upper bound for any step).
-    fn range_rows(&self, c: &ast::ExprCall) -> Option<u64> {
+    pub(crate) fn range_rows(&self, c: &ast::ExprCall) -> Option<u64> {
         let start = call_arg(c, 0, "start").and_then(|a| self.const_int(a));
         let end = call_arg(c, 1, "end");
         let span = match (start, end) {
@@ -289,6 +387,33 @@ impl<'a> SemanticModel<'a> {
             .contains(&rows)
             .then_some(rows as u64)
     }
+}
+
+/// Whether the relation `name` (lower-case) is a database's own catalog, sized by the
+/// number of tables and columns, not by table data: `information_schema.tables`,
+/// `system.information_schema.columns`, `pg_catalog.pg_tables`, `sys.tables`.
+pub fn catalog_relation(name: &str) -> bool {
+    let mut parts = name.rsplit('.');
+    parts.next();
+    matches!(
+        parts.next(),
+        Some("information_schema" | "pg_catalog" | "sys")
+    )
+}
+
+/// Whether `name` (lower-case) is one of Oracle's dictionary views of tables and columns
+/// (`user_tables`, `all_tab_columns`, `tabs`): only a JDBC read can mean those.
+pub(crate) fn oracle_catalog(name: &str) -> bool {
+    let name = name.strip_prefix("sys.").unwrap_or(name);
+    name == "tabs"
+        || ["user_", "all_", "dba_"].iter().any(|p| {
+            name.strip_prefix(p).is_some_and(|n| {
+                matches!(
+                    n,
+                    "tables" | "tab_columns" | "tab_cols" | "views" | "objects" | "constraints"
+                )
+            })
+        })
 }
 
 #[cfg(test)]

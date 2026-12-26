@@ -60,6 +60,8 @@ pub enum IterKind {
     Range,
     /// Generated from bounds (`date_range`, a comprehension over `range`).
     Generated,
+    /// Picked by a comprehension out of things (`[c for c in df.columns if ..]`).
+    Picked,
     /// Collected from Spark (`collect()`, `toLocalIterator()`, `toPandas()`).
     Collected,
     /// Anything else (a call result, a parameter, `while`).
@@ -71,7 +73,7 @@ impl IterKind {
         match self {
             IterKind::Literal => "literal",
             IterKind::Range => "range",
-            IterKind::Generated => "generated",
+            IterKind::Generated | IterKind::Picked => "generated",
             IterKind::Collected => "collected",
             IterKind::Other => "other",
         }
@@ -82,7 +84,7 @@ impl IterKind {
         match self {
             IterKind::Literal => 0,
             IterKind::Other => 1,
-            IterKind::Range | IterKind::Generated => 2,
+            IterKind::Range | IterKind::Generated | IterKind::Picked => 2,
             IterKind::Collected => 3,
         }
     }
@@ -105,7 +107,7 @@ impl Iterable {
     pub fn unbounded(&self) -> bool {
         matches!(
             self.kind,
-            IterKind::Range | IterKind::Generated | IterKind::Collected
+            IterKind::Range | IterKind::Generated | IterKind::Picked | IterKind::Collected
         )
     }
 }
@@ -461,7 +463,12 @@ impl<'m, 'a> LoopCharacter<'m, 'a> {
                 } else if args.any(|a| {
                     // `base.join(spark.table(t), ..)`: a frame argument read per item
                     model.ty_of(a).ty == Ty::DataFrame && self.source_varies_at(a, targets, depth)
-                }) {
+                }) || (model
+                    .combine_sides(e)
+                    .and_then(|s| s.other().map(|o| o.arg)))
+                .is_some_and(|o| self.source_varies_at(o, targets, depth))
+                {
+                    // .. also one whose type is not known (`df.join(frames[t].select(k), ..)`)
                     return true;
                 }
                 e = recv;
@@ -469,7 +476,13 @@ impl<'m, 'a> LoopCharacter<'m, 'a> {
             }
             match e {
                 Expr::Attribute(a) => e = &a.value,
-                Expr::Subscript(s) => e = &s.value,
+                Expr::Subscript(s) => {
+                    // `frames[name]` picks another frame per item; `df[name]` is a column.
+                    if model.ty_of(&s.value).ty != Ty::DataFrame && self.varies(&s.slice) {
+                        return true;
+                    }
+                    e = &s.value;
+                }
                 Expr::Call(c) => {
                     // helper(t) / helper(f"db.{t}") / helper(frame_of_t) returning a
                     // DataFrame: a frame argument by its source (a fixed table re-read
@@ -630,9 +643,45 @@ impl SemanticModel<'_> {
     }
 }
 
+impl SemanticModel<'_> {
+    /// The most items a parameter holds, when `e` is one of a function this file only
+    /// ever calls directly, with a counted container in that place each time
+    /// (`encode(df, [0, 1])`).
+    fn passed_items(&self, e: &Expr) -> Option<u64> {
+        let Expr::Name(n) = e else { return None };
+        let b = self.single_binding(n)?;
+        let param = self.binding(b);
+        if param.kind != BindingKind::Param || self.mutated(b) {
+            return None;
+        }
+        let f = self.functions().iter().find(|f| f.scope == param.scope)?;
+        let at = f.params.iter().position(|(p, _)| *p == param.name)?;
+        let defs = self.bindings().iter().enumerate();
+        let mut most = None;
+        for (def, _) in defs.filter(|(_, d)| d.def_scope == Some(param.scope)) {
+            let def = def as BindingId;
+            if self.calls_of(def).count() != self.binding_uses(def).count() {
+                return None; // handed on by name: called with anything
+            }
+            for call in self.calls_of(def) {
+                most = most.max(Some((*call.items.get(at)?)?));
+            }
+        }
+        most
+    }
+}
+
 /// The iterable verdict for `it`, walked by the loop target `target` (`None`: no
 /// target to read, as in a `reduce`).
 fn iterable_over(model: &SemanticModel, it: &Expr, target: Option<&Expr>) -> Iterable {
+    let interval = target.is_some_and(interval_target) || interval_named(it);
+    if let Some(n) = model.passed_items(it) {
+        return Iterable {
+            kind: IterKind::Literal,
+            len: Some(n as usize),
+            interval,
+        };
+    }
     let kind = Classify { model }.iter(it, 0);
     // How many items: the one count in `values` (only a literal iterable has one).
     let len = match kind {
@@ -645,7 +694,7 @@ fn iterable_over(model: &SemanticModel, it: &Expr, target: Option<&Expr>) -> Ite
     Iterable {
         kind,
         len,
-        interval: target.is_some_and(interval_target) || interval_named(it),
+        interval,
     }
 }
 
@@ -936,7 +985,8 @@ impl Classify<'_, '_> {
                 };
                 match g.map(|g| (self.iter(&g.iter, depth + 1), g.ifs.is_empty())) {
                     Some((IterKind::Literal, true)) => IterKind::Literal,
-                    _ => IterKind::Generated,
+                    Some((IterKind::Range | IterKind::Generated, _)) => IterKind::Generated,
+                    _ => IterKind::Picked,
                 }
             }
             _ if self.collects(e) => IterKind::Collected,

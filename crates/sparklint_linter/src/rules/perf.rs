@@ -2,10 +2,13 @@
 
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::Ranged;
+use sparklint_semantic::computed_over::InputRows;
 use sparklint_semantic::condition::JoinCond;
+use sparklint_semantic::facts::PerKey;
 use sparklint_semantic::fold::{Fold, FoldStep};
+use sparklint_semantic::storage_level::StorageLevel;
 use sparklint_semantic::transform::Narrow;
-use sparklint_semantic::{Hops, SqlText, Ty, call_arg};
+use sparklint_semantic::{Ty, call_arg};
 
 use super::Rule;
 use super::helpers::*;
@@ -29,9 +32,12 @@ pub const RULES: &[Rule] = &[
     Rule::new("PRF003")
         .call(cartesian_join)
         .msgs(&[PRF003_CROSS_JOIN, PRF003_JOIN]),
-    Rule::new("PRF005")
-        .call(global_window)
-        .msgs(&[PRF005, PRF005_SQL]),
+    Rule::new("PRF005").call(global_window).msgs(&[
+        PRF005,
+        PRF005_SQL,
+        PRF005_GROUPS,
+        PRF005_WRITTEN,
+    ]),
     Rule::new("PRF031").call(running_collect_list).msgs(&[
         PRF031,
         PRF031_GLOBAL,
@@ -85,13 +91,25 @@ const PRF005: Msg = Msg::new(
     "global-window",
     "Window without partitionBy() moves all rows into a single partition.",
 )
-.help("Add Window.partitionBy(<key>) — or use df.agg(...) for global totals.");
+.help("Add Window.partitionBy(<key>) if the value may start again per key, or use df.agg(...) for global totals. A number that has to run over all rows is fine on a small table; on a large one use F.monotonically_increasing_id(), which needs no order.");
 const PRF005_SQL: Msg = Msg::new(
     "PRF005",
     "sql-global-window",
     "Window in SQL without PARTITION BY moves all rows into a single partition.",
 )
-.help("Add PARTITION BY <key> to the OVER clause — or use GROUP BY for global totals.");
+.help("Add PARTITION BY <key> to the OVER clause if the value may start again per key, or use GROUP BY for global totals. A number that has to run over all rows is fine on a small table; on a large one use monotonically_increasing_id(), which needs no order.");
+const PRF005_GROUPS: Msg = Msg::new(
+    "PRF005",
+    "global-window-over-groups",
+    "Window without a partition key over a grouped result: all groups go to a single partition. Fine for a few groups, slow for millions.",
+)
+.help("Leave it when the number of groups stays small (a ranking of categories, a daily total). Otherwise add a partition key.");
+const PRF005_WRITTEN: Msg = Msg::new(
+    "PRF005",
+    "global-window-over-written-rows",
+    "Window without a partition key over rows written in the code: one partition holds these few rows easily.",
+)
+.help("Fine as it is. Add a partition key before a real table takes the place of these rows.");
 const PRF031_HELP: &str = "For all values per key use df.groupBy(k).agg(F.sort_array(F.{name}(F.struct(order_col, value)))); for the last n values bound the frame, e.g. .rowsBetween(-n, Window.currentRow).";
 const PRF031: Msg = Msg::new(
     "PRF031",
@@ -155,6 +173,11 @@ pub fn withcolumn_in_loop(ch: &mut Checker, fold: &Fold) {
         return;
     };
     if !wc.on_frame {
+        return;
+    }
+    // One projection holds one generator: `explode` per column needs a step each.
+    let projection = wc.call.and_then(|c| ch.model.projection("withColumn", c));
+    if projection.is_some_and(|p| p.makes_rows(ch.model)) {
         return;
     }
     let rep = fold.repetition;
@@ -308,7 +331,7 @@ pub fn cartesian_join(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     if !sc.is_dataframe() {
         return;
     }
-    let (m, rt) = (sc.method, sc.receiver_ty);
+    let m = sc.method;
     let Some(other) = sc.arg(0, "other") else {
         return;
     };
@@ -320,22 +343,29 @@ pub fn cartesian_join(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     {
         return;
     }
-    let ot = ch.model.ty_of(other);
-    let (rs, os) = (rt.size(), ot.size());
+    let (rs, os) = (ch.model.frame_size(sc.receiver), ch.model.frame_size(other));
     if rs.one_row() || os.one_row() {
         return; // scalar broadcast idiom
     }
     let small = rs.broadcastable() || os.broadcastable();
-    let v = if m == "crossJoin" {
+    let named = m == "crossJoin";
+    // `a.crossJoin(F.broadcast(b))`: whoever wrote it says that `b` is small.
+    let marked = matches!(other, Expr::Call(c)
+        if ch.model.is_spark_function(&c.func, "broadcast"));
+    let v = if named {
         &PRF003_CROSS_JOIN
     } else {
         &PRF003_JOIN
     };
-    let mut d = msg!(v, method_range(expr));
-    if small {
-        d = d.with_severity(Severity::Info);
-    }
-    ch.report(d);
+    let d = msg!(v, method_range(expr));
+    ch.report(if small || named && marked {
+        d.with_severity(Severity::Info)
+    } else if named {
+        // Asked for by name, so no accident as a forgotten condition is.
+        d.with_severity(Severity::Warning)
+    } else {
+        d
+    });
 }
 
 // ------------------------------------------------------------------ PRF005
@@ -343,15 +373,15 @@ pub fn cartesian_join(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
 pub fn global_window(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     // SQL text of `F.expr(..)`, `df.selectExpr(..)` or `spark.sql(..)`: a window with
     // no partition keys, outside a grouped block (that one runs over the groups).
-    if ch
+    let input = ch
         .model
-        .sql_sites(expr)
-        .into_iter()
-        .filter_map(|s| s.text)
-        .any(|q| q.windows().iter().any(|w| w.global() && !w.grouped))
-    {
-        ch.report(msg!(PRF005_SQL, method_range(expr)));
-        return;
+        .sql_window_rows(expr)
+        .iter()
+        .filter(|(w, _)| w.global() && !w.grouped)
+        .map(|(_, rows)| Input::of(rows))
+        .max();
+    if let Some(input) = input {
+        return report_window(ch, expr, input, &PRF005_SQL);
     }
     let Some((_, _, m)) = method_call(expr) else {
         return;
@@ -368,17 +398,76 @@ pub fn global_window(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     if !ch.model.window_keys(w).global() {
         return;
     }
-    ch.report(msg!(PRF005, method_range(expr)));
+    let input = Input::of(&ch.model.computed_over(expr));
+    report_window(ch, expr, input, &PRF005);
+}
+
+/// What a global window runs over, least worth reporting first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Input {
+    /// A frame the query cuts to a few rows (`limit(10)`, a one-row aggregate).
+    Few,
+    /// Rows counted in the code (`createDataFrame([(1, "a"), (2, "b")])`): few, but they
+    /// may stand in for real data.
+    Written,
+    /// One row per group.
+    Groups,
+    /// Anything else, driver-built rows of an unknown number included.
+    Rows,
+}
+
+impl Input {
+    /// Of all the places the Column is computed at, the one most worth reporting.
+    fn of(places: &[InputRows]) -> Input {
+        let one = |p: &InputRows| {
+            let s = p.size();
+            if s.cut_to_few() {
+                Input::Few
+            } else if p.written_out() {
+                Input::Written
+            } else if s.per_key() == PerKey::Group {
+                Input::Groups
+            } else {
+                Input::Rows
+            }
+        };
+        places.iter().map(one).max().unwrap_or(Input::Rows)
+    }
+}
+
+fn report_window(ch: &mut Checker, expr: &Expr, input: Input, m: &'static Msg) {
+    match input {
+        Input::Few => {}
+        Input::Written => {
+            ch.report(msg!(PRF005_WRITTEN, method_range(expr)).with_severity(Severity::Info));
+        }
+        Input::Groups => {
+            ch.report(msg!(PRF005_GROUPS, method_range(expr)).with_severity(Severity::Info));
+        }
+        Input::Rows => ch.report(msg!(m, method_range(expr))),
+    }
 }
 
 // ------------------------------------------------------------------ PRF031
+
+/// A running array over at most this many rows is left alone: N rows make N·(N+1)/2 array
+/// elements, half a million here. Ten times the rows make fifty million, so unlike PRF005
+/// not every written-out `limit(n)` is few.
+const RUNNING_ARRAY_ROWS: u64 = 1_000;
+
+/// Every place the running array is computed at has at most [`RUNNING_ARRAY_ROWS`] rows.
+fn few_arrays(places: &[InputRows]) -> bool {
+    places.iter().all(|p| p.cut_to(RUNNING_ARRAY_ROWS))
+}
 
 /// `F.collect_list(x).over(w)` where `w` is ordered with the default frame (unbounded
 /// preceding .. current row) or an explicit frame that starts unbounded preceding and
 /// ends at a finite offset: every row gets its own, ever longer copy of the array, so a
 /// partition of N rows materialises O(N²) elements. Whole-partition and bounded frames
 /// are not reported. The same window in SQL text (`F.expr`, `selectExpr`, `spark.sql`)
-/// is read through [`SqlText::windows`].
+/// is read through [`sparklint_semantic::SqlText::windows`]. Quiet when every place the
+/// Column is computed at has few enough rows ([`RUNNING_ARRAY_ROWS`]); one row per group
+/// is not few here: an array per group over all groups is still quadratic.
 pub fn running_collect_list(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     if let Some((name, global)) = sql_running_collect(ch, expr) {
         let v = if global {
@@ -416,6 +505,9 @@ pub fn running_collect_list(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     if t.ty != Ty::WindowSpec || !f.win_ordered || (f.win_framed && !f.win_frame_growing) {
         return;
     }
+    if few_arrays(&ch.model.computed_over(expr)) {
+        return;
+    }
     let v = if !ch.model.window_keys(w).partitioned() {
         &PRF031_GLOBAL
     } else {
@@ -424,170 +516,54 @@ pub fn running_collect_list(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     ch.report(msg!(v, method_range(expr), name));
 }
 
-/// The first running array aggregate in the SQL text of `F.expr(..)`,
-/// `df.selectExpr(..)` or `spark.sql(..)`: (function name, window is global).
+/// The first running array aggregate over more than a few rows in the SQL text of
+/// `F.expr(..)`, `df.selectExpr(..)` or `spark.sql(..)`: (function name, window is global).
 fn sql_running_collect(ch: &Checker, expr: &Expr) -> Option<(String, bool)> {
-    ch.model
-        .sql_sites(expr)
-        .into_iter()
-        .filter_map(|s| s.text)
-        .find_map(|q| {
-            q.windows()
-                .iter()
-                .find_map(|w| Some((w.running_collect()?.to_string(), w.global())))
-        })
+    ch.model.sql_window_rows(expr).iter().find_map(|(w, rows)| {
+        let name = w.running_collect()?;
+        (!few_arrays(rows)).then(|| (name.to_string(), w.global()))
+    })
 }
 
 // ------------------------------------------------------------------ PRF029
 
-/// `df.persist(StorageLevel.MEMORY_AND_DISK_2)` (any `*_2`/`*_3` level, or
-/// `StorageLevel(.., replication>1)`), `spark.catalog.cacheTable(t, <replicated level>)`
-/// and SQL `CACHE TABLE .. OPTIONS ('storageLevel' '.._2')`: every cached block is
-/// stored (and sent over the network) twice, although recomputation already makes
-/// every level fault-tolerant.
-pub fn replicated_storage_level(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
-    let Some(sc) = ch
-        .model
-        .spark_call_named(expr, &["persist", "cacheTable", "sql"])
-    else {
+/// A cache made with a replicated storage level (`df.persist(StorageLevel.DISK_ONLY_2)`,
+/// see [`sparklint_semantic::storage_level`] for the calls and levels read): every
+/// cached block is stored (and sent over the network) twice, although recomputation
+/// already makes every level fault-tolerant. Quiet unless every level the call may get
+/// is replicated.
+pub fn replicated_storage_level(ch: &mut Checker, _: &ast::ExprCall, expr: &Expr) {
+    let Some(levels) = ch.model.cache_levels(expr) else {
         return;
     };
-    let level = match sc.method {
-        "persist" if sc.is_dataframe() || sc.class() == Ty::Rdd => sc
-            .arg(0, "storageLevel")
-            .and_then(|a| replicated_level(ch, a, Hops::DEFAULT)),
-        "cacheTable" if sc.class() == Ty::Catalog => sc
-            .arg(1, "storageLevel")
-            .and_then(|a| replicated_level(ch, a, Hops::DEFAULT)),
-        "sql" if sc.class().is_session() => ch
-            .model
-            .sql_query(c)
-            .and_then(|q| sql_cache_level(&q))
-            .map(|l| {
-                let n = replication_of(&l).unwrap_or(2);
-                (l, n)
-            }),
-        _ => None,
-    };
-    let Some((name, n)) = level else {
+    if !levels.iter().all(StorageLevel::replicated) {
         return;
-    };
-    let times = if n == 2 {
-        "twice".to_string()
-    } else {
-        format!("{n} times")
-    };
+    }
     let v = if ch.model.runs(expr.start()).repeats() {
         &PRF029_LOOP
     } else {
         &PRF029
     };
-    let base = name
-        .strip_suffix("_2")
-        .or_else(|| name.strip_suffix("_3"))
-        .filter(|b| !b.is_empty() && !b.starts_with("StorageLevel("))
-        .unwrap_or("MEMORY_AND_DISK");
-    ch.report(msg!(v, method_range(expr), level = name, times, base));
+    let level = either(levels.iter().map(|l| l.name.clone()));
+    let times = either(levels.iter().map(|l| match l.replication {
+        2 => "twice".to_string(),
+        n => format!("{n} times"),
+    }));
+    let base = either(levels.iter().map(|l| {
+        l.unreplicated_name()
+            .unwrap_or("MEMORY_AND_DISK")
+            .to_string()
+    }));
+    ch.report(msg!(v, method_range(expr), level, times, base));
 }
 
-/// `MEMORY_AND_DISK_2` → 2, `DISK_ONLY_3` → 3.
-fn replication_of(level: &str) -> Option<i64> {
-    let (head, n) = level.rsplit_once('_')?;
-    if head.is_empty() {
-        return None;
-    }
-    match n {
-        "2" => Some(2),
-        "3" => Some(3),
-        _ => None,
-    }
-}
-
-/// A `pyspark.StorageLevel` expression with replication > 1 → (display name, replication).
-fn replicated_level(ch: &Checker, e: &Expr, hops: Hops) -> Option<(String, i64)> {
-    match e {
-        Expr::Attribute(a) => {
-            let q = ch.model.qualified_name(e)?;
-            let (cls, attr) = q.rsplit_once('.')?;
-            if !is_storage_level_class(cls) || attr != a.attr.as_str() {
-                return None;
-            }
-            replication_of(attr).map(|n| (attr.to_string(), n))
+/// The different texts, in order: `a`, `a or b`.
+fn either(texts: impl Iterator<Item = String>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for t in texts {
+        if !out.contains(&t) {
+            out.push(t);
         }
-        Expr::Call(call) => {
-            let q = ch.model.qualified_name(&call.func)?;
-            if !is_storage_level_class(&q) {
-                return None;
-            }
-            let n = i64::try_from(ch.model.const_int(call_arg(call, 4, "replication")?)?).ok()?;
-            (n > 1).then(|| (format!("StorageLevel(..., replication={n})"), n))
-        }
-        Expr::Name(_) => {
-            let (v, h) = ch.model.hop_one(e, hops)?;
-            replicated_level(ch, v, h)
-        }
-        _ => None,
     }
-}
-
-fn is_storage_level_class(q: &str) -> bool {
-    matches!(
-        q,
-        "pyspark.StorageLevel" | "pyspark.storagelevel.StorageLevel"
-    )
-}
-
-/// `CACHE [LAZY] TABLE t OPTIONS ('storageLevel' 'MEMORY_AND_DISK_2')` → the
-/// replicated level.
-fn sql_cache_level(q: &SqlText) -> Option<String> {
-    if q.keyword() != Some("CACHE") {
-        return None;
-    }
-    let level = q
-        .properties("OPTIONS")
-        .into_iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("storageLevel"))?
-        .1
-        .to_ascii_uppercase();
-    replication_of(&level).map(|_| level)
-}
-
-#[cfg(test)]
-mod prf029_tests {
-    use super::{replication_of, sql_cache_level};
-    use sparklint_semantic::SqlText;
-
-    #[test]
-    fn replicated_levels() {
-        assert_eq!(replication_of("MEMORY_AND_DISK_2"), Some(2));
-        assert_eq!(replication_of("DISK_ONLY_3"), Some(3));
-        assert_eq!(replication_of("MEMORY_AND_DISK"), None);
-        assert_eq!(replication_of("_2"), None);
-        assert_eq!(replication_of("OFF_HEAP"), None);
-    }
-
-    #[test]
-    fn sql_cache_options() {
-        let l = |s: &str| sql_cache_level(&SqlText::new(s));
-        assert_eq!(
-            l("CACHE TABLE t OPTIONS ('storageLevel' 'MEMORY_AND_DISK_2')").as_deref(),
-            Some("MEMORY_AND_DISK_2")
-        );
-        assert_eq!(
-            l("cache lazy table t options ('storagelevel'='disk_only_3') select * from s")
-                .as_deref(),
-            Some("DISK_ONLY_3")
-        );
-        assert_eq!(
-            l("  CACHE TABLE t OPTIONS (\"storageLevel\" \"MEMORY_ONLY_2\")").as_deref(),
-            Some("MEMORY_ONLY_2")
-        );
-        assert_eq!(
-            l("CACHE TABLE t OPTIONS ('storageLevel' 'MEMORY_AND_DISK')"),
-            None
-        );
-        assert_eq!(l("CACHE TABLE t"), None);
-        assert_eq!(l("SELECT 'storageLevel' AS k, 'MEMORY_ONLY_2' AS v"), None);
-        assert_eq!(l("UNCACHE TABLE t"), None);
-    }
+    out.join(" or ")
 }

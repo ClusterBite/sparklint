@@ -46,12 +46,14 @@ use ruff_text_size::Ranged;
 
 use crate::call_run::{Recv, Returns, Run};
 use crate::constant::int_literal;
+use crate::facts::Facts;
 use crate::model::{BindingId, SemanticModel};
 use crate::pandas_api::{self, Shape};
 use crate::returns::{self, Items};
 use crate::size::Size;
 use crate::spark_call::attribute_call;
 use crate::types::{Elem, Ty};
+use crate::values::Hops;
 
 /// What an expression holds after the rows' path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -426,7 +428,7 @@ impl<'a> SemanticModel<'a> {
             recv,
             method: run.method,
             run: run.run,
-            size: sc.size(),
+            size: self.frame_size(sc.receiver),
         })
     }
 
@@ -545,10 +547,22 @@ impl<'a> SemanticModel<'a> {
     where
         'a: 'e,
     {
-        let mut out = Vec::new();
-        if depth > MAX_DEPTH {
-            return out;
+        let key = (e.range(), depth, hops);
+        if depth > MAX_DEPTH || self.not_pulled.borrow().contains(&key) {
+            return Vec::new();
         }
+        let out = self.pulled_step(e, depth, hops);
+        if out.is_empty() && self.uses_final {
+            self.not_pulled.borrow_mut().insert(key);
+        }
+        out
+    }
+
+    fn pulled_step<'e>(&self, e: &'e Expr, depth: u32, hops: u32) -> Vec<Pulled<'e>>
+    where
+        'a: 'e,
+    {
+        let mut out = Vec::new();
         if let Some(p) = self.pull_call(e) {
             let holds = self.pull_holds(&p);
             out.push(Pulled {
@@ -651,6 +665,53 @@ impl<'a> SemanticModel<'a> {
     }
 }
 
+impl SemanticModel<'_> {
+    /// The size of the frame `e` with the whole file known: its type's, or what only the
+    /// finished model can say of a name: every value it holds fits the driver when typed
+    /// again (a name is typed before the items later added to a list it selects), or an
+    /// `assert e.count() == 1` ran before on the same rows. Rules about the size of a frame
+    /// ask this; type inference reads the facts.
+    pub fn frame_size(&self, e: &Expr) -> Size {
+        // `self.spark.sql("SELECT 1").alias("n")` beside a frame: of unknown type, but its
+        // chain says how many rows it has.
+        let t = self.ty_of(e);
+        let size = match t.is_unknown() {
+            true => Size::of(&self.frame_facts(e)),
+            false => t.size(),
+        };
+        let Expr::Name(n) = e else { return size };
+        if size.fits_driver() {
+            return size;
+        }
+        if self.asserted_one_row(n) {
+            return size.asserted_one_row();
+        }
+        self.values_of(e, Hops::DEFAULT)
+            .and_then(|vs| vs.iter().map(|v| self.ty_of(v).facts).reduce(Facts::meet))
+            .map(|f| Size::of(&f))
+            .filter(|s| s.fits_driver())
+            .unwrap_or(size)
+    }
+
+    fn asserted_one_row(&self, n: &ast::ExprName) -> bool {
+        let Some(here) = self.use_site(n) else {
+            return false;
+        };
+        let [b] = here.reaching.as_slice() else {
+            return false;
+        };
+        let arms = self.branch_path(n.range.start());
+        self.binding_uses(*b).any(|u| {
+            let at = u.range.start();
+            self.asserted_one_row.contains(&at)
+                && at < n.range.start()
+                && u.scope == here.scope
+                // The assert ran whenever this code does.
+                && self.branch_path(at).iter().all(|s| arms.contains(s))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +778,18 @@ mod tests {
     }
 
     /// One case per path shape (and per way a step drops).
+    /// A frame changed on every branch of a loop: 40 values behind each of its names.
+    /// Following each way on its own takes minutes.
+    #[test]
+    fn many_branches() {
+        let branches: String = (0..40)
+            .map(|i| format!("    elif op == {i}:\n        d = d.withColumn('c{i}', d.a)\n"))
+            .collect();
+        let src = format!("d = df\nfor op in ops:\n    if op:\n        d = d.limit(3)\n{branches}");
+        assert_eq!(ways(&format!("{src}d.select('a')")), vec![]);
+        assert_eq!(ways(&format!("{src}[r for r in d.collect()]")).len(), 1);
+    }
+
     #[test]
     fn path_shapes() {
         use Holds::*;

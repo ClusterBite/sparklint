@@ -10,12 +10,12 @@ use sparklint_semantic::udf_refs::{UdfCall, UdfRef, UdfRefs};
 use sparklint_semantic::{Hops, SqlSiteKind, SqlText, Ty, call_arg};
 
 use super::Rule;
-use super::describe::short;
+use super::describe::{args, short};
 use super::helpers::*;
 use super::msg::Msg;
 use super::plan_facts::small_side;
 use super::udf_target::{Factory, PandasKind, Shape, UdfFn, UdfTarget, decorated_udf, udf_target};
-use crate::checker::{Checker, Node};
+use crate::checker::Checker;
 use crate::diagnostic::Severity;
 use crate::msg;
 
@@ -33,13 +33,13 @@ pub const RULES: &[Rule] = &[
 const UDF002: Msg = Msg::new(
     "UDF002",
     "filter-predicate",
-    "UDF {name}() used as a filter predicate — Spark cannot push it into the scan (no file or row-group skipping on it) and runs Python on every remaining row.",
+    "UDF {name} used as a filter predicate — Spark cannot push it into the scan (no file or row-group skipping on it) and runs Python on every remaining row.",
 )
 .help("Rewrite the predicate with built-in functions. Splitting it does not help: Spark already applies the native conditions of a filter before the UDF.");
 const UDF014: Msg = Msg::new(
     "UDF014",
     "join-condition",
-    "UDF {name}() in {place} — Spark can't derive a join key from it, so it runs a nested-loop / cartesian join and calls Python once per row PAIR.",
+    "UDF {name} in {place} — Spark can't derive a join key from it, so it runs a nested-loop / cartesian join and calls Python once per row PAIR.",
 )
 .help("Join on a cheap equality key first (a blocking key, token or floor(x / bin)), then filter the candidate pairs with the UDF; or use built-ins (levenshtein, soundex) in the condition.");
 const UDF006_HELP: &str = "Pass returnType: F.udf(fn, \"long\") / @F.udf(\"double\") / spark.udf.register(\"n\", fn, \"int\").";
@@ -70,12 +70,15 @@ fn udf006_stmt(ch: &mut Checker, stmt: &Stmt) {
 
 // ------------------------------------------------------------------ UDF002
 
-/// How a UDF reference is named in a message: the called UDF as written, or the name
-/// SQL text calls it by.
+/// How a UDF reference is named in a message: the called UDF as written (`is_ok()`), the
+/// factory of one made in place (`F.udf(…)`), or the name SQL text calls it by.
 fn udf_name(ch: &Checker, r: &UdfRef) -> String {
     match &r.call {
-        UdfCall::Python { call, .. } => short(ch, &call.func),
-        UdfCall::Registered { name } => name.clone(),
+        UdfCall::Python { call, .. } => match &*call.func {
+            Expr::Call(made) => format!("{}{}", short(ch, &made.func), args(ch, &made.arguments)),
+            f => format!("{}()", short(ch, f)),
+        },
+        UdfCall::Registered { name } => format!("{name}()"),
     }
 }
 
@@ -94,6 +97,14 @@ pub fn udf_in_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let Some(name) = refs.first().map(|r| udf_name(ch, r)) else {
         return;
     };
+    // A few rows, or rows built on the driver: no files to skip, next to no Python work.
+    if ch
+        .model
+        .spark_call_named(expr, &["filter", "where"])
+        .is_some_and(|sc| ch.model.frame_size(sc.receiver).fits_driver())
+    {
+        return;
+    }
     ch.report(msg!(UDF002, method_range(expr), name));
 }
 
@@ -155,7 +166,7 @@ fn udf_without_key(ps: &[Piece], both: bool) -> Option<&str> {
     })
 }
 
-pub fn udf_in_join(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
+pub fn udf_in_join(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let Some(sc) = ch
         .model
         .spark_call_named(expr, &["join", "filter", "where"])
@@ -171,7 +182,7 @@ pub fn udf_in_join(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
             return;
         };
         pieces(ch, on, &mut ps);
-        (small_side(ch, c, sc.receiver_ty), "a join condition")
+        (small_side(ch, &sc), "a join condition")
     } else {
         // `a.crossJoin(b).where(udf(a.x, b.y))` / `a.join(b).filter(...)`: the filter
         // is evaluated per row pair when it reads both sides.
@@ -188,10 +199,7 @@ pub fn udf_in_join(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
             return;
         };
         pieces(ch, pred, &mut ps);
-        (
-            small_side(ch, jc.call, jc.receiver_ty),
-            "a filter over a cross join",
-        )
+        (small_side(ch, &jc), "a filter over a cross join")
     };
     let Some(name) = udf_without_key(&ps, sc.method != "join").map(str::to_string) else {
         return;
@@ -226,17 +234,13 @@ fn target_kind(ch: &Checker, t: &UdfTarget) -> Option<Kind> {
         let k = match w.func {
             // `udf(lambda x: ..)`, `f = lambda x: x * 2; udf(f)`
             UdfFn::Lambda(l) => ch.model.lambda_return_kinds(l),
+            // The name holds what the decorator made of the function.
+            UdfFn::Def(def) if !def.decorator_list.is_empty() => return None,
             UdfFn::Def(def) => ch.model.def_return_kinds(def),
         };
         acc = acc.union(k);
     }
     (!acc.is_empty()).then(|| acc.top())
-}
-
-fn is_return_type_arg(e: &Expr) -> bool {
-    // `udf("int")`, `udf(IntegerType())`, `udf(T.LongType())`, `udf(returnType=...)`
-    !matches!(e, Expr::Lambda(_) | Expr::Name(_))
-        || matches!(e, Expr::Name(n) if n.id.as_str().ends_with("Type") || n.id.as_str().chars().all(|c| c.is_ascii_uppercase() || c == '_'))
 }
 
 /// The verdict over what the function returns: StringType is wrong for a
@@ -250,8 +254,7 @@ fn report(ch: &mut Checker, kind: Kind, range: TextRange) {
     ch.report(msg!(m, range).with_severity(sev));
 }
 
-/// `F.udf(fn)`, `udf(lambda ...)`, `@udf()`-style factory calls and
-/// `spark.udf.register("n", fn)` without a return type.
+/// `F.udf(fn)`, `udf(lambda ...)`, `udf()(fn)` and `spark.udf.register("n", fn)` without a return type.
 pub fn udf_missing_return_type_call(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     let Some(t) = udf_target(ch, expr) else {
         return;
@@ -260,40 +263,11 @@ pub fn udf_missing_return_type_call(ch: &mut Checker, c: &ast::ExprCall, expr: &
         return;
     }
     if t.shape == Shape::Factory {
-        if c.arguments
-            .keywords
-            .iter()
-            .any(|k| k.arg.as_ref().is_none_or(|a| a.as_str() == "returnType"))
+        if t.arg.is_some()
+            && !t.return_type_given(ch)
+            && let Some(k) = target_kind(ch, &t)
         {
-            return;
-        }
-        // The function positionally or as `f=` (`F.udf(f=lambda x: ...)`).
-        match t.arg {
-            Some(f) if !is_return_type_arg(f) => {
-                if c.arguments.args.len() >= 2 {
-                    return;
-                }
-                if let Some(k) = target_kind(ch, &t) {
-                    report(ch, k, expr.range());
-                }
-            }
-            Some(_) => {} // `udf("int")` decorator factory
-            None => {
-                // `@udf()` / `@udf(useArrow=True)` decorating a def
-                if let Some(Node::Stmt(Stmt::FunctionDef(fd))) = ch.parent()
-                    && let Some(dec) = fd
-                        .decorator_list
-                        .iter()
-                        .find(|d| d.expression.range() == expr.range())
-                {
-                    let k = def_returns(ch, fd);
-                    report(
-                        ch,
-                        k,
-                        TextRange::new(dec.range.start(), fd.name.range.end()),
-                    );
-                }
-            }
+            report(ch, k, expr.range());
         }
         return;
     }
@@ -309,12 +283,12 @@ pub fn udf_missing_return_type_call(ch: &mut Checker, c: &ast::ExprCall, expr: &
     }
 }
 
-/// Bare `@udf` on a def.
+/// `@udf`, `@udf()`, `@udf(useArrow=True)`, `@held_factory` on a def.
 pub fn udf_missing_return_type_decorator(ch: &mut Checker, f: &ast::StmtFunctionDef) {
-    let Some(dec) = decorated_udf(ch, f, Factory::Udf)
-        .and_then(|t| t.decorator)
-        .filter(|d| !matches!(d.expression, Expr::Call(_)))
-    else {
+    let Some(t) = decorated_udf(ch, f, Factory::Udf) else {
+        return;
+    };
+    let Some(dec) = t.decorator.filter(|_| !t.return_type_given(ch)) else {
         return;
     };
     let k = def_returns(ch, f);
@@ -359,7 +333,7 @@ fn whole_row_arg(ch: &Checker, e: &Expr) -> Option<&'static str> {
     }
 }
 
-/// A pandas UDF Spark calls once per group, or whose function type can't be read
+/// A pandas / Arrow UDF Spark calls once per group, or whose function type can't be read
 /// ([`UdfTarget::pandas_kind`]).
 fn grouped_target(ch: &Checker, t: Option<UdfTarget>) -> bool {
     t.is_some_and(|t| {
@@ -384,7 +358,11 @@ fn non_scalar_pandas_udf(ch: &Checker, func: &Expr) -> bool {
         None => ch
             .fn_defs
             .get(&ch.model.binding(r.binding).range.start())
-            .is_some_and(|f| grouped_target(ch, decorated_udf(ch, f, Factory::PandasUdf))),
+            .is_some_and(|f| {
+                [Factory::PandasUdf, Factory::ArrowUdf]
+                    .into_iter()
+                    .any(|k| grouped_target(ch, decorated_udf(ch, f, k)))
+            }),
     })
 }
 

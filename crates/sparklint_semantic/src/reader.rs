@@ -40,17 +40,27 @@
 //!   (`Facts::fresh_builder`: a parameter, a helper's result) make the settings
 //!   incomplete — callers that need to know an option is *absent* must check
 //!   [`Chain::complete`].
+//!
+//! The type oracle asks the same chain what a read gives: the rows a database read runs
+//! ([`Chain::relation`]), the schema given ([`Chain::schema`]) and the columns the
+//! format always has ([`Chain::fixed_columns`]). It asks while it infers the terminal
+//! itself ([`Chain::inferring`], with the receiver's type at hand). These three answer
+//! "unknown" when another statement or path may have set another value
+//! ([`Setting::sure`]). Options that cannot be read (`options(**credentials)`) are taken
+//! not to repeat a setting the chain writes out, but they may hold one it does not.
 
 use ruff_python_ast::comparable::ComparableExpr;
-use ruff_python_ast::{self as ast, Expr};
+use ruff_python_ast::{self as ast, Expr, ExprName};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashMap;
 
 use crate::chain::{Budget, End, Tree, Unknown, Walk};
+use crate::frame_columns::collect_names;
 use crate::handle::Kind;
 use crate::infer::call_arg;
-use crate::model::SemanticModel;
+use crate::model::{BindingId, BindingKind, SemanticModel};
 use crate::spark_call::SparkCall;
-use crate::types::Ty;
+use crate::types::{Ty, TypeInfo};
 use crate::values::Hops;
 
 // ------------------------------------------------------------------- format table
@@ -177,6 +187,30 @@ pub const FORMATS: &[Format] = &[
     sink("noop", SinkKind::Benchmark),
 ];
 
+/// The columns of the sources that always have the same ones, by format name. Beside
+/// [`FORMATS`], because `binaryfile` and `rate` have no row there (nothing else is known
+/// about them). What changes the list is [`Chain::fixed_columns`]' business.
+const FIXED_COLUMNS: &[(&str, &[&str])] = &[
+    (
+        "binaryfile",
+        &["path", "modificationTime", "length", "content"],
+    ),
+    ("text", &["value"]),
+    (
+        "kafka",
+        &[
+            "key",
+            "value",
+            "topic",
+            "partition",
+            "offset",
+            "timestamp",
+            "timestampType",
+        ],
+    ),
+    ("rate", &["timestamp", "value"]),
+];
+
 /// Databricks Auto Loader's format name: the files' format is the
 /// [`AUTO_LOADER_FORMAT_OPTION`] option ([`Chain::scan_format`]).
 pub const AUTO_LOADER: &str = "cloudfiles";
@@ -279,6 +313,32 @@ pub fn format_method(m: &str) -> Option<&'static Format> {
 /// Whether a format (any case) scans costly ([`Format::costly`]).
 pub fn costly_format(name: &str) -> bool {
     format(name).is_some_and(|f| f.costly)
+}
+
+/// Whether a format (any case) keeps row counts in its files or log, so a bare `count()`
+/// reads no rows.
+pub fn counts_rows(name: &str) -> bool {
+    ["delta", "iceberg", "orc", "parquet"]
+        .iter()
+        .any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// Whether a bare `count()` over a costly format (any case) skips the parsing: Spark
+/// counts the lines of a CSV file, and asks a database for rows without columns.
+pub fn counts_unparsed(name: &str) -> bool {
+    ["csv", "jdbc"].iter().any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// What happens again each time a plan over a costly read ([`costly_format`]) runs:
+/// the words of the rules on repeated work (PRF006).
+pub fn read_again(name: &str) -> String {
+    if name.eq_ignore_ascii_case("jdbc") {
+        return "the query runs on the source database again".into();
+    }
+    format!(
+        "the {} source is read and parsed again",
+        name.to_ascii_uppercase()
+    )
 }
 
 /// What a streaming query writing to a format (any case) does with its output
@@ -521,6 +581,73 @@ pub enum Origin {
 struct Setting<'e> {
     value: Option<&'e Expr>,
     origin: Origin,
+    /// No separate statement (`r.option(..)`) or unseen path may set the key again
+    /// between here and the terminal.
+    sure: bool,
+}
+
+/// The schema a chain is given ([`Chain::schema`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Schema<'e> {
+    /// None in view, and none can be out of view.
+    Absent,
+    /// The schema expression of each path (at least one).
+    Given(Vec<&'e Expr>),
+    /// Some path has none, or it may be set where it is not in view.
+    Unknown,
+}
+
+/// How a name holding a builder or an options dict is used
+/// ([`SemanticModel::holder_uses`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HolderUses {
+    /// How often the name is read.
+    count: usize,
+    /// The [`CONFIG_METHODS`] calls on it: where the name is, and the method.
+    configs: Vec<(TextSize, &'static str)>,
+}
+
+/// [`HolderUses`] by the binding's target range and kind.
+pub(crate) type HolderUsesMap = FxHashMap<(TextRange, BindingKind), HolderUses>;
+
+impl SemanticModel<'_> {
+    fn count_holder_uses(&self, b: BindingId) -> HolderUses {
+        let mut out = HolderUses::default();
+        for u in self.binding_uses(b) {
+            out.count += 1;
+            let config = CONFIG_METHODS
+                .iter()
+                .find(|m| u.called && u.attr.as_deref() == Some(**m));
+            out.configs.extend(config.map(|m| (u.range.start(), *m)));
+        }
+        out
+    }
+
+    /// The uses of every name that holds a reader / writer or a dict literal (carried
+    /// into pass 2, see [`crate::model::Prior`]).
+    pub(crate) fn all_holder_uses(&self) -> HolderUsesMap {
+        let holds = |b: &crate::model::Binding| {
+            b.ty.ty.is_io_builder() || matches!(b.value, Some(Expr::Dict(_)))
+        };
+        self.bindings()
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| holds(b))
+            .map(|(i, b)| ((b.range, b.kind), self.count_holder_uses(i as BindingId)))
+            .collect()
+    }
+
+    /// How the name bound by `b` (a builder or a dict) is used in the whole file.
+    /// While the model is being built the uses after the current statement are not known
+    /// yet: then as pass 1's finished model saw them, `None` in pass 1 itself.
+    fn holder_uses(&self, b: BindingId) -> Option<HolderUses> {
+        if self.uses_final {
+            return Some(self.count_holder_uses(b));
+        }
+        let binding = self.binding(b);
+        let prior = self.prior.holder_uses.as_ref()?;
+        prior.get(&(binding.range, binding.kind)).cloned()
+    }
 }
 
 /// What one reader/writer terminal call ends up configured with.
@@ -546,6 +673,12 @@ pub struct Chain<'e> {
     /// lower-cased key → value and origin.
     options: FxHashMap<String, Setting<'e>>,
     schema: bool,
+    /// The schema that counts, once met on the way back from the terminal.
+    schema_met: Option<Schema<'e>>,
+    /// A format that is not in view may be set closer to the terminal than any that is.
+    format_open: bool,
+    /// The same for the options ([`Setting::sure`] of those further back).
+    options_open: bool,
     complete: bool,
     /// `writeTo(table)` argument.
     write_to: Option<&'e Expr>,
@@ -559,7 +692,7 @@ fn splat_dict<'e>(model: &SemanticModel<'e>, e: &'e Expr) -> Option<&'e ast::Exp
         Expr::Name(_) => {
             let (reached, _) = model.hop(e, Hops::DEFAULT)?;
             let [r] = reached[..] else { return None };
-            if model.binding_uses(r.binding).count() != 1 {
+            if model.holder_uses(r.binding)?.count != 1 {
                 return None;
             }
             match r.value? {
@@ -579,11 +712,76 @@ impl<'e> Chain<'e> {
         if !is_reader(class) && !is_writer(class) {
             return None;
         }
-        let mut s = Chain {
+        let fresh = model.ty_of(sc.receiver).facts.fresh_builder;
+        Some(Self::gather(
             model,
             class,
-            method: sc.method,
-            call: sc.call,
+            fresh,
+            sc.receiver,
+            sc.method,
+            sc.call,
+        ))
+    }
+
+    /// The chain of the reader terminal `call` (`<receiver>.method(..)`) while the
+    /// oracle infers that very call: `receiver` is what it already knows about the
+    /// receiver, so nothing is inferred twice. `None` inside the walk of another chain:
+    /// `r = r.load().option(..)` in a loop reaches itself, and a walk only asks for
+    /// types, which do not depend on the settings.
+    pub(crate) fn inferring(
+        model: &'e SemanticModel<'e>,
+        receiver: TypeInfo,
+        method: &'e str,
+        call: &'e ast::ExprCall,
+    ) -> Option<Self> {
+        if model.walking_builder.get() || !is_reader(receiver.ty) {
+            return None;
+        }
+        let Expr::Attribute(a) = &*call.func else {
+            return None;
+        };
+        let fresh = receiver.facts.fresh_builder;
+        Some(Self::gather(
+            model,
+            receiver.ty,
+            fresh,
+            &a.value,
+            method,
+            call,
+        ))
+    }
+
+    fn gather(
+        model: &'e SemanticModel<'e>,
+        class: Ty,
+        fresh: bool,
+        receiver: &'e Expr,
+        method: &'e str,
+        call: &'e ast::ExprCall,
+    ) -> Self {
+        let mut s = Chain::blank(model, class, method, call);
+        s.terminal();
+        s.walk(receiver);
+        // The origin comes from the oracle: a builder not rooted at `spark.read` /
+        // `df.write…` on every path may carry options set where it was built.
+        if !fresh {
+            s.out_of_view();
+        }
+        s
+    }
+
+    /// Nothing gathered yet.
+    fn blank(
+        model: &'e SemanticModel<'e>,
+        class: Ty,
+        method: &'e str,
+        call: &'e ast::ExprCall,
+    ) -> Self {
+        Chain {
+            model,
+            class,
+            method,
+            call,
             calls: Vec::new(),
             df: None,
             v2: false,
@@ -591,17 +789,12 @@ impl<'e> Chain<'e> {
             format: None,
             options: FxHashMap::default(),
             schema: false,
+            schema_met: None,
+            format_open: false,
+            options_open: false,
             complete: true,
             write_to: None,
-        };
-        s.terminal();
-        s.walk(sc.receiver);
-        // The origin comes from the oracle: a builder not rooted at `spark.read` /
-        // `df.write…` on every path may carry options set where it was built.
-        if !model.ty_of(sc.receiver).facts.fresh_builder {
-            s.complete = false;
         }
-        Some(s)
     }
 
     /// The model the chain was read with.
@@ -707,6 +900,86 @@ impl<'e> Chain<'e> {
         self.schema
     }
 
+    /// The schema given by a call or argument, on every path. An opaque `**kwargs` is
+    /// taken for options, not for a hidden `schema=`.
+    pub fn schema(&self) -> Schema<'e> {
+        self.schema_met.clone().unwrap_or(Schema::Absent)
+    }
+
+    /// The value of option `key` (lower-case) when it is surely the one Spark uses.
+    fn sure(&self, key: &str) -> Option<&'e Expr> {
+        self.options.get(key).filter(|s| s.sure)?.value
+    }
+
+    /// A batch read of one named file that cannot be split because a record spans lines
+    /// (`multiLine` JSON): one task loads the whole document into its memory, so its rows
+    /// fit in memory too. How many they are is not known: a document can be a long list.
+    pub fn one_document(&self) -> bool {
+        self.class == Ty::DataFrameReader
+            && self.format() == Some("json")
+            && self
+                .sure("multiline")
+                .and_then(|v| self.model.constant(v))
+                .is_some_and(|c| c.as_flag() == Some(true))
+            && self
+                .sure("path")
+                .and_then(|p| self.model.exact_text(p))
+                .is_some_and(|p| {
+                    p.to_ascii_lowercase().ends_with(".json") && !p.contains(['*', '?', '[', '{'])
+                })
+    }
+
+    /// The query a batch read has a database run, as SQL text: `SELECT * FROM <table>`
+    /// for the table name or parenthesised subquery of `jdbc(url, table)` / the
+    /// `dbtable` option, or the text of the `query` option (Spark refuses both together,
+    /// so it does not matter which one is read then). `None` when it is not known.
+    ///
+    /// Any format counts except those known to be no database (`csv`, `kafka` …): the
+    /// warehouse connectors (snowflake, redshift, synapse, bigquery) use the same two
+    /// option names for the same thing.
+    pub fn relation(&self) -> Option<String> {
+        if self.class != Ty::DataFrameReader
+            || !matches!(self.method, "load" | "jdbc")
+            || self.lands().is_some_and(|l| l != Lands::Connections)
+        {
+            return None;
+        }
+        if self.has("query") {
+            return self.model.resolve_text(self.sure("query")?);
+        }
+        let table = self.model.resolve_text(self.sure("dbtable")?)?;
+        Some(format!("SELECT * FROM {table}"))
+    }
+
+    /// The columns a read without a schema always has, from its format
+    /// ([`FIXED_COLUMNS`]): kafka's `includeHeaders` adds one, a `basePath` adds the
+    /// partition columns of the paths below it. `None` when the format has no fixed
+    /// list, or a setting out of view may change it.
+    pub fn fixed_columns(&self) -> Option<Vec<&'static str>> {
+        if self.format_open || self.method == "table" || self.has("schema") {
+            return None;
+        }
+        let format = self.format()?;
+        let (_, columns) = FIXED_COLUMNS.iter().find(|(f, _)| *f == format)?;
+        let mut columns = columns.to_vec();
+        if format == "kafka" {
+            let headers = match self.has("includeheaders") {
+                true => self.sure("includeheaders").and_then(|e| {
+                    let c = self.model.constant(e)?;
+                    c.as_flag()
+                })?,
+                false if self.complete => false,
+                false => return None,
+            };
+            if headers {
+                columns.push("headers");
+            }
+        } else if self.has("basepath") {
+            return None;
+        }
+        Some(columns)
+    }
+
     /// Every setting is visible (no `**kwargs`, opaque option dicts, non-constant keys
     /// or separate configuring statements).
     pub fn complete(&self) -> bool {
@@ -775,17 +1048,42 @@ impl<'e> Chain<'e> {
     fn set(&mut self, key: &str, value: Option<&'e Expr>, origin: Origin) {
         // Walking from the terminal backwards: the first value seen is the one Spark
         // uses (a later `.option(k, ..)` overrides an earlier one).
+        let sure = !self.options_open;
         self.options
             .entry(key.to_ascii_lowercase())
-            .or_insert(Setting { value, origin });
+            .or_insert(Setting {
+                value,
+                origin,
+                sure,
+            });
+    }
+
+    /// A schema argument (nothing written: not readable). The first one met counts.
+    fn set_schema(&mut self, e: Option<&'e Expr>) {
+        self.schema = true;
+        self.meet_schema(e.map_or(Schema::Unknown, |e| Schema::Given(vec![e])));
+    }
+
+    fn meet_schema(&mut self, s: Schema<'e>) {
+        self.schema_met.get_or_insert(s);
+    }
+
+    /// Code that is not in view may have configured the builder from here on back.
+    fn out_of_view(&mut self) {
+        self.complete = false;
+        self.options_open = true;
+        self.meet_schema(Schema::Unknown);
+        self.format_open |= self.format.is_none();
     }
 
     /// A format argument (a string constant; `None` is not given).
     fn set_format(&mut self, e: Option<&'e Expr>) {
-        if self.format.is_none()
-            && let Some(f) = e.and_then(|e| self.model.const_str(e))
-        {
-            self.format = Some(format_name(f));
+        if self.format.is_some() {
+            return;
+        }
+        match e.and_then(|e| self.model.const_str(e)) {
+            Some(f) => self.format = Some(format_name(f)),
+            None => self.format_open |= e.is_none_or(|e| self.model.given(e).is_some()),
         }
     }
 
@@ -825,7 +1123,11 @@ impl<'e> Chain<'e> {
             used.push(kw);
             match p {
                 "format" => self.set_format(Some(v)),
-                "schema" => self.schema |= model.given(v).is_some(),
+                "schema" => {
+                    if model.given(v).is_some() {
+                        self.set_schema(Some(v));
+                    }
+                }
                 "target" | "mode" | "overwrite" | "partitionby" | "outputmode" | "queryname" => {}
                 "properties" => {
                     // An opaque properties value (a parameter, a call) may hold any
@@ -854,7 +1156,11 @@ impl<'e> Chain<'e> {
                 None => self.splat(&k.value),
                 Some(a) if used.contains(&a.as_str()) => {}
                 Some(a) => match a.as_str() {
-                    "schema" => self.schema |= model.given(&k.value).is_some(),
+                    "schema" => {
+                        if model.given(&k.value).is_some() {
+                            self.set_schema(Some(&k.value));
+                        }
+                    }
                     "format" => self.set_format(Some(&k.value)),
                     other => {
                         if model.given(&k.value).is_some() {
@@ -871,7 +1177,7 @@ impl<'e> Chain<'e> {
         self.calls.push((m, c));
         match m {
             "format" | "using" => self.set_format(format_arg(self.class, m, c)),
-            "schema" => self.schema = true,
+            "schema" => self.set_schema(call_arg(c, 0, "schema")),
             "option" => match call_arg(c, 0, "key") {
                 Some(k) => match self.model.const_str(k) {
                     Some(k) => self.set(k, call_arg(c, 1, "value"), Origin::Option),
@@ -908,6 +1214,7 @@ impl<'e> Chain<'e> {
             if_arms: true,
             unknown: Unknown::EndAll,
         };
+        let outer = model.walking_builder.replace(true);
         let tree = model.chain(e, walk, &mut |e| {
             if writer && model.handle_step(e, WRITER_HANDLES).is_some() {
                 return None;
@@ -922,12 +1229,12 @@ impl<'e> Chain<'e> {
             let rt = model.ty_of(recv).ty;
             (if writer { is_writer(rt) } else { is_reader(rt) }).then_some(recv)
         });
+        model.walking_builder.set(outer);
         self.fold(&tree);
     }
 
     /// Read one walked chain: its builder calls, then where it ends.
     fn fold(&mut self, t: &Tree<'e>) {
-        let model = self.model;
         for &s in &t.steps {
             let (c, _, m) = method_call(s).expect("a builder step is a method call");
             self.builder(m, c);
@@ -937,7 +1244,7 @@ impl<'e> Chain<'e> {
             // A cycle (`r = r.option(k, v)` in a loop), a parameter or loop target, an
             // unbound name or a chain too long to follow: the calls that configured it
             // are not in view.
-            End::Unknown(_) => self.complete = false,
+            End::Unknown(_) => self.out_of_view(),
             End::Arms(arms) => {
                 // `spark.read.format("csv") if c else spark.read.format("json")`
                 self.indirect = true;
@@ -949,15 +1256,7 @@ impl<'e> Chain<'e> {
                 // Builders mutate in place: `reader.option(k, v)` as a separate
                 // statement also configures this reader.
                 for &(b, _) in bs {
-                    if model.binding_uses(b).any(|u| {
-                        u.range != n.range
-                            && u.called
-                            && u.attr
-                                .as_deref()
-                                .is_some_and(|a| CONFIG_METHODS.contains(&a))
-                    }) {
-                        self.complete = false;
-                    }
+                    self.configured_apart(b, n);
                 }
                 if let [(_, t)] = &bs[..] {
                     self.fold(t);
@@ -971,8 +1270,28 @@ impl<'e> Chain<'e> {
         }
     }
 
+    /// Take in what separate statements do to the builder `b` holds, reached here
+    /// through the name `n`.
+    fn configured_apart(&mut self, b: BindingId, n: &ExprName) {
+        let Some(uses) = self.model.holder_uses(b) else {
+            return self.out_of_view();
+        };
+        for (at, method) in uses.configs {
+            if at == n.range.start() {
+                continue;
+            }
+            self.complete = false;
+            match method {
+                "schema" => self.meet_schema(Schema::Unknown),
+                "format" => self.format_open |= self.format.is_none(),
+                _ => self.options_open = true,
+            }
+        }
+    }
+
     fn path_of(&self, t: &Tree<'e>) -> Chain<'e> {
-        let mut p = self.empty_path();
+        // One path of a name bound on several paths.
+        let mut p = Chain::blank(self.model, self.class, self.method, self.call);
         p.fold(t);
         p
     }
@@ -999,26 +1318,7 @@ impl<'e> Chain<'e> {
             return; // `spark.read` / `spark.readStream`: a fresh reader
         }
         // Built by something we cannot see (a helper's return value, an attribute).
-        self.complete = false;
-    }
-
-    /// A blank picture for one path of a name bound on several paths.
-    fn empty_path(&self) -> Chain<'e> {
-        Chain {
-            model: self.model,
-            class: self.class,
-            method: self.method,
-            call: self.call,
-            calls: Vec::new(),
-            df: None,
-            v2: false,
-            indirect: false,
-            format: None,
-            options: FxHashMap::default(),
-            schema: false,
-            complete: true,
-            write_to: None,
-        }
+        self.out_of_view();
     }
 
     /// Merge the pictures of the paths reaching a name into this one (whose terminal
@@ -1028,10 +1328,19 @@ impl<'e> Chain<'e> {
     /// path is. Writers whose paths differ in anything but options / format /
     /// schema (mode, partitioning, the source DataFrame, `writeTo` table) stay
     /// unanalysed: incomplete, nothing gathered. Expressions agree when they are the
-    /// same expression (layout, quoting and parentheses aside).
+    /// same expression (layout, quoting and parentheses aside); an option's value must
+    /// also read the same bindings (`q = ..; r = r.option("query", q)` in both arms).
     fn merge(&mut self, paths: Vec<Chain<'e>>) {
         let same = |a: Option<&Expr>, b: Option<&Expr>| {
             a.map(ComparableExpr::from) == b.map(ComparableExpr::from)
+        };
+        let model = self.model;
+        let bindings = |e: Option<&'e Expr>| -> Vec<&'e [BindingId]> {
+            let mut names = Vec::new();
+            if let Some(e) = e {
+                collect_names(e, &mut names);
+            }
+            names.into_iter().map(|n| model.reaching(n)).collect()
         };
         let shape = |p: &Chain<'e>| {
             let calls: Vec<_> = p
@@ -1061,7 +1370,7 @@ impl<'e> Chain<'e> {
         };
         let first = &paths[0];
         if is_writer(self.class) && paths[1..].iter().any(|p| shape(p) != shape(first)) {
-            self.complete = false;
+            self.out_of_view();
             return;
         }
         let agreed_format = paths[1..]
@@ -1070,6 +1379,9 @@ impl<'e> Chain<'e> {
             .then(|| first.format.clone())
             .flatten();
         if self.format.is_none() {
+            self.format_open |= paths
+                .iter()
+                .any(|p| p.format_open || p.format != first.format);
             self.format = agreed_format;
         }
         let mut keys: Vec<&String> = paths.iter().flat_map(|p| p.options.keys()).collect();
@@ -1078,15 +1390,44 @@ impl<'e> Chain<'e> {
         for k in keys {
             let s0 = paths.iter().find_map(|p| p.options.get(k)).copied();
             let v0 = first.options.get(k).and_then(|s| s.value);
-            let agreed = paths
-                .iter()
-                .all(|p| p.options.get(k).is_some_and(|s| same(s.value, v0)));
-            let k = k.clone();
+            let agreed = paths.iter().all(|p| {
+                p.options
+                    .get(k)
+                    .is_some_and(|s| same(s.value, v0) && bindings(s.value) == bindings(v0))
+            });
+            let sure = !self.options_open
+                && paths
+                    .iter()
+                    .all(|p| p.options.get(k).is_some_and(|s| s.sure));
             // A path is builder calls only: every setting on it is an option.
             let origin = s0.map_or(Origin::Option, |s| s.origin);
-            self.set(&k, if agreed { v0 } else { None }, origin);
+            self.options.entry(k.clone()).or_insert(Setting {
+                value: if agreed { v0 } else { None },
+                origin,
+                sure,
+            });
         }
         self.schema |= paths.iter().any(|p| p.schema);
+        // Every path gives one, or none does.
+        if paths.iter().any(|p| p.schema_met.is_some()) {
+            let mut given = Vec::new();
+            let all = paths.iter().all(|p| match &p.schema_met {
+                Some(Schema::Given(es)) => {
+                    for e in es {
+                        if !given.iter().any(|g: &&Expr| g.range() == e.range()) {
+                            given.push(*e);
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            });
+            self.meet_schema(if all {
+                Schema::Given(given)
+            } else {
+                Schema::Unknown
+            });
+        }
         self.complete &= paths.iter().all(|p| p.complete);
         self.calls.extend(first.calls.iter().copied());
         if self.df.is_none() {
@@ -1346,9 +1687,367 @@ mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// (statement, the query a database runs, the schemas given, the fixed columns), `?`
+    /// when not known, `-` for no schema: what the oracle asks a chain.
+    #[test]
+    fn oracle_questions() {
+        const KAFKA: &str = "key value topic partition offset timestamp timestampType";
+        const HEADERS: &str = "key value topic partition offset timestamp timestampType headers";
+        let rows: &[(&str, &str, &str, &str)] = &[
+            // the relation: argument, options, a dict, any spelling of the key
+            ("spark.read.jdbc(url, 't')", "SELECT * FROM t", "-", "?"),
+            (
+                "spark.read.jdbc(url, table=Q)",
+                "SELECT * FROM (SELECT 1) q",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').option('DbTable', Q).load()",
+                "SELECT * FROM (SELECT 1) q",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').option(KEY, 't').load()",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').options(dbtable='t').load()",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').options(**{'dbtable': 't'}).load()",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').options(**OPTS).load()",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').load(dbtable='t')",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').option('query', 'SELECT 1').load()",
+                "SELECT 1",
+                "-",
+                "?",
+            ),
+            // another connector, an unknown format; a format that is no database
+            (
+                "spark.read.format('snowflake').option('query', 'SELECT 1').load()",
+                "SELECT 1",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format(url).option('dbtable', 't').load()",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('csv').option('dbtable', 't').load()",
+                "?",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').option('dbtable', 't').csv('p')",
+                "?",
+                "-",
+                "?",
+            ),
+            (
+                "spark.readStream.format('x').option('dbtable', 't').load()",
+                "?",
+                "-",
+                "?",
+            ),
+            // the last value wins, also when it cannot be read
+            (
+                "spark.read.format('jdbc').option('dbtable', 'a').option('dbtable', 't').load()",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').option('dbtable', 't').option('dbtable', f()).load()",
+                "?",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').option('dbtable', 't').option('query', 'SELECT 1').load()",
+                "SELECT 1",
+                "-",
+                "?",
+            ),
+            // options that cannot be read do not repeat one that is written out
+            (
+                "spark.read.format('jdbc').options(**f()).option('dbtable', 't').load()",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').option('dbtable', 't').options(**f()).load()",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').option('dbtable', 't').option(f(), 1).load()",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('jdbc').option('dbtable', 't').load(**f())",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.jdbc(url, 't', properties=f())",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            // through a name
+            (
+                "r = spark.read.format('jdbc').option('dbtable', 't')\nr.load()",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "r = spark.read.format('jdbc').option('dbtable', 't')\nr.option('dbtable', 'u')\nr.load()",
+                "?",
+                "-",
+                "?",
+            ),
+            (
+                "r = spark.read.format('jdbc')\nr.option('url', url)\nr.option('dbtable', 't').load()",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            // several paths
+            (
+                "r = spark.read.option('dbtable', 't') if df else spark.read.option('dbtable', 't')\nr.load()",
+                "SELECT * FROM t",
+                "-",
+                "?",
+            ),
+            (
+                "r = spark.read.option('dbtable', 't')\nif df:\n    r = r.option('dbtable', 'u')\nr.load()",
+                "?",
+                "-",
+                "?",
+            ),
+            (
+                "r = spark.read\nif df:\n    r = r.option('dbtable', 't')\nr.load()",
+                "?",
+                "-",
+                "?",
+            ),
+            (
+                "if df:\n    q = 't'\n    r = spark.read.option('dbtable', q)\nelse:\n    q = 'u'\n    r = spark.read.option('dbtable', q)\nr.load()",
+                "?",
+                "-",
+                "?",
+            ),
+            (
+                "r = spark.read.option('dbtable', 't')\nfor k in P:\n    r = r.option(k, 1)\nr.load()",
+                "?",
+                "?",
+                "?",
+            ),
+            // the schema: argument or call, by position or keyword; the closest one
+            ("spark.read.schema(S).csv('p')", "?", "S", "?"),
+            ("spark.read.csv('p', S)", "?", "S", "?"),
+            ("spark.read.load('p', 'csv', S)", "?", "S", "?"),
+            (
+                "spark.read.load('p', format='csv', schema=S)",
+                "?",
+                "S",
+                "?",
+            ),
+            ("spark.read.schema(S).json('p', schema=T)", "?", "T", "?"),
+            ("spark.read.schema(S).json('p', schema=None)", "?", "S", "?"),
+            (
+                "spark.read.schema(S).options(**f()).csv('p')",
+                "?",
+                "S",
+                "?",
+            ),
+            ("r = spark.read.schema(S)\nr.csv('p')", "?", "S", "?"),
+            (
+                "r = spark.read.schema(S)\nr.option('sep', ';')\nr.csv('p')",
+                "?",
+                "S",
+                "?",
+            ),
+            (
+                "r = spark.read.schema(S)\nr.schema(T)\nr.csv('p')",
+                "?",
+                "?",
+                "?",
+            ),
+            (
+                "r = spark.read.schema(S) if df else spark.read.schema(T)\nr.csv('p')",
+                "?",
+                "S T",
+                "?",
+            ),
+            (
+                "r = spark.read.schema(S) if df else spark.read\nr.csv('p')",
+                "?",
+                "?",
+                "?",
+            ),
+            // fixed columns
+            ("spark.read.text('p')", "?", "-", "value"),
+            ("spark.read.load('p', 'text')", "?", "-", "value"),
+            (
+                "spark.read.format('org.apache.spark.sql.execution.datasources.text.TextFileFormat').load('p')",
+                "?",
+                "-",
+                "value",
+            ),
+            ("spark.read.options(**f()).text('p')", "?", "-", "value"),
+            (
+                "spark.read.option('basePath', '/d').text('/d/k=1')",
+                "?",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('binaryFile').load('p')",
+                "?",
+                "-",
+                "path modificationTime length content",
+            ),
+            (
+                "spark.readStream.format('rate').load()",
+                "?",
+                "-",
+                "timestamp value",
+            ),
+            ("spark.read.csv('p')", "?", "-", "?"),
+            (
+                "spark.read.format('text').format(f()).load('p')",
+                "?",
+                "-",
+                "?",
+            ),
+            (
+                "r = spark.read.format('text')\nr.format('csv')\nr.load('p')",
+                "?",
+                "-",
+                "?",
+            ),
+            ("spark.readStream.format('kafka').load()", "?", "-", KAFKA),
+            (
+                "spark.read.format('kafka').option(HEAD, 'true').load()",
+                "?",
+                "-",
+                HEADERS,
+            ),
+            (
+                "spark.read.format('kafka').options(includeHeaders=False).load()",
+                "?",
+                "-",
+                KAFKA,
+            ),
+            (
+                "spark.read.format('kafka').option('includeHeaders', f()).load()",
+                "?",
+                "-",
+                "?",
+            ),
+            (
+                "spark.read.format('kafka').option(HEAD, True).options(**f()).load()",
+                "?",
+                "-",
+                HEADERS,
+            ),
+            (
+                "spark.read.format('kafka').options(**f()).load()",
+                "?",
+                "-",
+                "?",
+            ),
+            (
+                "r = spark.read.format('kafka')\nr.option('includeHeaders', 'true')\nr.load()",
+                "?",
+                "-",
+                "?",
+            ),
+        ];
+        let setup = "Q = '(SELECT 1) q'\nKEY = 'dbtable'\nHEAD = 'includeHeaders'\nOPTS = {'url': url, 'dbtable': 't'}\nS = 'a int'\nT = 'b int'";
+        let mut bad = Vec::new();
+        for (body, relation, schema, columns) in rows {
+            let got = with_chain(&format!("{setup}\n{body}"), |c| {
+                let schema = match c.schema() {
+                    Schema::Absent => "-".to_string(),
+                    Schema::Unknown => "?".to_string(),
+                    Schema::Given(es) => es
+                        .iter()
+                        .map(|e| e.as_name_expr().expect("a name").id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                };
+                let columns = c.fixed_columns().map(|c| c.join(" "));
+                (
+                    c.relation().unwrap_or("?".to_string()),
+                    schema,
+                    columns.unwrap_or("?".to_string()),
+                )
+            });
+            if (got.0.as_str(), got.1.as_str(), got.2.as_str()) != (*relation, *schema, *columns) {
+                bad.push(format!("{body}: got {got:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Chains that reach themselves, and a builder configured under many `if`s (twice
+    /// as many paths after each): read in bounded time and depth, nothing guessed.
+    #[test]
+    fn bounded() {
+        for body in [
+            "r = spark.read\nfor i in P:\n    r = r.load().option('dbtable', 't')\n    r.load()\nr.load()",
+            "from pyspark.sql.functions import broadcast\nr = spark.read\nwhile df:\n    r = broadcast(r.load()).option('dbtable', 't')\nr.load()",
+            "r = spark.read\nwhile df:\n    r = r.schema(r.load('p').schema)\nr.load()",
+        ] {
+            assert_eq!(with_chain(body, |c| c.relation()), None, "{body}");
+        }
+        let ifs: String = (0..40)
+            .map(|i| format!("if df:\n    r = r.option('k{i}', {i})\n"))
+            .collect();
+        let body = format!("r = spark.read.format('jdbc').option('dbtable', 't')\n{ifs}r.load()");
+        with_chain(&body, |c| {
+            assert!(!c.complete());
+            assert_eq!(c.relation(), None);
+        });
+    }
+
     /// (statement, chain format, scanned format, plan behind it expensive): every way
     /// a reader/writer chain names its format, read by [`Chain::read`] and asked by the
-    /// plan cost ([`SemanticModel::upstream_expensive`], readers only).
+    /// plan cost ([`SemanticModel::rerun`], readers only).
     #[test]
     fn spellings() {
         type Row<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<bool>);
@@ -1565,7 +2264,7 @@ mod tests {
                 chain.format().map(str::to_string),
                 chain.scan_format(),
                 matches!(sc.class(), Ty::DataFrameReader | Ty::DataStreamReader)
-                    .then(|| model.upstream_expensive(e))
+                    .then(|| model.rerun(e).is_some())
                     .filter(|_| sc.class() == Ty::DataFrameReader),
             );
             let want = (

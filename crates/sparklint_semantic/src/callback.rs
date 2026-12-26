@@ -4,7 +4,8 @@
 //! as `pyspark.sql.functions.udf`, or a decorator such as `@dp.foreach_batch_sink`),
 //! which argument is the function ([`Callback::slot`]), what Spark passes it
 //! ([`Passes`]), where and how often it runs ([`Runs`]) and whether the call wraps it
-//! into a UDF ([`Makes`]).
+//! into a UDF ([`Makes`]). [`SemanticModel::factory_fn`] answers whether a UDF factory
+//! call is given its function at all (`udf(fn)`) or makes a factory (`udf("int")`).
 //!
 //! Readers: the builder types the parameters of whatever function sits in a slot (a
 //! def named there, an inline lambda, a name bound to a lambda, a decorated handler);
@@ -19,6 +20,7 @@ use crate::infer::call_arg;
 use crate::model::SemanticModel;
 use crate::pipeline;
 use crate::types::{Ty, TypeInfo};
+use crate::values::Hops;
 
 /// Where the function runs and how often Spark calls it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +138,8 @@ pub enum Makes {
     Udf,
     /// A pandas UDF wrapping it (`pandas_udf(f, ..)`).
     PandasUdf,
+    /// A UDF over Arrow arrays wrapping it (`arrow_udf(f, ..)`).
+    ArrowUdf,
 }
 
 /// Where the function is handed over.
@@ -203,6 +207,9 @@ pub const TRANSFORM: Callback = method(
     Runs::Driver,
     "DataFrame.transform",
 );
+
+/// Where `udf(..)`, `pandas_udf(..)` and `arrow_udf(..)` take the function.
+const FACTORY_SLOT: (usize, &str) = (0, "f");
 
 /// Every callback slot sparklint knows.
 pub const CALLBACKS: &[Callback] = &[
@@ -281,7 +288,7 @@ pub const CALLBACKS: &[Callback] = &[
     ),
     Callback {
         at: At::Function("pyspark.sql.functions.udf"),
-        slot: (0, "f"),
+        slot: FACTORY_SLOT,
         passes: Passes::Unknown,
         runs: Runs::PerRow,
         makes: Makes::Udf,
@@ -300,12 +307,21 @@ pub const CALLBACKS: &[Callback] = &[
     // ---- per batch / partition / group
     Callback {
         at: At::Function("pyspark.sql.functions.pandas_udf"),
-        slot: (0, "f"),
+        slot: FACTORY_SLOT,
         passes: Passes::Unknown,
         runs: Runs::PerBatch,
         makes: Makes::PandasUdf,
         object: None,
         shown: "pandas_udf",
+    },
+    Callback {
+        at: At::Function("pyspark.sql.functions.arrow_udf"),
+        slot: FACTORY_SLOT,
+        passes: Passes::Unknown,
+        runs: Runs::PerBatch,
+        makes: Makes::ArrowUdf,
+        object: None,
+        shown: "arrow_udf",
     },
     method(
         DF,
@@ -362,6 +378,26 @@ pub fn function(qualified: &str) -> Option<&'static Callback> {
     CALLBACKS
         .iter()
         .find(|r| matches!(r.at, At::Function(q) if q == qualified))
+}
+
+/// Whether the qualified function wraps a function into a UDF (`udf`, `pandas_udf`,
+/// `arrow_udf`).
+pub fn makes_udf(qualified: &str) -> bool {
+    function(qualified).is_some_and(|r| r.makes != Makes::Call)
+}
+
+/// Is the function given in a UDF factory call ([`SemanticModel::factory_fn`])?
+#[derive(Clone, Copy, Debug)]
+pub enum FactoryFn<'e> {
+    /// `udf(fn)`, `udf(lambda ..)`, `udf(f=fn)`: the call makes the UDF. An argument
+    /// whose value is not known (`udf(x)` of a parameter) counts as the function.
+    Given(&'e Expr),
+    /// `udf()`, `udf("int")`, `udf(returnType=..)`, `udf(None, "int")`: the call makes a
+    /// factory, which takes the function next (`udf("int")(fn)`, `@udf("int")`). Holds
+    /// the return type written in the function's place, if one is.
+    Missing(Option<&'e Expr>),
+    /// `udf(*args)`, `udf(**opts)`: not readable.
+    Unknown,
 }
 
 /// A call handing a function to Spark.
@@ -428,6 +464,58 @@ impl SemanticModel<'_> {
         }
         let q = self.qualified_name(&c.func)?;
         site(function(&q).filter(|r| want(r))?, None)
+    }
+
+    /// Whether the UDF factory call `c` (`udf(..)` / `pandas_udf(..)` / `arrow_udf(..)`)
+    /// is given its function, read as pyspark does: no function when `f` is `None`, a
+    /// string or a `DataType`.
+    pub fn factory_fn<'e>(&self, c: &'e ast::ExprCall) -> FactoryFn<'e> {
+        let Some(arg) = call_arg(c, FACTORY_SLOT.0, FACTORY_SLOT.1) else {
+            let unpacked = c.arguments.args.iter().any(|a| a.is_starred_expr())
+                || c.arguments.keywords.iter().any(|k| k.arg.is_none());
+            return if unpacked {
+                FactoryFn::Unknown
+            } else {
+                FactoryFn::Missing(None)
+            };
+        };
+        if self.ty_of(arg).ty == Ty::NoneTy {
+            FactoryFn::Missing(None)
+        } else if self.is_return_type(arg) {
+            FactoryFn::Missing(Some(arg))
+        } else {
+            FactoryFn::Given(arg)
+        }
+    }
+
+    /// `e` is a return type: a string or a `DataType` object (`"int"`, `LongType()`,
+    /// `StructType().add(..)`, `df.schema["x"].dataType`).
+    fn is_return_type(&self, e: &Expr) -> bool {
+        let mut e = self.value_of(e, Hops::DEFAULT);
+        loop {
+            let ty = self.ty_of(e).ty;
+            if matches!(ty, Ty::Str | Ty::DataType) {
+                return true;
+            }
+            if !ty.is_unknown() {
+                return false;
+            }
+            // Whatever is reached from a `DataType` is no function.
+            e = match e {
+                Expr::Call(c) => match &*c.func {
+                    // `LongType()` after `from pyspark.sql.types import *`.
+                    Expr::Name(n) if n.id.as_str().ends_with("Type") => return true,
+                    Expr::Attribute(a) => &a.value,
+                    _ => return false,
+                },
+                Expr::Attribute(a) => &a.value,
+                Expr::Subscript(s) => &s.value,
+                _ => return false,
+            };
+            if self.ty_of(e).ty == Ty::Str {
+                return false; // `"a.b".unknown()`: nothing is known about the result
+            }
+        }
     }
 
     /// How `site` calls its function back: the receiver (a DataFrame keeps only its
@@ -559,6 +647,7 @@ mod tests {
             ("F.udf(f, 'long')", some("udf", PerRow, "f")),
             ("spark.udf.register('n', f)", some("udf", PerRow, "f")),
             ("F.pandas_udf(f, 'long')", some("pandas_udf", PerBatch, "f")),
+            ("F.arrow_udf(f, 'long')", some("arrow_udf", PerBatch, "f")),
             (
                 "df.mapInPandas(f, 'a long')",
                 some("mapInPandas", PerPartition, "f"),
@@ -582,6 +671,80 @@ mod tests {
         ];
         for (call, want) in cases {
             assert_eq!(&answer(call), want, "{call}");
+        }
+    }
+
+    /// Is the function given in a factory call? `G` = the function's text, `M` = a
+    /// factory (with the return type in the function's place), `?` = not readable.
+    #[test]
+    fn factory_functions() {
+        let cases: &[(&str, &str)] = &[
+            ("F.udf(f)", "G f"),
+            ("F.udf(f, 'long')", "G f"),
+            ("F.udf(f=f, returnType='long')", "G f"),
+            ("F.udf(lambda x: x)", "G lambda x: x"),
+            ("F.pandas_udf(f, 'long')", "G f"),
+            // A name that only looks like a type is still a function.
+            ("F.udf(byType)", "G byType"),
+            ("F.udf(UPPER)", "G UPPER"),
+            // Nothing is known: counts as the function.
+            ("F.udf(unknown)", "G unknown"),
+            ("F.udf(mod.fn)", "G mod.fn"),
+            ("F.udf(make())", "G make()"),
+            ("F.udf()", "M"),
+            ("F.udf(useArrow=True)", "M"),
+            ("F.udf(returnType='long')", "M"),
+            ("F.udf(None, 'long')", "M"),
+            ("F.udf(f=None)", "M"),
+            ("F.udf('long')", "M 'long'"),
+            ("F.udf(f'array<{t}>')", "M f'array<{t}>'"),
+            ("F.udf(DDL)", "M DDL"),
+            ("F.udf(T.LongType())", "M T.LongType()"),
+            ("F.udf(LongType())", "M LongType()"),
+            (
+                "F.udf(T.StructType().add('a', 'int'))",
+                "M T.StructType().add('a', 'int')",
+            ),
+            (
+                "F.udf(df.schema['a'].dataType)",
+                "M df.schema['a'].dataType",
+            ),
+            ("F.pandas_udf('long', 201)", "M 'long'"),
+            ("F.udf(*args)", "?"),
+            ("F.udf(**opts)", "?"),
+        ];
+        for (call, want) in cases {
+            let src = format!(
+                "{HEAD}import pyspark.sql.types as T\nDDL = 'a int'\nbyType = lambda x: x\n\
+                 UPPER = lambda x: x\nx = {call}\n"
+            );
+            let m = ruff_python_parser::parse_module(&src)
+                .expect("valid test source")
+                .into_syntax();
+            let model = build_model(
+                &m,
+                TextSize::of(src.as_str()),
+                SemanticOptions::default(),
+                &NoSummaries,
+            );
+            let mut f = Find {
+                src: &src,
+                needle: call,
+                found: None,
+            };
+            for s in &m.body {
+                f.visit_stmt(s);
+            }
+            let Some(Expr::Call(c)) = f.found else {
+                panic!("{call}")
+            };
+            let got = match model.factory_fn(c) {
+                FactoryFn::Given(e) => format!("G {}", &src[e.range()]),
+                FactoryFn::Missing(Some(e)) => format!("M {}", &src[e.range()]),
+                FactoryFn::Missing(None) => "M".to_string(),
+                FactoryFn::Unknown => "?".to_string(),
+            };
+            assert_eq!(&got, want, "{call}");
         }
     }
 

@@ -21,10 +21,13 @@
 //! chain is then tested is the linter's `truth_use` question (it needs the parents).
 
 use ruff_python_ast::{self as ast, BoolOp, Expr, Stmt, UnaryOp};
+use ruff_text_size::Ranged;
 
 use crate::comparison::rich_op;
-use crate::model::SemanticModel;
+use crate::frame_columns::collect_names;
+use crate::model::{Binding, SemanticModel};
 use crate::pandas_api;
+use crate::types::Ty;
 
 /// Where Python converts a value to bool (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,15 +58,67 @@ pub struct BoolConversion<'e> {
 
 impl SemanticModel<'_> {
     /// THE Column policy: `e` counts as a Column (at any confidence, see the
-    /// module docs). One exception: a Column read as `frame.<attr>` where `attr` is
+    /// module docs), with two exceptions. A Column of a frame known only by its name
+    /// (`df`, `*_df`: no Spark value reaches it) needs Spark code around it: in
+    /// `df.filter(df.a > 1 and df.b < 2)` it is one, in `assert df["lat"][0] == 1 and ..`
+    /// or `if not df.ready:` the object may be any library's. And a Column read as `frame.<attr>` where `attr` is
     /// a pandas frame attribute (`empty`, `shape`, `iloc`, ...) and `frame` is only
     /// guessed to be a DataFrame (`data_df.empty` on a name that looks like one is a
     /// pandas frame's attribute, not a Spark column).
     pub fn column_operand(&self, e: &Expr) -> bool {
         let t = self.ty_of(e);
         t.is_column()
-            && !(!t.is_certain()
-                && matches!(e, Expr::Attribute(a) if pandas_api::method(a.attr.as_str()).is_some()))
+            && (t.is_certain()
+                || !reads_pandas_attr(e)
+                    && (!self.known_by_name_only(e, 0) || self.in_spark_args(e)))
+    }
+
+    fn in_spark_args(&self, e: &Expr) -> bool {
+        self.spark_args.iter().any(|r| r.contains_range(e.range()))
+    }
+
+    /// The binding holds a DataFrame that Spark code made. What a helper returns
+    /// (`df = resample(rows)`) may itself be typed by a name inside the helper: it
+    /// counts only when that type is certain.
+    fn spark_made(&self, b: &Binding) -> bool {
+        b.ty.ty == Ty::DataFrame
+            && (b.ty.is_certain()
+                || match b.value {
+                    Some(Expr::Call(c)) => match &*c.func {
+                        Expr::Attribute(a) => self.ty_of(&a.value).ty.is_spark(),
+                        _ => false,
+                    },
+                    _ => true,
+                })
+    }
+
+    /// Every frame the Column `e` comes from is a DataFrame by its name alone.
+    fn known_by_name_only(&self, e: &Expr, depth: u32) -> bool {
+        const DEPTH: u32 = 5;
+        let mut names = Vec::new();
+        collect_names(e, &mut names);
+        let mut guessed = false;
+        for n in names {
+            let bound = || self.reaching(n).iter().map(|b| self.binding(*b));
+            match self.ty_of(&Expr::Name(n.clone())).ty {
+                Ty::DataFrame if bound().any(|b| self.spark_made(b)) => return false,
+                Ty::DataFrame => guessed = true,
+                // `s = df["a"]`: as good as `df`.
+                Ty::Column => {
+                    let from_guess = depth < DEPTH
+                        && bound().all(|b| {
+                            b.value
+                                .is_some_and(|v| self.known_by_name_only(v, depth + 1))
+                        });
+                    if !from_guess {
+                        return false;
+                    }
+                    guessed = true;
+                }
+                _ => {}
+            }
+        }
+        guessed
     }
 
     /// A Column, or an `and` / `or` chain that can evaluate to one.
@@ -169,6 +224,16 @@ impl SemanticModel<'_> {
     }
 }
 
+/// `x.empty`, `x.shape[0]`, `x.shape[0] == 0`: an attribute of a pandas frame.
+fn reads_pandas_attr(e: &Expr) -> bool {
+    match e {
+        Expr::Attribute(a) => pandas_api::method(a.attr.as_str()).is_some(),
+        Expr::Subscript(s) => reads_pandas_attr(&s.value),
+        Expr::Compare(c) => c.operands.iter().any(reads_pandas_attr),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,7 +300,10 @@ mod tests {
             ("x = not (frame.a > 1)", "not!"),
             ("x = not low", "not"),
             ("x = not data_df.empty", "not"),
-            ("x = not data_df.amount", "not!"),
+            ("x = not data_df.amount", "not"),
+            ("x = data_df.filter(not data_df.amount)", ""),
+            ("x = data_df.shape[0] == 0 or low", "or"),
+            ("x = frame.shape[0] == 0 or low", "or"),
             ("x = not df.empty", "not!"),
             ("x = 1 < df.a < 5", "link0!"),
             ("x = 1 < frame.a < 5", "link0!"),

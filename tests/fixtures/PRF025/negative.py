@@ -44,3 +44,9 @@ def dyn(q):
 
 
 ok = spark.sql("SELECT * FROM a WHERE id NOT IN (SELECT id FROM b)")  # noqa: PRF025
+
+# An inline table is a list of values; `!=` is no negation; `!` over NOT IN cancels.
+g = spark.sql("SELECT * FROM a WHERE id NOT IN (VALUES 1, 2)")
+h = spark.sql("SELECT * FROM a WHERE id != 1 AND id IN (SELECT id FROM b)")
+i = spark.sql("SELECT * FROM a WHERE !(id NOT IN (SELECT id FROM b))")
+j = spark.sql("SELECT * FROM a WHERE id IN (TABLE b)")

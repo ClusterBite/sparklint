@@ -41,7 +41,10 @@ use crate::infer::call_arg;
 use crate::membership::Membership;
 use crate::model::SemanticModel;
 use crate::null_value::{SqlTokens, sql_null, sql_null_from, sql_null_until};
+use crate::template::MAX_PATHS;
+use crate::values::Hops;
 use clauses::{ClauseKind, Clauses, Pred, PredKind, Window};
+pub(crate) use items::keeps_row_numbers;
 pub use sites::{SqlSite, SqlSiteKind};
 pub use statement::{
     CatalogRead, SqlInsertScope, SqlWrite, SqlWriteKind, Statement, StatementKind,
@@ -234,18 +237,18 @@ impl SqlText {
         self.toks.get(i).is_some_and(|t| self.is_punct(t, p))
     }
 
-    /// Token `i` starts a call of `rand(`/`randn(`/`random(`.
-    fn random_call_at(&self, i: usize) -> bool {
-        matches!(self.word_at(i), Some("RAND" | "RANDN" | "RANDOM")) && self.punct_at(i + 1, "(")
+    /// A query starts at token `i`, leading `(`s skipped ([`clauses::query_starts_at`]).
+    fn query_at(&self, i: usize) -> bool {
+        clauses::query_starts_at(&self.toks, &self.code, i)
     }
 
-    /// Token `i` opens `( [(..] SELECT|WITH`: a parenthesised subquery.
+    /// Token `i` opens a group that holds a subquery (the clause parse's
+    /// [`clauses::Group::query`]: `(SELECT ..)`, `(FROM t SELECT ..)`, `(TABLE t)`,
+    /// `((SELECT ..))`); an inline table (`(VALUES 1, 2)`) is a list of values.
     fn opens_subquery(&self, i: usize) -> bool {
-        let mut j = i;
-        while self.punct_at(j, "(") {
-            j += 1;
-        }
-        j > i && matches!(self.word_at(j), Some("SELECT" | "WITH"))
+        self.clauses()
+            .group_at(i)
+            .is_some_and(|g| g.query && !self.inline_table(g.inner(self.toks.len())))
     }
 
     /// The text as written.
@@ -430,11 +433,13 @@ impl SqlText {
     }
 
     /// Whether the text calls function `name` (`name(`, case-insensitive) outside
-    /// strings and comments.
+    /// strings and comments. `schema.name(` is another function: a catalog one.
     pub fn calls(&self, name: &str) -> bool {
         let n = name.to_ascii_uppercase();
         self.code.match_indices(n.as_str()).any(|(i, _)| {
-            is_word_at(&self.code, i, &n) && self.code[i + n.len()..].trim_start().starts_with('(')
+            is_word_at(&self.code, i, &n)
+                && self.code[i + n.len()..].trim_start().starts_with('(')
+                && !self.code[..i].trim_end().ends_with('.')
         })
     }
 
@@ -551,6 +556,46 @@ impl SqlText {
         })
     }
 
+    /// The columns the condition text compares for equality with a literal, one
+    /// conjunct each (`k = 'x' AND day = 1`: `k`, `day`). Text with an OR or a NOT
+    /// anywhere pins nothing.
+    pub fn pinned_columns(&self) -> Vec<String> {
+        let name = |r: Range<usize>| {
+            let t = self.toks.get(r.clone())?.last()?;
+            let n = self.raw[t.start..t.end].trim_matches('`').to_string();
+            self.names_column(&r, &[&n]).then_some(n)
+        };
+        self.pinned_sides().into_iter().filter_map(name).collect()
+    }
+
+    /// What the condition text compares for equality with a literal
+    /// ([`Self::pinned_columns`]): the other side of each comparison.
+    fn pinned_sides(&self) -> Vec<Range<usize>> {
+        use condition::Shape;
+        let cond = self.condition(None);
+        let plain = |x: &condition::Cond| {
+            matches!(x.shape, Shape::Cmp(_) | Shape::SqlAtom | Shape::Literal(_))
+        };
+        if !cond.conjuncts().iter().all(plain) {
+            return Vec::new();
+        }
+        let literal = |r: &Range<usize>| {
+            matches!(self.toks.get(r.clone()), Some([t])
+                if matches!(t.kind, Kind::Str | Kind::Number))
+        };
+        self.clauses()
+            .whole
+            .comparisons()
+            .into_iter()
+            .filter(|c| matches!(c.kind, clauses::CmpOp::Eq | clauses::CmpOp::NullSafeEq))
+            .filter_map(|c| match (literal(&c.left), literal(&c.right)) {
+                (false, true) => Some(c.left.clone()),
+                (true, false) => Some(c.right.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Tokens `r` are one column reference (`name`, `` `name` ``, `t.name`) whose last
     /// part is one of `names` (case-insensitive).
     fn names_column(&self, r: &Range<usize>, names: &[&str]) -> bool {
@@ -661,83 +706,6 @@ impl SqlText {
         out.into_iter().map(|(_, g)| g).collect()
     }
 
-    /// Distinct aggregates (`COUNT(DISTINCT a)`, `SUM(DISTINCT b, c)`, ...) per `SELECT`
-    /// (a text without `SELECT`, e.g. an `F.expr` fragment, is one segment). Each
-    /// aggregate is its argument list as a key: lower-cased, backticks and spaces
-    /// removed, sorted, so `COUNT(DISTINCT `A`)` and `sum(distinct a)` share a key (Spark
-    /// groups distinct aggregates by their argument set).
-    pub fn distinct_aggregates(&self) -> Vec<Vec<String>> {
-        let up = &self.code;
-        let mut out: Vec<Vec<String>> = vec![Vec::new()];
-        let mut seen_select = false;
-        let mut i = 0;
-        while i < up.len() {
-            if !up.is_char_boundary(i) {
-                i += 1;
-                continue;
-            }
-            if is_word_at(up, i, "SELECT") {
-                if seen_select || !out[0].is_empty() {
-                    out.push(Vec::new());
-                }
-                seen_select = true;
-                i += 6;
-                continue;
-            }
-            if is_word_at(up, i, "DISTINCT") {
-                let before = up[..i].trim_end();
-                if let Some(b) = before.strip_suffix('(') {
-                    let b = b.trim_end();
-                    let fname = b
-                        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                        .next()
-                        .unwrap_or("");
-                    if !fname.is_empty() && fname.as_bytes()[0].is_ascii_alphabetic() {
-                        let open = before.len() - 1;
-                        if let Some(body) = paren_body(up, open) {
-                            let (s, e) = (i + 8, open + 1 + body.len());
-                            if let Some(raw) = self.raw.get(s..e) {
-                                let mut args: Vec<String> = split_top_commas(raw)
-                                    .into_iter()
-                                    .map(|a| {
-                                        a.chars()
-                                            .filter(|c| !c.is_whitespace() && *c != '`')
-                                            .collect::<String>()
-                                            .to_lowercase()
-                                    })
-                                    .filter(|a| !a.is_empty())
-                                    .collect();
-                                args.sort();
-                                if !args.is_empty() {
-                                    out.last_mut().expect("non-empty").push(args.join(","));
-                                }
-                            }
-                        }
-                    }
-                }
-                i += 8;
-                continue;
-            }
-            i += 1;
-        }
-        out.retain(|v| !v.is_empty());
-        out
-    }
-
-    /// Whether the query has a global `ORDER BY rand()` (leading sort key), outside
-    /// window specifications (`OVER (PARTITION BY k ORDER BY rand())`).
-    pub fn order_by_rand(&self) -> bool {
-        self.clauses()
-            .queries
-            .iter()
-            .flat_map(|q| &q.clauses)
-            .any(|c| {
-                c.kind == ClauseKind::OrderBy
-                    && !c.body.is_empty()
-                    && self.random_call_at(c.body.start)
-            })
-    }
-
     /// Every window function use of the text (`f(..) [FILTER (..)] OVER (..)` and
     /// `f(..) OVER w`), in text order: the windowed function, its partition keys, its
     /// frame and whether its query block groups. The one reading of SQL windows:
@@ -767,6 +735,7 @@ impl SqlText {
             out.push((
                 over,
                 SqlWindow {
+                    over,
                     func: func(w.func),
                     name: name.map(str::to_ascii_lowercase),
                     keys,
@@ -784,6 +753,7 @@ impl SqlText {
             out.push((
                 n.over,
                 SqlWindow {
+                    over: n.over,
                     func: func(n.func),
                     name: name.map(str::to_ascii_lowercase),
                     keys,
@@ -993,11 +963,6 @@ impl SqlText {
             Some((FrameBound::FromStart, FrameBound::ToEnd)) => WindowFrame::Whole,
             Some(_) => WindowFrame::Bounded,
         }
-    }
-
-    /// Whether the text starts with a call of `rand(`/`randn(`/`random(` (a sort key).
-    pub fn is_random_call(&self) -> bool {
-        self.random_call_at(0)
     }
 
     /// Whether the statement rediscovers a table's partitions by listing its
@@ -1264,8 +1229,15 @@ impl SqlText {
         name.contains("{}")
     }
 
+    /// The text starts with an f-string hole (`f"{query}"`): what kind of statement it is
+    /// is not in sight.
+    pub fn starts_unread(&self) -> bool {
+        self.toks.first().is_some_and(|t| self.is_punct(t, "{"))
+    }
+
     /// Tables and paths the statement reads: the relation
-    /// names after `FROM` / `JOIN` (and `USING` in a `MERGE`), comma-joined
+    /// names after `FROM` / `JOIN` (and `USING` in a `MERGE`, the `t` of a `TABLE t`
+    /// query), comma-joined
     /// relations included, in order. Names are unquoted (backticks removed) and
     /// lower-cased; `{}` stands for an f-string hole. `delta.`/`parquet.`… path
     /// relations (`` delta.`/mnt/x` ``) yield the path as written. Subqueries, CTE
@@ -1276,27 +1248,14 @@ impl SqlText {
         let ts = self.statement_toks();
         let ctes = self.cte_names();
         let kw = self.keyword();
+        let c = self.clauses();
         let mut out: Vec<String> = Vec::new();
-        // Paren stack: whether each open paren holds a query.
-        let mut stack: Vec<bool> = Vec::new();
         let mut first_from = true;
         let mut i = 0;
         while i < ts.len() {
             let t = &ts[i];
-            if self.is_punct(t, "(") {
-                let query = ts.get(i + 1).is_some_and(|n| {
-                    n.kind == Kind::Word && matches!(self.upper(n), "SELECT" | "WITH" | "FROM")
-                });
-                stack.push(query);
-                i += 1;
-                continue;
-            }
-            if self.is_punct(t, ")") {
-                stack.pop();
-                i += 1;
-                continue;
-            }
-            let in_query = stack.last().is_none_or(|q| *q);
+            // Inside parentheses only a group holding a query reads tables.
+            let in_query = c.level[i].is_none_or(|g| c.groups[g].query);
             let word = (t.kind == Kind::Word).then(|| self.upper(t));
             let starts = match word {
                 Some("FROM") => {
@@ -1305,7 +1264,24 @@ impl SqlText {
                     !skip
                 }
                 Some("JOIN") => true,
-                Some("USING") => kw == Some("MERGE") && stack.is_empty(),
+                Some("USING") => kw == Some("MERGE") && c.level[i].is_none(),
+                // A `TABLE t` query: `(TABLE t)`, `AS TABLE t`, `UNION TABLE t`.
+                Some("TABLE") => {
+                    self.query_at(i)
+                        && (i == 0
+                            || self.punct_at(i - 1, "(")
+                            || matches!(
+                                self.word_at(i - 1),
+                                Some(
+                                    "AS" | "UNION"
+                                        | "EXCEPT"
+                                        | "INTERSECT"
+                                        | "MINUS"
+                                        | "ALL"
+                                        | "DISTINCT"
+                                )
+                            ))
+                }
                 _ => false,
             };
             if !(starts && in_query) {
@@ -1541,6 +1517,8 @@ pub struct NullComparison {
 /// One window function use of a SQL text ([`SqlText::windows`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlWindow {
+    /// Token index of `OVER`.
+    over: usize,
     /// The windowed function's name, lower-cased (`row_number`), when read.
     pub func: Option<String>,
     /// The window name of `OVER w`, lower-cased.
@@ -1653,24 +1631,6 @@ fn is_word_at(up: &str, i: usize, w: &str) -> bool {
         && b.get(i + w.len()).is_none_or(|c| !ident(*c))
 }
 
-fn split_top_commas(s: &str) -> Vec<&str> {
-    let mut items = Vec::new();
-    let (mut d, mut start) = (0i32, 0usize);
-    for (j, c) in s.char_indices() {
-        match c {
-            '(' => d += 1,
-            ')' => d -= 1,
-            ',' if d == 0 => {
-                items.push(&s[start..j]);
-                start = j + 1;
-            }
-            _ => {}
-        }
-    }
-    items.push(&s[start..]);
-    items
-}
-
 /// Number of top-level comma-separated items in `s` (quotes and parentheses aware).
 fn top_level_items(s: &str) -> usize {
     let (mut depth, mut items, mut quote, mut any) = (0i32, 0usize, None::<char>, false);
@@ -1736,6 +1696,35 @@ impl SemanticModel<'_> {
     /// SQL readers only: a plain Python string value is [`Self::exact_text`].
     pub(crate) fn resolve_text(&self, e: &Expr) -> Option<String> {
         self.sql_text(e).map(|(t, _)| t)
+    }
+
+    /// The finished texts of a name whose text is grown with `+=` on some path (`q =
+    /// "SELECT max(x) FROM t"`, then `if s: q += " WHERE s = 1"`), one per path, holes
+    /// written `{}`. `None` when a start or an added part is no readable text (a bare
+    /// parameter can add any clause), or when a loop adds to it.
+    pub(crate) fn grown_texts(&self, e: &Expr, h: Hops) -> Option<Vec<String>> {
+        let (reached, rest) = self.hop(e, h)?;
+        let mut out = Vec::new();
+        for r in reached {
+            if let Some((before, added)) = self.augmented(r.binding) {
+                let added = self.resolve_text(added)?;
+                out.extend(
+                    self.grown_texts(before, rest)?
+                        .into_iter()
+                        .map(|t| t + &added),
+                );
+            } else {
+                let v = r.value?;
+                match self.resolve_text(v) {
+                    Some(t) => out.push(t),
+                    None => out.extend(self.grown_texts(v, rest)?),
+                }
+            }
+            if out.len() > MAX_PATHS {
+                return None;
+            }
+        }
+        Some(out)
     }
 
     /// The statement of a `sql(sqlQuery, ...)` call, resolved (see
@@ -1814,6 +1803,7 @@ mod tests {
         assert!(!q("note = 'my_udf(x)'").calls("my_udf"));
         assert!(!q("not_my_udf(x)").calls("my_udf"));
         assert!(!q("my_udf_col > 1").calls("my_udf"));
+        assert!(!q("main.tools.my_udf(x)").calls("my_udf"));
         let t = q("  show tables in sales; ");
         assert_eq!(t.words(), ["SHOW", "TABLES", "IN", "SALES"]);
         let t = q("SHOW TABLES IN `my db`.x -- c\n;");
@@ -2053,6 +2043,16 @@ mod tests {
     #[test]
     fn not_in_subquery() {
         let f = |s: &str| q(s).not_in_subquery();
+        // Every query spelling is a subquery; an inline table is a list of values.
+        assert!(f("SELECT * FROM a WHERE k NOT IN (FROM b SELECT k)"));
+        assert!(f("SELECT * FROM a WHERE k NOT IN (TABLE b)"));
+        assert!(f("SELECT * FROM a WHERE k NOT IN ( ( TABLE b ) )"));
+        assert!(f("SELECT * FROM a WHERE !(k IN (SELECT k FROM b))"));
+        assert!(!f("SELECT * FROM a WHERE k NOT IN (VALUES 1, 2)"));
+        assert!(!f("SELECT * FROM a WHERE !(k NOT IN (SELECT k FROM b))"));
+        assert!(!f(
+            "SELECT * FROM a WHERE k != 1 AND k IN (SELECT k FROM b)"
+        ));
         assert!(f("SELECT * FROM a WHERE id NOT IN (SELECT id FROM b)"));
         assert!(f("select * from a where id not in\n  ( select id from b)"));
         assert!(f(
@@ -2085,32 +2085,6 @@ mod tests {
             "SELECT * FROM a WHERE NOT (x > 1 AND id IN (SELECT id FROM b))"
         ));
         assert!(!f("SELECT * FROM a WHERE NOT (EXISTS (SELECT 1 FROM b))"));
-    }
-
-    #[test]
-    fn distinct_aggregates() {
-        let d = |s: &str| q(s).distinct_aggregates();
-        assert_eq!(
-            d(
-                "SELECT k, COUNT(DISTINCT a), count(distinct `B`), SUM(DISTINCT a), approx_count_distinct(c) FROM t GROUP BY k"
-            ),
-            vec![vec!["a".to_string(), "b".to_string(), "a".to_string()]]
-        );
-        assert_eq!(d("count(distinct b, a)"), vec![vec!["a,b".to_string()]]);
-        assert_eq!(
-            d("SELECT count(DISTINCT x) FROM (SELECT count(distinct y), count(distinct z) FROM t)"),
-            vec![
-                vec!["x".to_string()],
-                vec!["y".to_string(), "z".to_string()]
-            ]
-        );
-        assert!(d("SELECT DISTINCT a, b FROM t").is_empty());
-        assert!(d("SELECT 'count(distinct a)' FROM t -- count(distinct b)\n").is_empty());
-        assert!(d("SELECT count(a) FROM t").is_empty());
-        assert_eq!(
-            d("SELECT count(distinct lower(a)), count(distinct é) FROM t"),
-            vec![vec!["lower(a)".to_string(), "é".to_string()]]
-        );
     }
 
     #[test]
@@ -2446,13 +2420,71 @@ mod tests {
     #[test]
     fn order_by_rand() {
         let f = |s: &str| q(s).order_by_rand();
-        assert!(f("SELECT * FROM t ORDER BY rand() LIMIT 10"));
-        assert!(f("select * from t order by\n  RANDOM ( ) limit 5"));
+        assert!(f("SELECT * FROM t ORDER BY rand()"));
+        assert!(f("select * from t order by\n  RANDOM ( )"));
         assert!(f("SELECT * FROM t ORDER BY randn(42), id"));
+        assert!(f("SELECT * FROM t ORDER BY rand() LIMIT ALL"));
+        // A limit around a block that is only projected and filtered reaches its sort.
+        for (s, sorts) in [
+            (
+                "SELECT * FROM (SELECT * FROM t ORDER BY rand()) s LIMIT 10",
+                false,
+            ),
+            (
+                "SELECT a FROM (SELECT * FROM t ORDER BY rand()) WHERE b LIMIT 10",
+                false,
+            ),
+            (
+                "WITH s AS (SELECT * FROM t ORDER BY rand()) SELECT * FROM s LIMIT 10",
+                false,
+            ),
+            (
+                "SELECT * FROM (SELECT a FROM (SELECT * FROM t ORDER BY rand())) LIMIT 10",
+                false,
+            ),
+            (
+                "SELECT * FROM (SELECT * FROM t ORDER BY rand()) s LIMIT ALL",
+                true,
+            ),
+            (
+                "SELECT DISTINCT a FROM (SELECT * FROM t ORDER BY rand()) LIMIT 10",
+                true,
+            ),
+            (
+                "SELECT max(a) FROM (SELECT * FROM t ORDER BY rand()) LIMIT 10",
+                true,
+            ),
+            (
+                "SELECT explode(a) FROM (SELECT * FROM t ORDER BY rand()) LIMIT 10",
+                true,
+            ),
+            (
+                "SELECT * FROM (SELECT * FROM t ORDER BY rand()) JOIN u LIMIT 10",
+                true,
+            ),
+            (
+                "SELECT * FROM (SELECT * FROM t ORDER BY rand()) ORDER BY a LIMIT 10",
+                true,
+            ),
+            (
+                "WITH s AS (SELECT * FROM t ORDER BY rand()) SELECT * FROM s JOIN s b LIMIT 10",
+                true,
+            ),
+        ] {
+            assert_eq!(f(s), sorts, "{s}");
+        }
         assert!(f(
+            "WITH s AS (SELECT * FROM t ORDER BY rand()) SELECT * FROM s"
+        ));
+        // `ORDER BY .. LIMIT n` in one block is a top-K, not a global sort.
+        assert!(!f("SELECT * FROM t ORDER BY rand() LIMIT 10"));
+        assert!(!f("select * from t order by\n  RANDOM ( ) limit 5"));
+        assert!(!f("SELECT * FROM t ORDER BY rand() LIMIT {}"));
+        assert!(!f("SELECT * FROM t ORDER BY rand() LIMIT 10 OFFSET 5"));
+        assert!(!f(
             "SELECT * FROM (SELECT * FROM t ORDER BY rand() LIMIT 10) s"
         ));
-        assert!(f(
+        assert!(!f(
             "WITH s AS (SELECT * FROM t ORDER BY rand() LIMIT 100) SELECT * FROM s"
         ));
         assert!(!f("SELECT * FROM t ORDER BY id, rand()"));
@@ -2468,8 +2500,15 @@ mod tests {
         assert!(!f("SELECT 'ORDER BY rand()' AS note FROM t"));
         assert!(!f("SELECT a FROM t -- ORDER BY rand()\n"));
         assert!(!f("SELECT * FROM t WHERE rand() < 0.1 ORDER BY id"));
-        assert!(q(" rand() ").is_random_call());
-        assert!(!q("rand_col").is_random_call());
+        // The leading key read as a value: arithmetic, uuid, an alias-free cast.
+        assert!(f("SELECT * FROM t ORDER BY rand() * 100"));
+        assert!(f("SELECT * FROM t ORDER BY uuid()"));
+        assert!(f("SELECT * FROM t ORDER BY rand() DESC NULLS LAST"));
+        assert!(f("SELECT * FROM t ORDER BY CAST(rand() * 10 AS INT), id"));
+        assert!(f("SELECT * FROM t ORDER BY 1 + random()"));
+        assert!(!f("SELECT * FROM t ORDER BY ts + rand()"));
+        assert!(!f("SELECT * FROM t ORDER BY monotonically_increasing_id()"));
+        assert!(!f("SELECT * FROM t ORDER BY sum(rand())"));
     }
 
     #[test]

@@ -3,7 +3,8 @@
 //! - Python ([`SemanticModel::is_null`]): `None`, `F.lit(None)`, under the
 //!   `.cast(..)` / `.astype(..)` / `.alias(..)` / `.name(..)` wrappers, and a name
 //!   whose every reaching binding holds one ([`Hops::DEFAULT`]; a parameter or an
-//!   unfollowed binding makes it unknown, i.e. not NULL).
+//!   unfollowed binding makes it unknown, i.e. not NULL). A name a test on the way
+//!   proves is not `None`, or one a function assigns through `global`, is not NULL.
 //! - SQL ([`sql_null`], [`sql_null_from`], [`sql_null_until`]): a bare `NULL`,
 //!   `CAST(NULL AS t)` and `NULL::t`.
 //!
@@ -15,7 +16,7 @@
 
 use std::ops::Range;
 
-use ruff_python_ast::Expr;
+use ruff_python_ast::{Expr, ExprName};
 
 use crate::model::SemanticModel;
 use crate::values::Hops;
@@ -32,13 +33,60 @@ impl SemanticModel<'_> {
         self.null_at(e, Hops::DEFAULT, 0)
     }
 
+    /// `None` is a value of `e` on some path: always, or `e` is a parameter whose default
+    /// is `None` and no test on the way says it was given.
+    pub(crate) fn may_be_null(&self, e: &Expr) -> bool {
+        let Expr::Name(n) = e else {
+            return self.is_null(e);
+        };
+        let defaults_to_none = |b: &crate::model::BindingId| {
+            let b = self.binding(*b);
+            let def = (b.kind == crate::model::BindingKind::Param)
+                .then(|| self.function_summary(b.scope))
+                .flatten()
+                .and_then(|f| self.defs.get(&f.range));
+            def.is_some_and(|f| {
+                f.parameters
+                    .iter_non_variadic_params()
+                    .find(|p| p.parameter.name.range == b.range)
+                    .and_then(|p| p.default.as_deref())
+                    .is_some_and(Expr::is_none_literal_expr)
+            })
+        };
+        self.is_null(e)
+            || (self.reaching(n).iter().any(defaults_to_none) && !self.proven_not_none(n))
+    }
+
+    /// A test on the way to `n` says its value is not `None`: `if x is not None:`,
+    /// `x and f(x)`, `assert x`, `if x is None: return` (the same bindings reach both).
+    fn proven_not_none(&self, n: &ExprName) -> bool {
+        self.not_none.iter().any(|p| {
+            p.region.contains(n.range.start())
+                && p.name == n.id.as_str()
+                && p.reaching == self.reaching(n)
+        })
+    }
+
+    /// `n` reads a module name that some function assigns through `global`: which value
+    /// it holds depends on the calls made before.
+    fn written_globally(&self, n: &ExprName) -> bool {
+        self.global_writes.contains(n.id.as_str())
+            && self
+                .reaching(n)
+                .iter()
+                .any(|b| self.binding(*b).scope == crate::model::MODULE_SCOPE)
+    }
+
     fn null_at(&self, e: &Expr, h: Hops, depth: u32) -> bool {
         if depth > NULL_DEPTH {
             return false;
         }
         match e {
             Expr::NoneLiteral(_) => true,
-            Expr::Name(_) => {
+            Expr::Name(n) => {
+                if self.proven_not_none(n) || self.written_globally(n) {
+                    return false;
+                }
                 let (values, complete) = self.known_values(e, h);
                 complete
                     && !values.is_empty()

@@ -2,6 +2,7 @@
 //! STM001 stream-missing-checkpoint, STM002 trigger-once-deprecated,
 //! STM010 kafka-stream-uncapped-batch, STM011 heap-state-store-explicit.
 
+use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr};
 use sparklint_semantic::reader::SinkKind;
 use sparklint_semantic::{SqlText, Ty};
@@ -9,14 +10,14 @@ use sparklint_semantic::{SqlText, Ty};
 use super::Rule;
 use super::conf::{Conf, Finding, Setting, Via};
 use super::helpers::method_range;
-use super::io_settings::{AddressKind, IoSettings};
+use super::io_settings::{AddressKind, Effective, IoSettings};
 use super::msg::Msg;
 use super::settings::timeline;
 use crate::checker::Checker;
 use crate::diagnostic::Severity;
 use crate::rewrites;
 use crate::{finding, msg};
-use sparklint_source::spark_settings::Kind;
+use sparklint_source::spark_settings::{Kind, Meaning};
 
 /// IOD002, CFG003, STM001/002/010/011 (see [`super::Rule`]).
 pub const RULES: &[Rule] = &[
@@ -27,6 +28,7 @@ pub const RULES: &[Rule] = &[
         CFG003_RUNTIME,
         CFG003_BUILDER,
         CFG003_SPARK_CONF,
+        CFG003_AFTER_STOP,
     ]),
     Rule::new("STM001")
         .call(stream_missing_checkpoint)
@@ -39,7 +41,7 @@ pub const RULES: &[Rule] = &[
         .msgs(&[STM010_EARLIEST, STM010_TIMESTAMP, STM010_LATEST]),
     Rule::new("STM011")
         .conf(&Conf::new(
-            &[sparklint_source::spark_settings::Meaning::StateStoreProvider],
+            &[Meaning::StateStoreProvider],
             heap_state_store_explicit,
         ))
         .msgs(&[STM011]),
@@ -81,6 +83,12 @@ const CFG003_SPARK_CONF: Msg = Msg::new(
     "{key} is a static setting: a SparkConf built in a notebook cannot change the already-running session, which ignores it.",
 )
 .help(CFG003_HELP);
+const CFG003_AFTER_STOP: Msg = Msg::new(
+    "CFG003",
+    "after-stop",
+    "{key} is read when the driver JVM starts, and stop() does not end that JVM: the new session in this notebook ignores it.",
+)
+.help("Set it for the first session of the notebook and restart the kernel, or set it in the cluster / job / spark-submit config.");
 const STM001: Msg = Msg::new(
     "STM001",
     "no-checkpoint",
@@ -103,7 +111,7 @@ const STM010_TIMESTAMP: Msg = Msg::new(
 const STM010_LATEST: Msg = Msg::new(
     "STM010",
     "latest",
-    "Kafka stream without maxOffsetsPerTrigger: after downtime or a lagging restart, one micro-batch reads the whole backlog at once.",
+    "Kafka stream without maxOffsetsPerTrigger: when the query resumes from its checkpoint after downtime, or one micro-batch runs slow, the next one reads everything that arrived since at once.",
 )
 .help(STM010_HELP);
 const STM002: Msg = Msg::new(
@@ -199,6 +207,14 @@ pub(crate) fn jdbc_pushdown_disabled(ch: &mut Checker, _c: &ast::ExprCall, expr:
 /// `Entry::effect`: settings catalogue owner + how it is written + session already
 /// running, the one decision shared with the config-value rules).
 pub fn static_conf_at_runtime(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
+    // A file that names its master or brings its own Spark starts a session of its own
+    // where none runs yet (Jupyter, Colab, spark-submit): only on a platform with a session of its own is the
+    // setting ignored.
+    let running = if super::platform::starts_own_session(ch) {
+        Severity::Info
+    } else {
+        Severity::Warning
+    };
     let diags: Vec<_> = timeline(ch)
         .at_call(method_range(expr))
         .filter(|e| !e.effect)
@@ -206,11 +222,12 @@ pub fn static_conf_at_runtime(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr)
             let w = &e.write;
             let key = &w.name;
             match w.via {
-                Via::RuntimeConf | Via::Sql => msg!(CFG003_RUNTIME, w.at, key),
-                Via::Builder => msg!(CFG003_BUILDER, w.at, key).with_severity(Severity::Warning),
-                Via::SparkConf => {
-                    msg!(CFG003_SPARK_CONF, w.at, key).with_severity(Severity::Warning)
+                _ if e.after_stop => {
+                    msg!(CFG003_AFTER_STOP, w.at, key).with_severity(Severity::Warning)
                 }
+                Via::RuntimeConf | Via::Sql => msg!(CFG003_RUNTIME, w.at, key),
+                Via::Builder => msg!(CFG003_BUILDER, w.at, key).with_severity(running),
+                Via::SparkConf => msg!(CFG003_SPARK_CONF, w.at, key).with_severity(running),
             }
         })
         .collect();
@@ -234,15 +251,14 @@ pub fn stream_missing_checkpoint(ch: &mut Checker, _c: &ast::ExprCall, expr: &Ex
     };
     // The query's own `checkpointLocation`, else a session-level default in force
     // when it starts; a chain not fully visible may set it unseen.
-    if io.effective(
-        ch,
-        sparklint_source::spark_settings::Meaning::StreamingCheckpointLocation,
-    ) != super::io_settings::Effective::Default
-    {
+    if io.effective(ch, Meaning::StreamingCheckpointLocation) != Effective::Default {
         return;
     }
     if io.sink_kind() != SinkKind::Stored {
         return; // debug (ACT010) and benchmark sinks store nothing to recover
+    }
+    if ch.model.unreplayable_stream(sc.receiver) {
+        return; // the rows are gone after a restart, checkpoint or not
     }
     ch.report(msg!(STM001, method_range(expr), method = m));
 }
@@ -275,6 +291,40 @@ fn kafka_start(starting_offsets: Option<&str>, by_timestamp: bool) -> KafkaStart
     }
 }
 
+/// Every streaming query this file starts is known to have no checkpoint (`start()` /
+/// `toTable()` with neither the option nor a session default), so a restart begins at
+/// `startingOffsets` again. `false` when the file starts none (it hands the stream to
+/// other code) or one may have a checkpoint.
+fn restarts_at_start_offsets(ch: &Checker) -> bool {
+    *ch.state.streams_uncheckpointed.get_or_init(|| {
+        struct Starts<'c, 'a> {
+            ch: &'c Checker<'a>,
+            /// One answer per query start: known to have no checkpoint.
+            uncheckpointed: Vec<bool>,
+        }
+        impl<'b> Visitor<'b> for Starts<'_, '_> {
+            fn visit_expr(&mut self, e: &'b Expr) {
+                if let Some(sc) = self.ch.model.spark_call_named(e, &["start", "toTable"])
+                    && sc.class() == Ty::DataStreamWriter
+                {
+                    self.uncheckpointed
+                        .push(IoSettings::of(self.ch, &sc).is_some_and(|io| {
+                            io.effective(self.ch, Meaning::StreamingCheckpointLocation)
+                                == Effective::Default
+                        }));
+                }
+                visitor::walk_expr(self, e);
+            }
+        }
+        let mut v = Starts {
+            ch,
+            uncheckpointed: Vec::new(),
+        };
+        v.visit_body(&ch.module.body);
+        !v.uncheckpointed.is_empty() && v.uncheckpointed.iter().all(|x| *x)
+    })
+}
+
 pub fn kafka_stream_uncapped_batch(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let Some(sc) = ch.model.spark_call_named(expr, &["load"]) else {
         return;
@@ -296,6 +346,11 @@ pub fn kafka_stream_uncapped_batch(ch: &mut Checker, _c: &ast::ExprCall, expr: &
         io.has("startingtimestamp") || io.has("startingoffsetsbytimestamp"),
     );
     let backlog = start != KafkaStart::Latest;
+    // A query without a checkpoint starts at the latest offsets again on every restart:
+    // it skips the backlog (STM001's finding when the sink stores rows).
+    if !backlog && restarts_at_start_offsets(ch) {
+        return;
+    }
     let m = match start {
         KafkaStart::Earliest => &STM010_EARLIEST,
         KafkaStart::Timestamp => &STM010_TIMESTAMP,

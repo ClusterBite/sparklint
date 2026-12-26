@@ -23,12 +23,10 @@ fn run_stdin(dir: &Path, args: &[&str], input: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("run sparklint");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    // A run that stops on its arguments may be gone before it reads the input.
+    if let Err(e) = child.stdin.take().unwrap().write_all(input.as_bytes()) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     child.wait_with_output().expect("wait for sparklint")
 }
 
@@ -487,4 +485,69 @@ fn mistyped_suppression_comment_warns_and_suppresses_nothing() {
         warnings[1].starts_with("sparklint: warning: a.py:3: unknown rule `collect-without-limit`"),
         "{err}"
     );
+}
+
+/// SYN001 is only for code the notebook cannot run: IPython takes the indent off a cell,
+/// runs a bare `pip install`, and a cell is not always Python.
+#[test]
+fn syntax_errors_are_those_ipython_would_give() {
+    let t = tempfile::tempdir().unwrap();
+    let cell = |source: &str, metadata: serde_json::Value| {
+        serde_json::json!({
+            "cell_type": "code", "execution_count": null, "outputs": [],
+            "metadata": metadata, "source": source,
+        })
+    };
+    let none = || serde_json::json!({});
+    let notebook = |cells: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "cells": cells, "metadata": {"language_info": {"name": "python"}},
+            "nbformat": 4, "nbformat_minor": 5,
+        })
+        .to_string()
+    };
+    let runs = [
+        cell("  x = 1", none()),
+        cell(
+            "    def f():\n        return 1\n    df = spark.table('t')\n    rows = df.collect()",
+            none(),
+        ),
+        cell("  df.printSchema()", none()),
+        cell("pip install simple-salesforce", none()),
+        cell("cd ..", none()),
+        cell("%%capture\n%%time\n%%bash\nls -la | grep y", none()),
+        cell("SELECT a FROM t", serde_json::json!({"customType": "sql"})),
+        cell(
+            "SELECT a FROM t",
+            serde_json::json!({"microsoft": {"language": "sparksql"}}),
+        ),
+    ];
+    write(t.path(), "runs.ipynb", &notebook(runs.to_vec()));
+    let o = run(t.path(), &["check", "runs.ipynb"]);
+    let out = stdout(&o);
+    assert!(!out.contains("SYN001"), "{out}");
+    assert!(out.contains("ACT002"), "the indented cell is linted: {out}");
+
+    for broken in ["SELECT a FROM t", "x = 1\n  y = 2"] {
+        write(
+            t.path(),
+            "broken.ipynb",
+            &notebook(vec![cell(broken, none())]),
+        );
+        let out = stdout(&run(t.path(), &["check", "broken.ipynb"]));
+        assert!(out.contains("SYN001"), "{broken}: {out}");
+    }
+}
+
+/// A Databricks cell that opens with `# MAGIC %sql` is SQL as a whole, also where a line
+/// lost its `# MAGIC`.
+#[test]
+fn a_language_cell_with_bare_lines_is_no_syntax_error() {
+    let t = tempfile::tempdir().unwrap();
+    let text = "# Databricks notebook source\n\n# MAGIC %sql\n# MAGIC CREATE CATALOG a;\nuse catalog a;\n\n# COMMAND ----------\n\nx = 1\n";
+    write(t.path(), "a.py", text);
+    let o = run(t.path(), &["check", "a.py"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    write(t.path(), "b.py", &text.replace("# MAGIC %sql\n", ""));
+    assert!(stdout(&run(t.path(), &["check", "b.py"])).contains("SYN001"));
 }

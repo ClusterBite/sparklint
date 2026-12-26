@@ -907,15 +907,12 @@ impl Known {
         self.row.kind.parse(text)
     }
 
-    /// Spark refuses to set this key to `text` on a running session: the key is a
-    /// registered `spark.sql.*` session setting, whose kind parser mirrors Spark's own
-    /// converter, the parse fails and no platform takes the value either
-    /// ([`Row::extra_values`]). Other owners' parsers (Databricks keys, launch-time
-    /// keys, Delta defaults) are not checked against their platform: `false` there.
-    pub fn spark_refuses(&self, text: &str) -> bool {
-        self.row.owner == Owner::Session
-            && starts_with_ignore_case(self.name, "spark.sql.")
-            && self.parse(text).is_none()
+    /// Spark (or the platform owning the key) can't read `text` as this key's value:
+    /// the kind parse fails and no platform takes the value either
+    /// ([`Row::extra_values`]). Every owner counts (Databricks keys, launch-time keys,
+    /// Delta defaults included): the value fails when it is read, so it sets nothing.
+    pub fn unreadable(&self, text: &str) -> bool {
+        self.parse(text).is_none()
             && !self
                 .row
                 .extra_values
@@ -1006,10 +1003,11 @@ pub fn spellings(meaning: Meaning) -> impl Iterator<Item = &'static str> {
 mod tests {
     use super::*;
 
-    /// Spark refuses a value only for registered `spark.sql.*` session keys, and not a
-    /// platform value it does not know (Databricks' `auto` shuffle partitions).
+    /// A value no parser of the key takes is unreadable, whoever owns the key; a
+    /// platform value Spark does not know (Databricks' `auto` shuffle partitions) and
+    /// free text are not.
     #[test]
-    fn values_spark_refuses() {
+    fn unreadable_values() {
         for (key, text, refused) in [
             ("spark.sql.adaptive.enabled", "nope", true),
             ("spark.sql.adaptive.enabled", "FALSE", false),
@@ -1023,16 +1021,17 @@ mod tests {
             ("spark.sql.sources.partitionOverwriteMode", "both", true),
             ("spark.sql.streaming.checkpointLocation", "'/x'", false),
             ("spark.sql.adaptive.minNumPostShufflePartitions", "x", false),
-            ("spark.databricks.optimizer.adaptive.enabled", "nope", false),
-            ("spark.driver.maxResultSize", "lots", false),
+            ("spark.databricks.optimizer.adaptive.enabled", "nope", true),
+            ("spark.driver.maxResultSize", "lots", true),
+            ("spark.driver.maxResultSize", "4g", false),
             (
                 "spark.databricks.delta.properties.defaults.autoOptimize.optimizeWrite",
                 "nope",
-                false,
+                true,
             ),
         ] {
             let k = lookup(key).unwrap();
-            assert_eq!(k.spark_refuses(text), refused, "{key} = {text}");
+            assert_eq!(k.unreadable(text), refused, "{key} = {text}");
         }
     }
 

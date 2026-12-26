@@ -1,15 +1,16 @@
 //! DataFrame def-use flow shared by PRF006 (recomputed lineage), PRF008 (cache reuse
-//! through derived frames), PRF009 (cache never unpersisted) and PRF022 (`SELECT *`
-//! flowing into a sink).
+//! through derived frames), PRF009 (cache never unpersisted), PRF022 (`SELECT *`
+//! flowing into a sink) and PRF027 (does a row cap reach a sort?).
 //!
 //! During the walk, every load of a tracked DataFrame binding is classified by
 //! climbing the expression chain it heads (`df.filter(..).write.save(p)`) into a
 //! [`Sink`]: an action, a derived DataFrame binding, a cache, an unpersist, an escape
 //! (returned / stored / passed to an unknown function) or nothing interesting. Each
 //! record carries the use's branch path and a loop weight so rules can count
-//! "actions on one execution path".
+//! "actions on one execution path", and how a row cap reaches the frame there
+//! ([`RowCap`]).
 
-use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
+use ruff_python_ast::{self as ast, CmpOp, Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparklint_semantic::call_run::{Recv, RunKind, run_of, run_of_ty};
@@ -17,6 +18,7 @@ use sparklint_semantic::transform;
 use sparklint_semantic::{BindingId, BindingKind, BranchStep, Ty};
 
 use super::exec_context::Run;
+use super::truth_use::TruthUse;
 use crate::checker::{Checker, Node};
 
 /// What happens to a DataFrame value at one use site.
@@ -28,7 +30,7 @@ pub enum Sink {
         method: String,
         /// The chain passed through a projection/aggregation first (`select`, `agg`, …).
         projected: bool,
-        /// The action reads only a few rows: its receiver fits the driver (a row
+        /// The action reads only a few rows: running it again is cheap (a row
         /// bound such as `limit(n)`, `LIMIT n` SQL or an aggregate-only query,
         /// driver-built data, catalog metadata) or the pull bounds itself (`take` /
         /// `head` / `tail` / `first`).
@@ -95,6 +97,34 @@ impl Sink {
     }
 }
 
+/// How a row cap (`limit(n)`, `show()`, `first()` / `head(n)` / `take(n)`) reaches a
+/// frame at one use. A sort a cap reaches is planned as a top-K
+/// (`TakeOrderedAndProject`: n rows kept per task, no range sort).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCap {
+    /// A cap, with nothing but projections and filters before it
+    /// ([`transform::passes_cap`]). `tail(n)` is no cap.
+    Capped,
+    /// The frame flows uncapped into this binding: its uses decide. `capped`: a cap
+    /// reaches it here as well (`(s := df.sort(..)).limit(3)`).
+    Via { binding: BindingId, capped: bool },
+    /// Nothing there makes the rows: a look at the schema, or a `count()` right on the
+    /// frame (Spark drops a sort under a count).
+    NotRun,
+    /// Every row is made, or where the frame goes is not known. A frame side of a join
+    /// or union ends here: the cap on the result does not reach it.
+    Full,
+}
+
+/// Where the chain headed by one expression goes.
+#[derive(Debug, Clone)]
+pub struct Chain {
+    pub sink: Sink,
+    /// Where the chain ends (the action call for an action).
+    pub end: TextRange,
+    pub cap: RowCap,
+}
+
 #[derive(Debug, Clone)]
 pub struct UseRecord {
     pub range: TextRange,
@@ -102,6 +132,11 @@ pub struct UseRecord {
     /// uses in one chain (`df.union(df).count()`) share it.
     pub end: TextRange,
     pub sink: Sink,
+    /// How a row cap reaches the frame here.
+    pub cap: RowCap,
+    /// A `count()` with nothing on the way there that needs a column
+    /// ([`sparklint_semantic::SemanticModel::count_skips_columns`]).
+    pub bare_count: bool,
     pub path: Vec<BranchStep>,
     /// 2 when the use repeats relative to the binding (a loop not containing it).
     pub repeat: bool,
@@ -160,7 +195,9 @@ pub fn on_name(ch: &mut Checker, n: &ast::ExprName) {
     }
     // A bare `df.cache()` statement re-binds `df` through a CacheMarker: the
     // receiver use itself is the cache sink of the earlier binding.
-    let (sink, end) = classify(ch, n.range);
+    let Chain { sink, end, cap } = classify(ch, n.range);
+    let bare_count = matches!(&sink, Sink::Action { method, .. } if method == "count")
+        && bare_count(ch, n.range);
     let path = ch.model.branch_path(n.range.start());
     let run = ch.run_at(n.range);
     for b in reaching {
@@ -173,6 +210,8 @@ pub fn on_name(ch: &mut Checker, n: &ast::ExprName) {
             range: n.range,
             end,
             sink: sink.clone(),
+            cap,
+            bare_count,
             path: path.clone(),
             repeat,
             other_scope,
@@ -181,34 +220,138 @@ pub fn on_name(ch: &mut Checker, n: &ast::ExprName) {
     }
 }
 
+/// Every step from the frame at `start` (the current node) up to the `count()` that ends its
+/// chain leaves the count without a column to read.
+fn bare_count(ch: &Checker, start: TextRange) -> bool {
+    let mut cur = start;
+    for i in 0.. {
+        let Some(Node::Expr(e)) = ch.ancestor(i) else {
+            return false;
+        };
+        match e {
+            Expr::Attribute(a) if a.value.range() == cur => {}
+            Expr::Call(c) if c.func.range() == cur => {
+                let method = c.func.as_attribute_expr().map(|a| a.attr.as_str());
+                if method == Some("count") {
+                    return true;
+                }
+                if !ch.model.count_skips_columns(e) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        cur = e.range();
+    }
+    false
+}
+
 /// Classify the chain headed by the node currently being visited.
-pub fn classify_current(ch: &Checker) -> Sink {
-    match ch.parents().last() {
-        Some(n) => classify(ch, n.range()).0,
-        None => Sink::Other,
+pub fn classify_current(ch: &Checker) -> Option<Chain> {
+    ch.parents().last().map(|n| classify(ch, n.range()))
+}
+
+/// Climb the chain headed by the current node (at `start`) and classify where it goes.
+fn classify(ch: &Checker, start: TextRange) -> Chain {
+    let mut cap = None;
+    let (sink, end) = climb(ch, start, 0, &mut cap);
+    Chain {
+        sink,
+        end,
+        cap: cap.unwrap_or(RowCap::Full),
     }
 }
 
-/// Climb the chain headed by the current node and classify where it ends.
-/// Also returns where the chain ends.
-fn classify(ch: &Checker, start: TextRange) -> (Sink, TextRange) {
+/// What the method call `e` = `<chain>.<m>(..)` (`c` its call node) says about a row cap
+/// on the frame the chain heads; `None`: a cap further on still reaches it. `first`: the
+/// call is the first step of the chain.
+fn cap_step(ch: &Checker, m: &str, c: &ast::ExprCall, e: &Expr, first: bool) -> Option<RowCap> {
+    let limits = transform::frame_row(m).is_some_and(|r| r.rows == transform::Rows::Limit);
+    if limits || run_of_ty(Ty::DataFrame, m).is_some_and(|r| r.probe || r.kind == RunKind::Display)
+    {
+        Some(RowCap::Capped)
+    } else if first && (m == "count" || transform::frame_use(m).metadata_only()) {
+        Some(RowCap::NotRun)
+    } else if transform::passes_cap(ch.model, m, c, e) {
+        None
+    } else {
+        Some(RowCap::Full)
+    }
+}
+
+/// How a row cap reaches a frame a walrus binds (`e` = `(s := <chain>)`, the `i`-th
+/// ancestor): the name's uses decide, unless the value of the walrus itself is used too
+/// (`(s := df.sort(..)).write`, `t = (s := ..)`).
+fn walrus_cap(ch: &Checker, e: &Expr, target: &Expr, i: usize) -> RowCap {
+    let Some(binding) = target_binding(ch, target) else {
+        return RowCap::Full;
+    };
+    let only_tested = match ch.ancestor(i + 1) {
+        Some(Node::Stmt(Stmt::Expr(_))) => true,
+        // `(s := ..) is not None`
+        Some(Node::Expr(Expr::Compare(c))) => {
+            c.ops.iter().all(|o| matches!(o, CmpOp::Is | CmpOp::IsNot))
+        }
+        _ => ch.truth_use(e) == Some(TruthUse::Test { named: false }),
+    };
+    if only_tested {
+        return RowCap::Via {
+            binding,
+            capped: false,
+        };
+    }
+    let mut value = None;
+    climb(ch, e.range(), i + 1, &mut value);
+    match value {
+        Some(RowCap::Capped) => RowCap::Via {
+            binding,
+            capped: true,
+        },
+        Some(RowCap::NotRun) => RowCap::Via {
+            binding,
+            capped: false,
+        },
+        _ => RowCap::Full,
+    }
+}
+
+/// The climb behind [`classify`], from the `i`-th ancestor on: the sink and where the
+/// chain ends. `cap` is set by the first step that settles it, and stays `None` when none
+/// did.
+fn climb(
+    ch: &Checker,
+    start: TextRange,
+    mut i: usize,
+    cap: &mut Option<RowCap>,
+) -> (Sink, TextRange) {
     let mut cur = start;
     let mut cached = false;
     let mut wide_cache = false;
     let mut projected = false;
-    let mut i = 0;
     loop {
         let Some(anc) = ch.ancestor(i) else {
             return (Sink::Other, cur);
         };
         match anc {
             Node::Expr(Expr::Attribute(a)) if a.value.range() == cur => {
+                let called = matches!(ch.ancestor(i + 1),
+                    Some(Node::Expr(Expr::Call(c))) if c.func.range() == a.range);
+                if !called {
+                    cap.get_or_insert(if transform::frame_use(&a.attr).metadata_only() {
+                        RowCap::NotRun
+                    } else {
+                        RowCap::Full
+                    });
+                }
                 cur = a.range;
                 i += 1;
             }
             Node::Expr(e @ Expr::Call(c)) if c.func.range() == cur => {
                 if let Expr::Attribute(a) = &*c.func {
                     let m = a.attr.as_str();
+                    if cap.is_none() {
+                        *cap = cap_step(ch, m, c, e, a.value.range() == start);
+                    }
                     let rt = ch.model.ty_of(&a.value);
                     let row = transform::row(rt.ty, m);
                     if row.is_some_and(|r| r.prunes_columns()) {
@@ -232,7 +375,7 @@ fn classify(ch: &Checker, start: TextRange) -> (Sink, TextRange) {
                                     kind: run.kind,
                                     method: m.to_string(),
                                     projected,
-                                    few_rows: rt.size().fits_driver() || run.self_bounded,
+                                    few_rows: rt.size().cheap_action() || run.self_bounded,
                                     wide_cache,
                                 };
                                 return (sink, c.range());
@@ -244,6 +387,7 @@ fn classify(ch: &Checker, start: TextRange) -> (Sink, TextRange) {
                 i += 1;
             }
             Node::Expr(e @ Expr::Call(c)) if c.arguments.range.contains_range(cur) => {
+                cap.get_or_insert(RowCap::Full);
                 // A syntax-only wrapper (`F.broadcast(df)`) hands the same frame on, and
                 // a frame side of a combining DataFrame step (`a.join(df, ..)`,
                 // `a.join(other=df)`) keeps the flow going.
@@ -278,7 +422,10 @@ fn classify(ch: &Checker, start: TextRange) -> (Sink, TextRange) {
                 }
                 return (Sink::Escape, cur);
             }
-            Node::Expr(Expr::Named(nm)) if nm.value.range() == cur => {
+            Node::Expr(e @ Expr::Named(nm)) if nm.value.range() == cur => {
+                if cap.is_none() {
+                    *cap = Some(walrus_cap(ch, e, &nm.target, i));
+                }
                 let b = target_binding(ch, &nm.target);
                 return (wrap(cached, wide_cache, projected, b), cur);
             }
@@ -297,10 +444,9 @@ fn classify(ch: &Checker, start: TextRange) -> (Sink, TextRange) {
             Node::Stmt(Stmt::Assign(a)) if a.value.range() == cur => {
                 if let [t] = a.targets.as_slice() {
                     if let Expr::Name(_) = t {
-                        return (
-                            wrap(cached, wide_cache, projected, target_binding(ch, t)),
-                            cur,
-                        );
+                        let b = target_binding(ch, t);
+                        cap.get_or_insert(bound_cap(b));
+                        return (wrap(cached, wide_cache, projected, b), cur);
                     }
                     return (Sink::Escape, cur); // self.x = df, d[k] = df, a, b = ...
                 }
@@ -310,10 +456,9 @@ fn classify(ch: &Checker, start: TextRange) -> (Sink, TextRange) {
                 if a.value.as_ref().is_some_and(|v| v.range() == cur) =>
             {
                 if let Expr::Name(_) = &*a.target {
-                    return (
-                        wrap(cached, wide_cache, projected, target_binding(ch, &a.target)),
-                        cur,
-                    );
+                    let b = target_binding(ch, &a.target);
+                    cap.get_or_insert(bound_cap(b));
+                    return (wrap(cached, wide_cache, projected, b), cur);
                 }
                 return (Sink::Escape, cur);
             }
@@ -337,6 +482,14 @@ fn classify(ch: &Checker, start: TextRange) -> (Sink, TextRange) {
             }
         }
     }
+}
+
+/// The cap of a frame assigned to `b`.
+fn bound_cap(b: Option<BindingId>) -> RowCap {
+    b.map_or(RowCap::Full, |binding| RowCap::Via {
+        binding,
+        capped: false,
+    })
 }
 
 fn wrap(cached: bool, wide: bool, projected: bool, b: Option<BindingId>) -> Sink {
@@ -386,7 +539,7 @@ fn is_known_pure_call(ch: &Checker, c: &ast::ExprCall) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{EveryColumn, Sink};
+    use super::{EveryColumn, RowCap, Sink};
     use crate::checker::testing::with_walked_checker;
     use sparklint_semantic::call_run::RunKind;
 
@@ -494,6 +647,122 @@ mod tests {
         ];
         for (body, want) in cases {
             assert_eq!(every_columns(body), *want, "{body}");
+        }
+    }
+
+    /// How a row cap reaches `x` at each use in `body`, in source order. Only PRF027 is
+    /// on: it switches the flow on by itself.
+    fn row_caps(body: &str) -> Vec<String> {
+        let src = format!("{PRELUDE}{body}");
+        with_walked_checker(&src, &["PRF027"], |ch| {
+            let model = ch.model;
+            let mut uses: Vec<_> = ch
+                .state
+                .flow
+                .uses
+                .iter()
+                .filter(|(b, _)| model.binding(**b).name == "x")
+                .flat_map(|(_, us)| us.iter())
+                .collect();
+            uses.sort_by_key(|u| u.range.start());
+            uses.iter()
+                .map(|u| match u.cap {
+                    RowCap::Capped => "capped".to_string(),
+                    RowCap::Via { binding, capped } => format!(
+                        "via:{}{}",
+                        model.binding(binding).name,
+                        if capped { "+capped" } else { "" }
+                    ),
+                    RowCap::NotRun => "not run".to_string(),
+                    RowCap::Full => "full".to_string(),
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn row_cap_table() {
+        let f = "from pyspark.sql import DataFrame, functions as F, Window\n";
+        let cases: &[(&str, &[&str])] = &[
+            // Caps, behind projections and filters only.
+            ("x.limit(5).write.parquet('p')\n", &["capped"]),
+            (
+                "x.show()\nx.first()\nx.head(2)\nx.take(2)\nx.isEmpty()\n",
+                &["capped"; 5],
+            ),
+            (
+                "x.select('a').filter('a > 1').drop('b').limit(5)\n",
+                &["capped"],
+            ),
+            ("(x if c else None).limit(5)\n", &["capped"]),
+            // No cap, or a step the cap does not pass.
+            (
+                "x.tail(3)\nx.collect()\nx.write.parquet('p')\n",
+                &["full"; 3],
+            ),
+            (
+                "x.cache().limit(5)\nx.repartition(2).limit(5)\n",
+                &["full"; 2],
+            ),
+            ("x.select(F.explode('a')).limit(5)\n", &["full"]),
+            (
+                "x.withColumn('n', F.rank().over(Window.orderBy('a'))).limit(5)\n",
+                &["full"],
+            ),
+            (
+                "x.withColumn('n', F.udf(lambda v: v)('a')).limit(5)\n",
+                &["full"],
+            ),
+            // The sink follows a combine step or a wrapper, the cap does not.
+            ("x.join(y, 'k').limit(5)\n", &["full"]),
+            ("spark.table('u').join(x, 'k').limit(5)\n", &["full"]),
+            ("y = spark.table('u').union(x)\n", &["full"]),
+            ("F.broadcast(x).limit(5)\n", &["full"]),
+            // Not run: only right on the frame.
+            (
+                "x.count()\nx.printSchema()\nx.columns\nx.select('a').columns\n",
+                &["not run"; 4],
+            ),
+            (
+                "x.select('a').count()\nx.select('a').printSchema()\n",
+                &["full"; 2],
+            ),
+            // Held in a name.
+            ("y = x\ny = x.filter('a > 1')\n", &["via:y"; 2]),
+            ("y: DataFrame = x.select('a')\n", &["via:y"]),
+            (
+                "y = x if c else None\ny = None if c else x\n",
+                &["via:y"; 2],
+            ),
+            ("y = z if x else None\n", &["full"]),
+            (
+                "y = z = x\ny, z = x, 1\no.y = x\no.y: DataFrame = x\n",
+                &["full"; 4],
+            ),
+            ("y = x.cache()\n", &["full"]),
+            // A walrus: the name's uses, and what happens to the value itself.
+            ("(y := x)\n", &["via:y"]),
+            ("if (y := x) is not None:\n    pass\n", &["via:y"]),
+            ("if (y := x):\n    pass\n", &["via:y"]),
+            (
+                "while not (y := x.filter('a > 1')):\n    pass\n",
+                &["via:y"],
+            ),
+            ("(y := x).limit(5)\n", &["via:y+capped"]),
+            ("(y := x).count()\n", &["via:y"]),
+            (
+                "(y := x).write.parquet('p')\nhelper(y := x)\n",
+                &["full"; 2],
+            ),
+            ("z = (y := x)\nz = (y := x) or None\n", &["full"; 2]),
+            ("if (z := (y := x)):\n    pass\n", &["full"]),
+            // Handed on: not known.
+            ("helper(x)\ndisplay(x)\nframes = [x]\n", &["full"; 3]),
+            ("x.createOrReplaceTempView('v')\nx is None\n", &["full"; 2]),
+            ("def g():\n    return x\n", &["full"]),
+        ];
+        for (body, want) in cases {
+            assert_eq!(row_caps(&format!("{f}{body}")), *want, "{body}");
         }
     }
 

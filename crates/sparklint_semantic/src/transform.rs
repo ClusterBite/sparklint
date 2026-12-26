@@ -22,12 +22,14 @@
 //! [`SemanticModel::cache_site`] (call, receiver, [`CacheKind`]: memory cache/persist
 //! or checkpoint {local, eager}) and [`SemanticModel::cache_bindings`] (the bindings
 //! holding one). Readers filter by kind and receiver type; they keep no method lists.
+//! Which storage level a cache is made with is [`SemanticModel::cache_levels`]
+//! ([`crate::storage_level`]).
 //! Next to them, [`SemanticModel::cache_clears`] lists the calls that drop every
 //! cached frame of the session (`clearCache()`, `spark.sql("CLEAR CACHE")`).
 //!
 //! "Is the plan behind this frame expensive?" is one answer: [`call_cost`] says what
 //! one step of a chain adds (an expensive row, expensive SQL, a costly read, a Python
-//! UDF or a window in its arguments) and [`SemanticModel::upstream_expensive`] asks it
+//! UDF or a window in its arguments) and [`SemanticModel::rerun`] asks it
 //! along the chain and through every binding a name holds. The project-level
 //! analysis asks [`call_cost`] for each step it records.
 
@@ -35,6 +37,7 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr};
 
 use crate::chain::{Budget, Unknown, Walk};
+use crate::columns::column_name;
 use crate::facts::PartitionKeys;
 use crate::infer::call_arg;
 use crate::model::SemanticModel;
@@ -177,6 +180,10 @@ pub enum Rows {
     Other,
     /// Keeps a subset of the rows (`filter`, `distinct`, `sample`, set operations).
     Reduce,
+    /// One row per distinct value / key (`distinct`, `dropDuplicates`): a reduction too.
+    Distinct,
+    /// One row per key (`reduceByKey`, `groupByKey`).
+    Group,
     /// `limit(n)`.
     Limit,
     /// One row per call (`agg(..)`).
@@ -220,8 +227,29 @@ pub(crate) enum NameArgs {
     /// The leading arguments, by position or by these keywords (`withColumn`'s
     /// `colName`, `withColumnRenamed`'s `existing` and `new`).
     Lead(&'static [&'static str]),
-    /// Every argument, all positional (`drop(*cols)`, `toDF(*cols)`).
+    /// Every argument, all positional: the new names (`toDF(*cols)`).
     All,
+    /// Every argument, all positional: the columns that go (`drop(*cols)`).
+    Dropped,
+    /// The keys and values of a dict argument by position or this keyword
+    /// (`withColumnsRenamed({"old": "new"})`).
+    Dict(&'static str),
+    /// The columns a value rewrite touches (`fillna(v, subset)`, `replace(a, b, subset)`):
+    /// the `subset` at this position, or the keys of a dict given as `value`.
+    Subset(usize),
+}
+
+/// What a step does to the columns a frame's rows are looked up by
+/// ([`Transform::renames`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Renames {
+    /// Every column under its own name, with its own values.
+    Kept,
+    /// These names are new, renamed or hold other values; the rest is kept, or left out
+    /// but still there for a filter.
+    Changed(Vec<String>),
+    /// Only these columns are known to be passed on as they are.
+    Picked(Vec<String>),
 }
 
 /// Whether a filter on columns the step does not create commutes with it: the
@@ -383,14 +411,14 @@ impl Transform {
             return None;
         }
         let names: Vec<&str> = match self.names {
-            NameArgs::None => return None,
+            NameArgs::None | NameArgs::Dict(_) | NameArgs::Subset(_) => return None,
             NameArgs::Lead(kws) => kws
                 .iter()
                 .enumerate()
                 .map(|(i, kw)| call_arg(call, i, kw).and_then(|a| model.const_str(a)))
                 .collect::<Option<_>>()?,
-            NameArgs::All if !args.keywords.is_empty() => return None,
-            NameArgs::All => args
+            NameArgs::All | NameArgs::Dropped if !args.keywords.is_empty() => return None,
+            NameArgs::All | NameArgs::Dropped => args
                 .args
                 .iter()
                 .map(|a| model.const_str(a))
@@ -400,6 +428,83 @@ impl Transform {
         self.method.hash(&mut h);
         names.hash(&mut h);
         Some(h.finish())
+    }
+
+    /// The columns this DataFrame step passes on as they are, when each row of the
+    /// result is a row of the receiver, at most once: a filter, a limit, a sort, a cache,
+    /// a projection. `None` for a step that can multiply rows or make new ones (a join, a
+    /// union, an aggregate, `mapInPandas`, an `explode(..)` in the projection, a sample
+    /// with replacement), and when the names it changes cannot be read.
+    pub fn renames(&self, model: &SemanticModel, call: &ast::ExprCall) -> Option<Renames> {
+        let subset_of_rows = matches!(self.combine, None | Some(Combine::SetOp))
+            && !self.python
+            && matches!(
+                self.rows,
+                Rows::Other | Rows::Reduce | Rows::Distinct | Rows::Limit
+            );
+        if !subset_of_rows || self.method == "sample" && replaces(model, call) {
+            return None;
+        }
+        let text = |e: &Expr| {
+            model
+                .exact_text(e)
+                .or_else(|| column_name(model, e))
+                .map(|n| vec![n])
+        };
+        let all = |items: Vec<&Expr>| -> Option<Vec<String>> {
+            Some(
+                items
+                    .into_iter()
+                    .map(text)
+                    .collect::<Option<Vec<_>>>()?
+                    .concat(),
+            )
+        };
+        if let Some(p) = model.projection(self.method, call) {
+            // `select(x=..)` is no call Spark takes.
+            let picks = !self.method.starts_with("with");
+            return (!picks || call.arguments.keywords.is_empty()).then(|| p.renames(model))?;
+        }
+        let changed = match self.names {
+            NameArgs::Lead(kws) => {
+                let lead: Option<Vec<_>> = kws
+                    .iter()
+                    .enumerate()
+                    .map(|(i, kw)| call_arg(call, i, kw))
+                    .collect();
+                all(lead?)?
+            }
+            // A later filter on a dropped column still reads the column below: Spark
+            // resolves it under the projection.
+            NameArgs::Dropped => return Some(Renames::Kept),
+            NameArgs::Dict(kw) => {
+                let Expr::Dict(d) = model.value_of(call_arg(call, 0, kw)?, Hops::DEFAULT) else {
+                    return None;
+                };
+                let mut names = Vec::new();
+                for i in &d.items {
+                    names.extend(text(i.key.as_ref()?)?);
+                    names.extend(text(&i.value)?);
+                }
+                names
+            }
+            NameArgs::Subset(i) => match call_arg(call, i, "subset") {
+                Some(s) => match model.list_items(s, 0) {
+                    Some(items) => all(items)?,
+                    None => text(s)?,
+                },
+                None => match model.value_of(call_arg(call, 0, "value")?, Hops::DEFAULT) {
+                    Expr::Dict(d) if i == 1 => {
+                        let keys: Option<Vec<_>> = d.items.iter().map(|i| i.key.as_ref()).collect();
+                        all(keys?)?
+                    }
+                    _ => return None,
+                },
+            },
+            _ if self.cols == Cols::Keep => return Some(Renames::Kept),
+            _ => return None,
+        };
+        Some(Renames::Changed(changed))
     }
 
     /// The step stops Spark's optimizer pushing a filter through it: every cache site
@@ -552,24 +657,26 @@ pub const ROWS: &[Transform] = &[
         .cols(Cols::Named),
     t(DF, "distinct")
         .shuffle(HASH, Keys::AllColumns)
-        .rows(Rows::Reduce)
+        .rows(Rows::Distinct)
         .keep()
         .commutes(Always),
     t(DF, "dropDuplicates")
         .shuffle(HASH, Keys::Arg(0, "subset"))
-        .rows(Rows::Reduce)
+        .rows(Rows::Distinct)
         .keep()
         .commutes(NoArgs),
     t(DF, "drop_duplicates")
         .shuffle(HASH, Keys::Arg(0, "subset"))
-        .rows(Rows::Reduce)
+        .rows(Rows::Distinct)
         .keep()
         .commutes(NoArgs),
     t(DF, "dropDuplicatesWithinWatermark")
-        .rows(Rows::Reduce)
+        .rows(Rows::Distinct)
         .keep(),
     t(DF, "describe").rows(Rows::Describe),
     t(DF, "summary").rows(Rows::Describe),
+    // One row: an array of frequent values per column.
+    t(DF, "freqItems").rows(Rows::Aggregate),
     // Every GroupedData method runs the grouping's shuffle.
     t(GD, "agg").shuffle(HASH, Keys::Grouping).cols(Cols::Named),
     t(GD, "avg").shuffle(HASH, Keys::Grouping).cols(Cols::Named),
@@ -668,12 +775,14 @@ pub const ROWS: &[Transform] = &[
     t(DF, "withColumnRenamed")
         .narrow(Narrow::Project)
         .names(NameArgs::Lead(&["existing", "new"])),
-    t(DF, "withColumnsRenamed").narrow(Narrow::Project),
+    t(DF, "withColumnsRenamed")
+        .narrow(Narrow::Project)
+        .names(NameArgs::Dict("colsMap")),
     t(DF, "withMetadata").narrow(Narrow::Project),
     t(DF, "toDF").narrow(Narrow::Project).names(NameArgs::All),
     t(DF, "drop")
         .narrow(Narrow::Project)
-        .names(NameArgs::All)
+        .names(NameArgs::Dropped)
         .commutes(Always),
     t(DF, "alias")
         .narrow(Narrow::Project)
@@ -691,8 +800,14 @@ pub const ROWS: &[Transform] = &[
         .narrow(Narrow::Filter)
         .rows(Rows::Reduce)
         .keep(),
-    t(DF, "fillna").narrow(Narrow::Fill).keep(),
-    t(DF, "replace").narrow(Narrow::Fill).keep(),
+    t(DF, "fillna")
+        .narrow(Narrow::Fill)
+        .keep()
+        .names(NameArgs::Subset(1)),
+    t(DF, "replace")
+        .narrow(Narrow::Fill)
+        .keep()
+        .names(NameArgs::Subset(2)),
     // ---- row-count steps
     t(DF, "limit").rows(Rows::Limit).keep(),
     t(DF, "sample").rows(Rows::Reduce).keep().keeps_count(),
@@ -718,7 +833,7 @@ pub const ROWS: &[Transform] = &[
         .keep(),
     t(RDD, "distinct")
         .shuffle(HASH, Keys::AllColumns)
-        .rows(Rows::Reduce)
+        .rows(Rows::Distinct)
         .keep(),
     t(RDD, "sample").rows(Rows::Reduce).keep().keeps_count(),
     t(RDD, "sampleByKey")
@@ -740,16 +855,29 @@ pub const ROWS: &[Transform] = &[
         .combine(Combine::SetOp)
         .rows(Rows::Reduce)
         .keep(),
-    t(RDD, "groupByKey").shuffle(HASH, Keys::Computed),
-    t(RDD, "reduceByKey").shuffle(HASH, Keys::Computed).python(),
-    t(RDD, "foldByKey").shuffle(HASH, Keys::Computed).python(),
+    t(RDD, "groupByKey")
+        .rows(Rows::Group)
+        .shuffle(HASH, Keys::Computed),
+    t(RDD, "reduceByKey")
+        .rows(Rows::Group)
+        .shuffle(HASH, Keys::Computed)
+        .python(),
+    t(RDD, "foldByKey")
+        .rows(Rows::Group)
+        .shuffle(HASH, Keys::Computed)
+        .python(),
     t(RDD, "aggregateByKey")
+        .rows(Rows::Group)
         .shuffle(HASH, Keys::Computed)
         .python(),
     t(RDD, "combineByKey")
+        .rows(Rows::Group)
         .shuffle(HASH, Keys::Computed)
         .python(),
-    t(RDD, "groupBy").shuffle(HASH, Keys::Computed).python(),
+    t(RDD, "groupBy")
+        .rows(Rows::Group)
+        .shuffle(HASH, Keys::Computed)
+        .python(),
     t(RDD, "cogroup")
         .shuffle(HASH, Keys::Computed)
         .combine(Combine::Join),
@@ -815,6 +943,55 @@ pub fn frame_row(method: &str) -> Option<&'static Transform> {
 /// The row of a typed Spark call.
 pub fn of_call(sc: &SparkCall) -> Option<&'static Transform> {
     row(sc.class(), sc.method)
+}
+
+// ------------------------------------------------------------------ rows and names
+
+/// `sample(True, 2.0)`: a row can come back more than once.
+fn replaces(model: &SemanticModel, call: &ast::ExprCall) -> bool {
+    let first = call_arg(call, 0, "withReplacement");
+    first.is_some_and(|a| match model.constant(a) {
+        // `sample(0.1)`: the fraction.
+        Some(c) => c.as_bool() == Some(true),
+        None => true,
+    })
+}
+
+// ------------------------------------------------------------------ filter pushdown
+
+/// Why a step stops Spark's optimizer pushing a filter written after it below it
+/// ([`pushdown_stop`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PushdownStop {
+    /// A cache or checkpoint ([`Transform::stops_pushdown`]): it stores every row it
+    /// is given.
+    Cache,
+    /// A projection (`withColumn`, `withColumns`, `select`, `selectExpr`) whose new
+    /// value reads a random or nondeterministic function
+    /// ([`aggregates::nondeterministic`]): Spark moves a filter through a projection
+    /// only when every projected value is deterministic.
+    Nondeterministic,
+}
+
+/// "Does this step stop the filter pushdown?": the ONE answer per call. A cache or
+/// checkpoint row, or a DataFrame projection with a nondeterministic value
+/// (`withColumn("r", F.rand())`, `selectExpr("uuid() AS id")`; what names hold counts
+/// when every binding has one: [`crate::projection`]). `None`: Spark can move the filter
+/// through (or the step is not a known transformation).
+pub fn pushdown_stop(model: &SemanticModel, sc: &SparkCall) -> Option<PushdownStop> {
+    if of_call(sc)?.stops_pushdown() {
+        return Some(PushdownStop::Cache);
+    }
+    if !sc.is_dataframe() {
+        return None;
+    }
+    // An aggregate is no projection a filter could pass.
+    let projection = (sc.method != "agg")
+        .then(|| model.projection(sc.method, sc.call))
+        .flatten()?;
+    projection
+        .nondeterministic(model)
+        .then_some(PushdownStop::Nondeterministic)
 }
 
 // ------------------------------------------------------------------- frame use
@@ -928,57 +1105,6 @@ impl<'a> SemanticModel<'a> {
     }
 }
 
-// ------------------------------------------------------------------- one group
-
-/// Keys that put every row in ONE group (a grouping, a window's `partitionBy`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OneGroup {
-    /// No keys: `groupBy()` / `groupBy([])` / `groupBy(())`.
-    NoKeys,
-    /// Only `F.lit(<literal>)` keys (optionally aliased): every row gets the same key.
-    Constant,
-}
-
-impl SemanticModel<'_> {
-    /// `Some` when the keys of a grouping or `partitionBy` call (`args`) make one
-    /// group. Starred or keyword arguments may carry columns, so they count as
-    /// columns; plain strings are column NAMES; one list or tuple argument holds the
-    /// keys.
-    pub fn one_group(&self, args: &ast::Arguments) -> Option<OneGroup> {
-        if !args.keywords.is_empty() {
-            return None;
-        }
-        let keys: &[Expr] = match args.args.as_ref() {
-            [Expr::List(l)] => &l.elts,
-            [Expr::Tuple(t)] => &t.elts,
-            all => all,
-        };
-        if keys.is_empty() {
-            return Some(OneGroup::NoKeys);
-        }
-        keys.iter()
-            .all(|k| self.is_constant_key(k))
-            .then_some(OneGroup::Constant)
-    }
-
-    /// `F.lit(<literal>)`, also wrapped in `.alias(..)` / `.name(..)`: the same key on
-    /// every row.
-    pub fn is_constant_key(&self, e: &Expr) -> bool {
-        let Expr::Call(c) = e else { return false };
-        if let Expr::Attribute(a) = &*c.func
-            && matches!(a.attr.as_str(), "alias" | "name")
-        {
-            return self.is_constant_key(&a.value);
-        }
-        self.is_spark_function(&c.func, "lit")
-            && c.arguments.keywords.is_empty()
-            && matches!(
-                c.arguments.args.as_ref(),
-                [Expr::StringLiteral(_) | Expr::NumberLiteral(_) | Expr::BooleanLiteral(_)]
-            )
-    }
-}
-
 /// The first `x.over(..)` call in `call`'s arguments (not inside lambdas): the step
 /// computes a window over the frame (`withColumn("r", F.rank().over(w))`).
 pub fn window_of(call: &ast::ExprCall) -> Option<&ast::ExprCall> {
@@ -1063,12 +1189,73 @@ pub fn call_cost(
     window_of(c).map(|_| Cost::Window)
 }
 
+/// What runs again when the plan behind a frame is computed again
+/// ([`SemanticModel::rerun`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rerun {
+    /// Steps whose result is worth keeping, in plan order, each once: the method
+    /// (`join`, `groupBy`), `SQL query`, `Python function`, `window`.
+    Work(Vec<&'static str>),
+    /// Nothing but reading a source in this costly format ([`reader::costly_format`]).
+    Read(String),
+}
+
+/// The step of [`Rerun::Work`] that is a UDF call: costly, but one row at a time.
+pub const PYTHON_FUNCTION: &str = "Python function";
+
+/// The most steps [`steps_shown`] names.
+const STEPS_SHOWN: usize = 3;
+
+/// The steps of a [`Rerun::Work`] as a message names them: `join, groupBy, …`.
+pub fn steps_shown(steps: &[&str]) -> String {
+    let mut out = steps[..steps.len().min(STEPS_SHOWN)].join(", ");
+    if steps.len() > STEPS_SHOWN {
+        out.push_str(", …");
+    }
+    out
+}
+
+/// The name of a step of the plan in [`Rerun::Work`] (`None` for a costly read). A
+/// `groupBy` and the aggregate on it are one step.
+fn step_name(cost: Cost) -> Option<&'static str> {
+    Some(match cost {
+        Cost::Row(r) if r.recv == Ty::GroupedData && !r.python => "groupBy",
+        Cost::Row(r) if r.method == "groupby" => "groupBy",
+        Cost::Row(r) => r.method,
+        Cost::Sql => "SQL query",
+        Cost::CostlyRead => return None,
+        Cost::Udf => PYTHON_FUNCTION,
+        Cost::Window => "window",
+    })
+}
+
+/// Whether a row cap (`limit(n)`, `show()`, `take(n)`) after the DataFrame step
+/// `e` = `df.<m>(..)` (`c` its call node) still reaches a sort before it, so Spark plans
+/// both as one top-K (`TakeOrderedAndProject`): projections (adjacent ones collapse into
+/// the one the plan allows) and filters (pushed below the sort), checked in Spark 4.2.
+/// Not a projection with a Python UDF, a window or a generator (a plan node of its own
+/// between the two), a cache or a repartition.
+pub fn passes_cap(model: &SemanticModel, m: &str, c: &ast::ExprCall, e: &Expr) -> bool {
+    match frame_row(m).and_then(|r| r.narrow) {
+        Some(Narrow::Filter | Narrow::Fill) => true,
+        Some(Narrow::Project) => {
+            call_cost(model, DF, m, c, e).is_none()
+                && model.projection(m, c).is_none_or(|p| {
+                    // SQL text that cannot be read can hold a window or a function too.
+                    !p.makes_rows(model) && (m != "selectExpr" || p.texts_read(model))
+                })
+        }
+        _ => false,
+    }
+}
+
 impl<'a> SemanticModel<'a> {
-    /// Whether the plan behind the frame `e` has an expensive step ([`call_cost`]):
-    /// along its method chain (attributes and subscripts included) and through every
-    /// binding of the names it is built from, on the shared name budget
+    /// What runs again when the plan behind the frame `e` does, when that is expensive
+    /// ([`call_cost`]): along its method chain (attributes and subscripts included) and
+    /// through every binding of the names it is built from, on the shared name budget
     /// ([`Hops::DEFAULT`]).
-    pub fn upstream_expensive(&self, e: &Expr) -> bool {
+    pub fn rerun(&self, e: &Expr) -> Option<Rerun> {
+        let (mut work, mut read) = (Vec::new(), None);
         let walk = Walk {
             budget: Budget::Hops(Hops::DEFAULT),
             if_arms: false,
@@ -1088,9 +1275,149 @@ impl<'a> SemanticModel<'a> {
             let Expr::Attribute(a) = &*c.func else {
                 return false;
             };
-            let rt = self.ty_of(&a.value).ty;
-            call_cost(self, rt, a.attr.as_str(), c, s).is_some()
+            let (rt, m) = (self.ty_of(&a.value).ty, a.attr.as_str());
+            let Some(cost) = call_cost(self, rt, m, c, s) else {
+                return false;
+            };
+            match step_name(cost) {
+                Some(n) if !work.contains(&n) => work.push(n),
+                Some(_) => {}
+                None => read = read.take().or_else(|| reader::step_format(self, rt, m, c)),
+            }
+            false // every step
+        });
+        work.reverse(); // the walk goes from the last step to the first
+        if work.is_empty() {
+            read.map(Rerun::Read)
+        } else {
+            Some(Rerun::Work(work))
+        }
+    }
+}
+
+impl<'a> SemanticModel<'a> {
+    /// Whether an action that needs a few rows of the RDD `e` stops after them: only steps
+    /// that work row by row or partition by partition (`map`, `filter`, `flatMap`) since
+    /// the frame, on every path.
+    pub fn rdd_steps_stop_early(&self, e: &Expr) -> bool {
+        let steps = self.chain(e, Walk::DEFAULT, &mut |s| {
+            let a = s.as_call_expr()?.func.as_attribute_expr()?;
+            (self.ty_of(&a.value).ty == Ty::Rdd).then_some(&*a.value)
+        });
+        !steps.any_step(&mut |s| {
+            let Expr::Call(c) = s else { return false };
+            let Expr::Attribute(a) = &*c.func else {
+                return true;
+            };
+            // `mapPartitions` gets a whole partition: what it reads is its own business.
+            let per_row = |r: &Transform| {
+                let whole = r.shuffle.is_some() || r.method.starts_with("mapPartitions");
+                r.narrow.is_some() || r.cache.is_some() || (r.python && !whole)
+            };
+            self.ty_of(&a.value).ty == Ty::Rdd
+                && !row(Ty::Rdd, a.attr.as_str()).is_some_and(per_row)
         })
+    }
+
+    /// Whether `e.count()` is answered from file metadata: the frame is a table or a
+    /// format that stores row counts ([`reader::counts_rows`]) with projections only, so no
+    /// row is read. `false` when any path to the read is not known, or a generator is seen on
+    /// the way.
+    pub fn counted_from_metadata(&self, e: &Expr) -> bool {
+        self.bare_count_over(e, reader::counts_rows)
+    }
+
+    /// Whether `e.count()` goes over the source without parsing its rows: a CSV file's
+    /// lines are counted, a JDBC query asks for no column ([`reader::counts_unparsed`]),
+    /// with projections only since the read.
+    pub fn counted_unparsed(&self, e: &Expr) -> bool {
+        self.bare_count_over(e, reader::counts_unparsed)
+    }
+
+    /// Whether a bare `count()` after the DataFrame step `e` (`df.<m>(..)`, `df[[..]]`)
+    /// still needs no column of the frame below it: the ONE answer per step to "does the
+    /// count still skip parsing the rows?". A projection (`select`, `drop`,
+    /// `withColumnRenamed`) or a mark (`hint`) leaves it none: Spark drops its columns. A
+    /// cache stores them, a filter reads them, and a generator's array has to be read to
+    /// count its items. Only a generator that is seen counts: columns made by a helper are
+    /// nearly always plain ones.
+    pub fn count_skips_columns(&self, e: &Expr) -> bool {
+        let projection = match e {
+            Expr::Call(c) => {
+                let Expr::Attribute(a) = &*c.func else {
+                    return false;
+                };
+                let m = a.attr.as_str();
+                let narrow = frame_row(m).is_some_and(|r| {
+                    r.cache.is_none() && matches!(r.narrow, Some(Narrow::Project | Narrow::Mark))
+                });
+                if !narrow || self.ty_of(&a.value).ty != Ty::DataFrame {
+                    return false;
+                }
+                match self.projection(m, c) {
+                    Some(p) => p,
+                    None => return true,
+                }
+            }
+            // `df[["a", "b"]]`; `df[condition]` is a filter.
+            Expr::Subscript(s)
+                if matches!(&*s.slice, Expr::List(_) | Expr::Tuple(_))
+                    && self.ty_of(&s.value).ty == Ty::DataFrame =>
+            {
+                self.picked_items(&s.slice)
+            }
+            _ => return false,
+        };
+        !projection.makes_rows(self)
+    }
+
+    /// `e` is a read of a format `counts` says yes to (or a table), with steps only that
+    /// leave the count so ([`Self::count_skips_columns`]).
+    fn bare_count_over(&self, e: &Expr, counts: fn(&str) -> bool) -> bool {
+        // A read of stored counts was seen; something was that needs the rows.
+        let (mut read, mut rows) = (false, false);
+        let steps = self.chain(e, Walk::DEFAULT, &mut |s| {
+            let a = match s {
+                Expr::Call(c) => c.func.as_attribute_expr()?,
+                Expr::Attribute(a) => a,
+                Expr::Subscript(s) if self.ty_of(&s.value).ty == Ty::DataFrame => {
+                    return Some(&*s.value);
+                }
+                _ => return None,
+            };
+            if self.ty_of(&a.value).ty != Ty::SparkSession {
+                return Some(&*a.value);
+            }
+            match a.attr.as_str() {
+                // A view the file registers runs the plan it stands for.
+                "table" if self.reads_own_view(s) => rows = true,
+                "table" => read = true,
+                "read" => {} // the reader's own steps say what is read
+                _ => rows = true,
+            }
+            None // how the session was made is no step of the plan
+        });
+        let needs_rows = steps.any_step(&mut |s| {
+            if s.is_subscript_expr() {
+                return !self.count_skips_columns(s);
+            }
+            let Expr::Call(c) = s else { return false };
+            let Expr::Attribute(a) = &*c.func else {
+                return true;
+            };
+            let (rt, m) = (self.ty_of(&a.value).ty, a.attr.as_str());
+            match rt {
+                Ty::DataFrame => !self.count_skips_columns(s),
+                Ty::DataFrameReader => {
+                    read |= self.ty_of(s).ty == Ty::DataFrame;
+                    self.reads_own_view(s)
+                        || reader::step_format(self, rt, m, c).is_some_and(|f| !counts(&f))
+                }
+                Ty::SparkSession => m != "table",
+                _ => true,
+            }
+        });
+        read && !rows && !needs_rows
     }
 }
 
@@ -1185,7 +1512,7 @@ impl<'a> SemanticModel<'a> {
     }
 
     /// Every binding whose value is a cache site, in binding order: assignments,
-    /// annotated assignments, walruses and bare cache statements
+    /// annotated assignments, walruses and cache calls on a line of their own
     /// ([`crate::BindingKind::CacheMarker`]).
     pub fn cache_bindings(&self) -> Vec<CacheBinding<'a>> {
         use crate::BindingKind as K;
@@ -1197,6 +1524,11 @@ impl<'a> SemanticModel<'a> {
                     b.kind,
                     K::Assign | K::AnnAssign | K::Walrus | K::CacheMarker
                 )
+            })
+            // `df.cache().count()` marks `df` as cached, but its first reader is out of
+            // the marker's sight.
+            .filter(|(_, b)| {
+                b.kind != K::CacheMarker || b.value.is_some_and(|v| v.range() == b.stmt_range)
             })
             .filter_map(|(i, b)| {
                 Some(CacheBinding {
@@ -1283,7 +1615,7 @@ mod tests {
 
     /// One letter per attribute: S shuffle (h/r/1 = hash/range/single), C combine
     /// (j/u/s), P python, K cache (m/c/l), E effect (v/p/u), N narrow (p/f/x/s/m),
-    /// R rows (r/l/a/d), cols (k/s/j/u/p/n), commutes (a/0).
+    /// R rows (r/u/g/l/a/d), cols (k/s/j/u/p/n), commutes (a/0).
     fn code(r: &Transform) -> String {
         let mut s = String::new();
         if let Some(sh) = r.shuffle {
@@ -1335,6 +1667,8 @@ mod tests {
         match r.rows {
             Rows::Other => {}
             Rows::Reduce => s.push_str("Rr"),
+            Rows::Distinct => s.push_str("Ru"),
+            Rows::Group => s.push_str("Rg"),
             Rows::Limit => s.push_str("Rl"),
             Rows::Aggregate => s.push_str("Ra"),
             Rows::Describe => s.push_str("Rd"),
@@ -1442,12 +1776,13 @@ mod tests {
             (DF, "rollup", "Shp"),
             (DF, "cube", "Shp"),
             (DF, "agg", "S1Rap"),
-            (DF, "distinct", "ShRrka"),
-            (DF, "dropDuplicates", "ShRrk0"),
-            (DF, "drop_duplicates", "ShRrk0"),
-            (DF, "dropDuplicatesWithinWatermark", "Rrk"),
+            (DF, "distinct", "ShRuka"),
+            (DF, "dropDuplicates", "ShRuk0"),
+            (DF, "drop_duplicates", "ShRuk0"),
+            (DF, "dropDuplicatesWithinWatermark", "Ruk"),
             (DF, "describe", "Rdn"),
             (DF, "summary", "Rdn"),
+            (DF, "freqItems", "Ran"),
             (GD, "agg", "Shp"),
             (GD, "avg", "Shp"),
             (GD, "count", "Shp"),
@@ -1513,18 +1848,18 @@ mod tests {
             (RDD, "mapPartitions", "Pn"),
             (RDD, "mapPartitionsWithIndex", "Pn"),
             (RDD, "filter", "PNfRrk"),
-            (RDD, "distinct", "ShRrk"),
+            (RDD, "distinct", "ShRuk"),
             (RDD, "sample", "Rrk"),
             (RDD, "sampleByKey", "Rrk"),
             (RDD, "subtract", "ShCsRrk"),
             (RDD, "subtractByKey", "ShCsRrk"),
             (RDD, "intersection", "ShCsRrk"),
-            (RDD, "groupByKey", "Shn"),
-            (RDD, "reduceByKey", "ShPn"),
-            (RDD, "foldByKey", "ShPn"),
-            (RDD, "aggregateByKey", "ShPn"),
-            (RDD, "combineByKey", "ShPn"),
-            (RDD, "groupBy", "ShPn"),
+            (RDD, "groupByKey", "ShRgn"),
+            (RDD, "reduceByKey", "ShPRgn"),
+            (RDD, "foldByKey", "ShPRgn"),
+            (RDD, "aggregateByKey", "ShPRgn"),
+            (RDD, "combineByKey", "ShPRgn"),
+            (RDD, "groupBy", "ShPRgn"),
             (RDD, "cogroup", "ShCjn"),
             (RDD, "groupWith", "ShCjn"),
             (RDD, "union", "Cuk"),
@@ -1623,7 +1958,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            names(|r| r.rows == Rows::Reduce),
+            names(|r| matches!(r.rows, Rows::Reduce | Rows::Distinct)),
             [
                 "filter",
                 "distinct",
@@ -2144,5 +2479,66 @@ df.withColumn('r', F.rank().over(w3))
         assert!(over_keys(rest[1]).is_empty());
         assert_eq!(over_keys(rest[2]), ["'k'"]);
         assert!(over_keys(rest[3]).is_empty());
+    }
+
+    /// `pushdown_stop`: cache rows, and projections with a nondeterministic value.
+    #[test]
+    fn pushdown_stops() {
+        use crate::{NoSummaries, SemanticOptions, build_model};
+        use ruff_text_size::TextSize;
+        let src = "\
+from pyspark.sql import SparkSession
+import pyspark.sql.functions as F
+spark = SparkSession.builder.getOrCreate()
+df = spark.table('t')
+r = F.rand()
+y = F.year('ts')
+df.cache()
+df.localCheckpoint()
+df.withColumn('b', F.rand())
+df.withColumn('b', F.monotonically_increasing_id() + 1)
+df.withColumn('b', r)
+df.withColumn('b', F.expr('uuid()'))
+df.withColumns({'a': F.col('x'), 'b': F.randn(3)})
+df.select('x', F.spark_partition_id().alias('p'))
+df.select(['x', F.input_file_name()])
+df.selectExpr('x', 'rand() AS r')
+df.withColumn('b', F.year('ts'))
+df.withColumn('b', y)
+df.withColumns({'a': F.col('x')})
+df.select('x', F.col('rand'))
+df.selectExpr('x', 'year(ts) AS y')
+df.filter('a')
+df.withColumnRenamed('a', 'b')
+";
+        let module = ruff_python_parser::parse_module(src)
+            .expect("valid test source")
+            .into_syntax();
+        let model = build_model(
+            &module,
+            TextSize::of(src),
+            SemanticOptions::default(),
+            &NoSummaries,
+        );
+        let stops: Vec<Option<PushdownStop>> = module
+            .body
+            .iter()
+            .skip(6)
+            .filter_map(|s| s.as_expr_stmt().map(|e| &*e.value))
+            .map(|e| {
+                let sc = model.spark_call(e).expect("spark call");
+                pushdown_stop(&model, &sc)
+            })
+            .collect();
+        let (c, n) = (
+            Some(PushdownStop::Cache),
+            Some(PushdownStop::Nondeterministic),
+        );
+        assert_eq!(
+            stops,
+            [
+                c, c, n, n, n, n, n, n, n, n, None, None, None, None, None, None, None
+            ]
+        );
     }
 }

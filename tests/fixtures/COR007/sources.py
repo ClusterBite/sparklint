@@ -20,9 +20,9 @@ spark.createDataFrame([(1, "a")], "id int, s string")  # expect: COR007
 orders.sparkSession.sql("SELECT 1")  # expect: COR007
 
 # RDDs are lazy too.
-orders.rdd.map(lambda r: r.id)  # expect: COR007 ~"Result of orders.rdd.map(lambda r: r.id) is discarded — RDDs are immutable and lazy"
+orders.rdd.map(lambda r: r.id)  # expect: COR007 ~"Result of orders.rdd.map(lambda r: r.id) is discarded — it changes nothing: an RDD is immutable"
 orders.rdd.filter(lambda r: r.id > 0).distinct()  # expect: COR007
-sc.textFile("/data/log.txt")  # expect: COR007 ~"RDDs are immutable and lazy"
+sc.textFile("/data/log.txt")  # expect: COR007 ~"an RDD is immutable"
 sc.parallelize([1, 2, 3])  # expect: COR007
 
 

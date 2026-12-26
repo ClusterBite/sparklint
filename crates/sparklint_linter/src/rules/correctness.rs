@@ -250,6 +250,23 @@ pub fn chained_comparison_on_column(ch: &mut Checker, c: &ast::ExprCompare, expr
     ch.report(d);
 }
 
+/// `df[k]` in `k in df and df[k] is not None`: a DataFrame has no `in`, so the name
+/// holds a dict.
+fn looked_up(ch: &Checker, col: &Expr) -> bool {
+    let Expr::Subscript(s) = col else {
+        return false;
+    };
+    let (Expr::Name(held), Some(Node::Expr(Expr::BoolOp(b)))) = (&*s.value, ch.parent()) else {
+        return false;
+    };
+    b.values.iter().any(|v| {
+        matches!(v, Expr::Compare(c) if c.ops.iter().zip(c.operands.iter().skip(1)).any(|(op, r)| {
+            matches!(op, CmpOp::In | CmpOp::NotIn)
+                && matches!(r, Expr::Name(n) if n.id == held.id)
+        }))
+    })
+}
+
 pub fn column_eq_none(ch: &mut Checker, c: &ast::ExprCompare, expr: &Expr) {
     if c.ops.len() != 1 || c.operands.len() != 2 {
         return;
@@ -274,7 +291,9 @@ pub fn column_eq_none(ch: &mut Checker, c: &ast::ExprCompare, expr: &Expr) {
     // `x is None` on a *variable* is the normal Optional[Column] check (a parameter
     // annotated `Column | None`, a helper returning a Column or None): only flag
     // identity tests on expressions that are always a Column (`F.col("a") is None`).
-    if matches!(op, CmpOp::Is | CmpOp::IsNot) && !is_always_column_expr(ch, col) {
+    if matches!(op, CmpOp::Is | CmpOp::IsNot)
+        && (!is_always_column_expr(ch, col) || looked_up(ch, col))
+    {
         return;
     }
     let null = matches!(op, CmpOp::Eq | CmpOp::Is);

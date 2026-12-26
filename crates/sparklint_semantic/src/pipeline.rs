@@ -9,7 +9,9 @@
 //! the oracle ask it instead of spelling `dlt` / `pyspark.pipelines` themselves.
 
 use ruff_python_ast::Expr;
+use ruff_text_size::{Ranged, TextSize};
 
+use crate::Hops;
 use crate::model::SemanticModel;
 use crate::origin::{self, Rows};
 
@@ -169,6 +171,30 @@ impl SemanticModel<'_> {
             name,
             table_properties: kw("table_properties").filter(|_| stores),
             once,
+        })
+    }
+
+    /// Whether the code at `at` makes the rules a pipeline checks: it is in a function
+    /// whose result goes into an expectation decorator (`@dlt.expect_all(get_rules(t))`,
+    /// also through a name), or in that argument itself. A pipeline takes these as a
+    /// Python dict while it is planned.
+    pub fn makes_expectations(&self, at: TextSize) -> bool {
+        if self.expectations.is_empty() {
+            return false;
+        }
+        let scope = self.function_scope_at(at);
+        let made_by = |v: &Expr| {
+            v.range().contains(at)
+                || matches!(v, Expr::Call(c) if matches!(&*c.func, Expr::Name(f)
+                if self.reaching(f).iter().any(|b| {
+                    self.binding(*b).def_scope == Some(scope)
+                })))
+        };
+        self.expectations.iter().any(|e| {
+            made_by(e)
+                || self
+                    .values_of(e, Hops::DEFAULT)
+                    .is_some_and(|vs| vs.into_iter().any(made_by))
         })
     }
 

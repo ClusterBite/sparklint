@@ -145,6 +145,93 @@ pub const LANGUAGE_MAGICS: &[&str] = &[
 /// that lost its metadata.
 pub const IPYTHON_LINE_MAGICS: &[&str] = &["sql", "R"];
 
+/// Line magics and shell aliases a notebook also runs without the `%` (IPython's
+/// automagic) and that are no Python as written with an argument: `pip install x`,
+/// `mkdir -p /tmp/a`.
+const AUTOMAGICS: &[&str] = &[
+    "cat",
+    "cd",
+    "conda",
+    "cp",
+    "load_ext",
+    "ls",
+    "mamba",
+    "matplotlib",
+    "micromamba",
+    "mkdir",
+    "mv",
+    "pip",
+    "reload_ext",
+    "rm",
+    "rmdir",
+    "run",
+];
+
+/// A Python cell that does not parse as written, as IPython reads it (the same length, so
+/// offsets stay): the indent of its first line is taken off every line that has it, and a
+/// cell that is one line may be a magic without its `%`. `None`: IPython changes nothing.
+///
+/// A cell of a Databricks source file that opens with `# MAGIC %sql` is in that language
+/// as a whole, also where a line lost its `# MAGIC`: it reads as blank.
+pub fn as_ipython_reads(cell: &str) -> Option<String> {
+    let blank = || {
+        let mut bytes = cell.as_bytes().to_vec();
+        blank_range(&mut bytes, TextRange::up_to(TextSize::of(cell)));
+        String::from_utf8(bytes).ok()
+    };
+    let opening = cell
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.starts_with("# DBTITLE"))?;
+    if let Some(magic) = opening.strip_prefix("# MAGIC %")
+        && LANGUAGE_MAGICS.contains(&magic.split_whitespace().next().unwrap_or_default())
+    {
+        return blank();
+    }
+    let is_code = |l: &&str| !l.trim().is_empty() && !l.starts_with("# DBTITLE");
+    let mut code = cell.lines().filter(is_code);
+    let first = code.next()?;
+    if code.next().is_none()
+        && let Some((word, rest)) = first.trim().split_once(' ')
+    {
+        let rest = rest.trim_start();
+        if AUTOMAGICS.contains(&word) && !rest.starts_with(['=', '(', ',']) {
+            return blank();
+        }
+    }
+    let indent = &first[..first.len() - first.trim_start().len()];
+    if indent.is_empty() {
+        return None;
+    }
+    // A form feed puts the line back at column 0 for the parser.
+    let none = "\x0c".repeat(indent.len());
+    Some(
+        cell.split_inclusive('\n')
+            .map(|l| match l.strip_prefix(indent) {
+                Some(rest) => format!("{none}{rest}"),
+                None => l.to_string(),
+            })
+            .collect(),
+    )
+}
+
+/// The language a notebook tool wrote into a cell's metadata when it is not Python
+/// (DataCamp and Hex SQL cells, Synapse / Fabric `%%sql` cells).
+fn metadata_language(cell: &ruff_notebook::Cell) -> Option<String> {
+    let extra = &cell.metadata().extra;
+    let given = extra
+        .get("microsoft")
+        .and_then(|m| m.get("language"))
+        .or_else(|| extra.get("customType"))?
+        .as_str()?
+        .to_ascii_lowercase();
+    match given.as_str() {
+        "sql" | "sparksql" => Some("sql".into()),
+        "scala" | "spark" => Some("scala".into()),
+        "sparkr" | "r" => Some("r".into()),
+        _ => None,
+    }
+}
+
 /// `%name rest` at the start of a line → `(name, rest)`. `None` for `%%name`, for a
 /// lone `%` and for `%name(` (the `%` operator on a continuation line).
 pub fn line_magic(line: &str) -> Option<(&str, &str)> {
@@ -277,11 +364,78 @@ pub struct SourceFile {
     raw: Option<String>,
     /// A Databricks notebook: source format, or `.ipynb` with Databricks metadata.
     databricks: bool,
+    /// See [`Self::saved_by_jupyter`].
+    jupyter_saved: bool,
     /// The parsed `.ipynb` (kept so fixes can be written back into its cells).
     notebook: Option<Box<Notebook>>,
     /// A plain module parsed in IPython mode (`notebook = "on"`), so magics and shell
     /// escapes are not syntax errors.
     ipython: bool,
+}
+
+/// `path` names test code: `test_*.py`, `*_test.py`, `conftest.py`, or a file under a
+/// `tests` / `test` folder of the project (folders above the working directory say nothing).
+pub fn is_test_path(path: &std::path::Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let stem = name.split('.').next().unwrap_or("");
+    if stem.starts_with("test_") || stem.ends_with("_test") || stem == "conftest" {
+        return true;
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let inside = match path.strip_prefix(&cwd) {
+        Ok(p) => p,
+        Err(_) => path,
+    };
+    if inside.is_absolute() || inside.starts_with("..") {
+        return false;
+    }
+    inside
+        .parent()
+        .into_iter()
+        .flat_map(|p| p.components())
+        .any(|c| matches!(c.as_os_str().to_str(), Some("tests" | "test")))
+}
+
+/// Whose code a folder holds (see [`holds_copies`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Copies {
+    /// Installed or vendored packages (`site-packages`, `lib/python2.7`, `third_party`).
+    Installed,
+    /// A folder named after an open-source project (`pyspark/rdd.py`); a firm's own
+    /// folder may have that name too.
+    Project,
+}
+
+/// Whether `path` lies in a folder where copies of other people's code are kept (folders
+/// above the working directory say nothing).
+pub fn holds_copies(path: &Path) -> Option<Copies> {
+    const INSTALLED: &[&str] = &[
+        "site-packages",
+        "dist-packages",
+        "third_party",
+        "third-party",
+        "thirdparty",
+        "vendor",
+        "vendored",
+        "_vendor",
+    ];
+    const PROJECTS: &[&str] = &["pyspark", "spark", "airflow", "py4j"];
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let inside = path.strip_prefix(&cwd).unwrap_or(path);
+    let folders: Vec<&str> = (inside.parent().into_iter().flat_map(Path::components))
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    let python = |f: &[&str]| {
+        matches!(f, ["lib", p] if p.strip_prefix("python")
+            .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())))
+    };
+    if folders.iter().any(|f| INSTALLED.contains(f)) || folders.windows(2).any(python) {
+        Some(Copies::Installed)
+    } else if folders.iter().any(|f| PROJECTS.contains(f)) {
+        Some(Copies::Project)
+    } else {
+        None
+    }
 }
 
 impl SourceFile {
@@ -319,12 +473,14 @@ impl SourceFile {
                 line_index,
                 raw: None,
                 databricks: false,
+                jupyter_saved: false,
                 notebook: None,
                 ipython: false,
             };
         }
         let (cells, language_cells) = databricks_cells(&text);
         let (text, raw) = blank_cells(text, &language_cells);
+        let jupyter_saved = text.trim_end().ends_with(SAVED_BY_JUPYTER);
         Self {
             path: path.to_path_buf(),
             text,
@@ -333,6 +489,7 @@ impl SourceFile {
             line_index,
             raw,
             databricks: true,
+            jupyter_saved,
             notebook: None,
             ipython: false,
         }
@@ -350,7 +507,9 @@ impl SourceFile {
                 .cells()
                 .iter()
                 .any(|c| c.metadata().extra.contains_key(DATABRICKS_CELL_KEY));
-        Ok(Self::from_notebook(path, &notebook, databricks))
+        let mut file = Self::from_notebook(path, &notebook, databricks);
+        file.jupyter_saved = databricks && kernel_version_in(json);
+        Ok(file)
     }
 
     fn from_notebook(path: &Path, notebook: &Notebook, databricks: bool) -> Self {
@@ -367,7 +526,15 @@ impl SourceFile {
             let body = &text[usize::from(range.start()).min(text.len())
                 ..usize::from(range.end()).min(text.len())];
             let first = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-            let (kind, magic_body) = if let Some(rest) = first.trim_start().strip_prefix("%%") {
+            let language = (number as usize)
+                .checked_sub(1)
+                .and_then(|i| notebook.cells().get(i))
+                .and_then(metadata_language)
+                .filter(|_| !first.trim_start().starts_with('%'));
+            let (kind, magic_body) = if let Some(language) = language {
+                language_cells.push(range);
+                (CellKind::from_magic(&language), Some(body.to_string()))
+            } else if let Some(rest) = first.trim_start().strip_prefix("%%") {
                 let name = rest.split_whitespace().next().unwrap_or("").to_lowercase();
                 let after: String = body
                     .lines()
@@ -401,6 +568,7 @@ impl SourceFile {
             line_index,
             raw,
             databricks,
+            jupyter_saved: false,
             notebook: Some(Box::new(notebook.clone())),
             ipython: false,
         }
@@ -472,6 +640,14 @@ impl SourceFile {
     /// `.ipynb` carrying Databricks metadata. Its session (`spark`) already runs.
     pub fn is_databricks(&self) -> bool {
         self.databricks
+    }
+
+    /// A Jupyter server saved the `.ipynb` last (it writes the kernel's Python version,
+    /// which a Databricks export never holds): Databricks metadata in it is left over
+    /// from where the notebook was written. A tool that turns such a file into Databricks
+    /// source form keeps this with [`SAVED_BY_JUPYTER`] as the last line.
+    pub fn saved_by_jupyter(&self) -> bool {
+        self.jupyter_saved
     }
 
     /// The text as written, before language cells were blanked in [`Self::text`]
@@ -563,6 +739,16 @@ impl SourceFile {
         self.text.get(start..end).unwrap_or("")
     }
 }
+
+/// The notebook's `metadata.language_info` names the kernel's Python version.
+fn kernel_version_in(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .is_ok_and(|v| v["metadata"]["language_info"]["version"].is_string())
+}
+
+/// The last line of a notebook in Databricks source form that was made from an `.ipynb` a
+/// Jupyter server saved ([`SourceFile::saved_by_jupyter`]).
+pub const SAVED_BY_JUPYTER: &str = "# sparklint: saved by jupyter";
 
 const DATABRICKS_NOTEBOOK_KEY: &str = "application/vnd.databricks.v1+notebook";
 const DATABRICKS_CELL_KEY: &str = "application/vnd.databricks.v1+cell";
@@ -775,6 +961,32 @@ fn classify_dbx_cell(body: &str) -> (CellKind, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        for (path, want) in [
+            ("test_a.py", true),
+            ("jobs/a_test.py", true),
+            ("jobs/conftest.py", true),
+            ("jobs/test_a.ipynb", true),
+            ("pkg/tests/unit/helpers.py", true),
+            ("test/a.py", true),
+            ("jobs/latest_a.py", false),
+            ("jobs/contest.py", false),
+            ("jobs/tests.py", false),
+            ("testing/a.py", false),
+            // where the project happens to live says nothing
+            ("/srv/tests/project/a.py", false),
+            ("../../tests/a.py", false),
+            ("/srv/tests/project/test_a.py", true),
+        ] {
+            assert_eq!(is_test_path(std::path::Path::new(path)), want, "{path}");
+        }
+        assert!(is_test_path(&cwd.join("tests/a.py")));
+        assert!(!is_test_path(&cwd.join("a.py")));
+        assert!(!is_test_path(&cwd.join("../tests/a.py")));
+    }
 
     const DBX: &str = "# Databricks notebook source\nimport x\n\n# COMMAND ----------\n\n# MAGIC %sql\n# MAGIC SELECT * FROM t\n\n# COMMAND ----------\n\ndf = spark.table('t')\ndf.collect()\n";
 
@@ -1103,6 +1315,18 @@ mod tests {
         );
         assert_eq!(f.cells[0].kind, CellKind::Sql);
         assert!(!f.text.contains("FROM t"));
+    }
+
+    #[test]
+    fn source_form_of_a_jupyter_notebook() {
+        let made = |end: &str| {
+            let text = format!("# Databricks notebook source\nx = 1\n{end}");
+            SourceFile::from_text(Path::new("n.py"), text)
+        };
+        let f = made("# sparklint: saved by jupyter\n");
+        assert!(f.is_databricks() && f.saved_by_jupyter());
+        assert!(!made("").saved_by_jupyter());
+        assert!(!made("# sparklint: saved by jupyter\ny = 2\n").saved_by_jupyter());
     }
 
     #[test]

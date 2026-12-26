@@ -4,7 +4,7 @@ use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use sparklint_semantic::{SqlSite, SqlSiteKind, Ty, is_logger_name};
 
-use crate::checker::Checker;
+use crate::checker::{Checker, Node};
 use crate::diagnostic::{Edit, Fix};
 
 /// `recv.method(...)` → (call, receiver, method).
@@ -52,6 +52,24 @@ const LOG_METHODS: &[&str] = &[
     "log",
     "fatal",
 ];
+
+/// `e` sits in an argument of a call that only prints or logs ([`is_logging_sink`]).
+pub fn inside_logging_sink(ch: &Checker, e: &Expr) -> bool {
+    let mut i = 0;
+    while let Some(Node::Expr(anc)) = ch.ancestor(i) {
+        if let Expr::Call(c) = anc
+            && c.arguments.range.contains_range(e.range())
+            && is_logging_sink(ch, c)
+        {
+            return true;
+        }
+        if matches!(anc, Expr::Lambda(_)) {
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
 
 /// Whether a call is a logging/printing sink (`print`, `display`, `logging.info`,
 /// a typed or conventionally named logger, `dbutils.notebook.exit`,
@@ -112,8 +130,10 @@ pub fn is_logging_sink(ch: &Checker, c: &ast::ExprCall) -> bool {
 /// Is `e` a `DataFrame.count()` call with no arguments? Returns the receiver.
 pub fn df_count_call<'e>(ch: &Checker, e: &'e Expr) -> Option<&'e Expr> {
     let sc = ch.model.spark_call_named(e, &["count"])?;
-    // Counting a small frame (`df.limit(1).count()`) is cheap: not an issue.
-    (sc.has_no_args() && sc.is_dataframe() && !sc.size().cheap_action()).then_some(sc.receiver)
+    // Counting a few rows (`df.limit(1).count()`, a looked-up group) reads no more than
+    // asking for the first one.
+    (sc.has_no_args() && sc.is_dataframe() && !ch.model.frame_size(sc.receiver).fits_driver())
+        .then_some(sc.receiver)
 }
 
 /// The `F.expr(..)` SQL site of `e` (`text` `None`: the call's text can't be read);

@@ -9,6 +9,11 @@ a = df.cube("a", "b", "c", "d").count()
 b = df.rollup("a", "b", "c", "d", "e", "f", "g").count()
 c = df.groupBy("a", "b", "c", "d", "e", "f").count()
 
+# A frame built from a few literal rows on the driver: the copies cost nothing.
+small = spark.createDataFrame([(1, 2, 3, 4, 5)], ["a", "b", "c", "d", "e"])
+tiny = small.cube("a", "b", "c", "d", "e").count()
+tiny2 = small.rollup("a", "b", "c", "d", "e", "a", "b", "c").count()
+
 # Column count unknown.
 cols = ["a", "b", "c", "d", "e"]
 d = df.cube(*cols).count()

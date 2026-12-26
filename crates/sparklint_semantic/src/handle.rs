@@ -2,17 +2,18 @@
 //! `.writeTo(..)` / `.mergeInto(..)` and `groupBy` / `cube` / `rollup` give a handle
 //! whose type (RDD, StatFunctions, a writer, GroupedData) forgets the frame it came
 //! from. ONLY this module answers "which frame is behind this handle, through which
-//! step, was a name crossed, and how big is the frame?": ACT006, ACT011, ACT015,
-//! PRF035, the fold reader, call_run and the reader chain ask it instead of matching
-//! `Expr::Attribute`. Names and branches are followed by the chain module
+//! step, was a name crossed, and how big is the frame?": ACT006, ACT011, ACT015, the
+//! fold reader, call_run and the reader chain ask it instead of matching
+//! `Expr::Attribute`; [`crate::grouping`] reads the keys of a grouping on top of it. Names and branches are followed by the chain module
 //! ([`crate::chain`], [`Walk::DEFAULT`]); every path must reach a handle of an asked
 //! kind.
 
-use ruff_python_ast::Expr;
+use ruff_python_ast::{self as ast, Expr};
 
 use crate::chain::Walk;
 use crate::model::SemanticModel;
-use crate::types::TypeInfo;
+use crate::reader;
+use crate::types::{Ty, TypeInfo};
 
 /// The step that makes a handle from a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,8 +109,8 @@ pub struct Handle<'e> {
 
 impl Handle<'_> {
     /// The frame fits in driver memory.
-    pub fn fits_driver(&self) -> bool {
-        self.info.driver_sized()
+    pub fn fits_driver(&self, model: &SemanticModel) -> bool {
+        model.frame_size(self.frame).fits_driver()
     }
 }
 
@@ -133,8 +134,8 @@ impl<'e> Under<'e> {
     }
 
     /// Some path's frame fits in driver memory (exemptions accept any path).
-    pub fn any_fits_driver(&self) -> bool {
-        self.handles.iter().any(Handle::fits_driver)
+    pub fn any_fits_driver(&self, model: &SemanticModel) -> bool {
+        self.handles.iter().any(|h| h.fits_driver(model))
     }
 }
 
@@ -225,6 +226,54 @@ impl<'a> SemanticModel<'a> {
     }
 }
 
+impl<'a> SemanticModel<'a> {
+    /// Whether the streaming query behind the writer `writer` reads only sources that keep
+    /// nothing to read again (`socket`), or make up their rows for a test (`rate`): a
+    /// checkpoint cannot bring its place back. Every path must end in such a source.
+    pub fn unreplayable_stream(&self, writer: &Expr) -> bool {
+        const SOURCES: &[&str] = &["socket", "rate", "rate-micro-batch"];
+        let steps = &mut |e| {
+            let (_, recv) = receiver(e)?;
+            (self.ty_of(recv).ty == Ty::DataStreamWriter).then_some(recv)
+        };
+        let Some(under) = self.handle_through(writer, &[Kind::WriteStream], steps) else {
+            return false;
+        };
+        under.handles.iter().all(|h| {
+            let tree = self.chain(h.frame, Walk::DEFAULT, &mut |e| {
+                // Another stream joined in has a source of its own.
+                if self.combine_sides(e).is_some() {
+                    return None;
+                }
+                let (_, recv) = receiver(e)?;
+                let steps = [Ty::DataFrame, Ty::GroupedData, Ty::DataStreamReader];
+                steps.contains(&self.ty_of(recv).ty).then_some(recv)
+            });
+            tree.paths().iter().all(|p| {
+                p.steps.iter().any(|s| {
+                    let format = |(c, recv): (&ast::ExprCall, &Expr)| {
+                        let (ty, m) = (self.ty_of(recv).ty, method_name(c)?);
+                        (ty == Ty::DataStreamReader)
+                            .then(|| reader::step_format(self, ty, m, c))
+                            .flatten()
+                    };
+                    (receiver(s.expr).and_then(format)).is_some_and(|f| SOURCES.contains(&&*f))
+                })
+            })
+        })
+    }
+}
+
+/// `recv.<m>(..)`: the call and its receiver.
+fn receiver(e: &Expr) -> Option<(&ast::ExprCall, &Expr)> {
+    let c = e.as_call_expr()?;
+    Some((c, &c.func.as_attribute_expr()?.value))
+}
+
+fn method_name(c: &ast::ExprCall) -> Option<&str> {
+    Some(c.func.as_attribute_expr()?.attr.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,7 +319,11 @@ mod tests {
                         h.kind,
                         &src[h.frame.range()],
                         if h.held { "held" } else { "inline" },
-                        if h.fits_driver() { "small" } else { "big" }
+                        if h.fits_driver(&model) {
+                            "small"
+                        } else {
+                            "big"
+                        }
                     )
                 })
                 .collect::<Vec<_>>()

@@ -14,4 +14,4 @@ tables = spark.sql("SHOW TABLES IN sales")
 a = big.crossJoin(local)  # expect: PRF003[info]
 b = rows.crossJoin(big)  # expect: PRF003[info]
 c = big.crossJoin(big.limit(5))  # expect: PRF003[info]
-d = big.crossJoin(local.join(big, "id"))  # expect: PRF003[error]
+d = big.crossJoin(local.join(big, "id"))  # expect: PRF003[warning]

@@ -12,7 +12,7 @@ use super::comparison_chain;
 use super::describe;
 use super::helpers::*;
 use super::msg::Msg;
-use crate::checker::Checker;
+use crate::checker::{Checker, Node};
 use crate::diagnostic::{Edit, Fix, Severity};
 use crate::msg;
 
@@ -31,7 +31,7 @@ pub const RULES: &[Rule] = &[
     Rule::new("COR016")
         .call(suspicious_regex_escape)
         .expr(cor016_expr)
-        .msgs(&[COR016_INVALID, COR016_REGEX, COR016_GROUP]),
+        .msgs(&[COR016_INVALID, COR016_MIXED, COR016_REGEX, COR016_GROUP]),
 ];
 
 const COR003: Msg = Msg::new(
@@ -43,9 +43,9 @@ const COR003: Msg = Msg::new(
 const COR007: Msg = Msg::new(
     "COR007",
     "discarded",
-    "Result of {call} is discarded — DataFrames are immutable; assign it.",
+    "Result of {call} is discarded — it changes nothing: a DataFrame is immutable, and no job runs.",
 )
-.help("df = df.<transformation>(...)");
+.help("Keep the result (`kept = df.filter(..)`) and use it in the next step, or remove the line.");
 const COR007_SOURCE: Msg = Msg::new(
     "COR007",
     "discarded-source",
@@ -55,9 +55,9 @@ const COR007_SOURCE: Msg = Msg::new(
 const COR007_RDD: Msg = Msg::new(
     "COR007",
     "discarded-rdd",
-    "Result of {call} is discarded — RDDs are immutable and lazy; assign it.",
+    "Result of {call} is discarded — it changes nothing: an RDD is immutable, and no job runs.",
 )
-.help("rdd = rdd.<transformation>(...)");
+.help("Keep the result (`kept = rdd.filter(..)`) and use it in the next step, or remove the line.");
 const COR007_UNRUN: Msg = Msg::new(
     "COR007",
     "never-runs",
@@ -93,7 +93,13 @@ const COR016_INVALID: Msg = Msg::new(
     "invalid-escape",
     "Invalid escape sequence \"{escape}\" in a non-raw string — a SyntaxWarning today, an error in future Python; use r\"...\".",
 )
-.help("Prefix the literal with r (r\"\\d+\"): a raw string keeps every backslash for the regex engine.");
+.help("Prefix the literal with r (r\"\\d+\") or double the backslash (\"\\\\d+\"): both keep it as written.");
+const COR016_MIXED: Msg = Msg::new(
+    "COR016",
+    "invalid-escape-beside-others",
+    "Invalid escape sequence \"{escape}\" in a non-raw string — a SyntaxWarning today, an error in future Python; double the backslash.",
+)
+.help("Double this backslash (\"\\\\d\" for \"\\d\"): the text stays as it is. Not an r prefix: that would also change the other escapes of this string (a line break, an escaped quote, a backslash at the end of a line).");
 const COR016_REGEX: Msg = Msg::new(
     "COR016",
     "regex-control-character",
@@ -214,29 +220,43 @@ pub fn union_by_position(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
             Some(_) => msg!(COR010_REDUCE, pc.expr.range()),
             None => msg!(COR010_REDUCE_SET_OP, pc.expr.range(), method = pc.method),
         };
-        ch.report(d);
+        let alike = pc.items.is_some_and(|items| ch.model.items_alike(items));
+        ch.report(if alike {
+            d.with_severity(Severity::Info)
+        } else {
+            d
+        });
         return;
     };
     // Both sides have the same columns in the same order by construction: the same
     // frame after rows-only steps, the same column list selected, or one side
-    // re-selected with the other's `.columns` (the oracle's columns fact).
-    if ch
-        .model
-        .frame_columns(left)
-        .agrees(ch.model.frame_columns(right))
-    {
+    // re-selected with the other's `.columns` (the oracle's columns fact); or their
+    // names are known and none is at two places.
+    if ch.model.line_up(left, right) {
         return;
     }
+    // The code compares the two column lists itself and does something about it: another
+    // order does not go unseen. For rows that go on into one frame it has to do so first.
+    let first = pc.by_name().is_some();
+    let at = expr.range().start();
+    if (ch.model).columns_compared(&ch.module.body, at, first, left, right) {
+        return;
+    }
+    // Two tables (or two sets of files of one format) as they are stored, or two rounds of
+    // the same code: often parts of the same data. Nothing in the code says that their
+    // columns are in another order.
+    let severity = match (ch.model.stored_as(left), ch.model.stored_as(right)) {
+        (Some(a), Some(b)) if a == b => Severity::Info,
+        _ if ch.model.made_alike(left, right) => Severity::Info,
+        _ => Severity::Warning,
+    };
     // A set operation has no by-name variant: no fix.
     let Some(by_name) = pc.by_name() else {
-        ch.report(msg!(
-            COR010_SET_OP,
-            method_range(pc.expr),
-            method = pc.method
-        ));
+        let d = msg!(COR010_SET_OP, method_range(pc.expr), method = pc.method);
+        ch.report(d.with_severity(severity));
         return;
     };
-    let mut d = msg!(COR010, method_range(pc.expr), method = pc.method);
+    let mut d = msg!(COR010, method_range(pc.expr), method = pc.method).with_severity(severity);
     if let Some(a) = pc.attr {
         d = d.with_fix(Fix::unsafe_(
             format!("Replace with `{by_name}`"),
@@ -358,11 +378,18 @@ fn report_invalid(
     body: &str,
     at: usize,
     fix_at: Option<TextSize>,
+    fits_raw: bool,
+    severity: Severity,
 ) {
     let esc_start = body_start + TextSize::from(at as u32);
     let shown: String = body[at..].chars().take(2).collect();
     let range = TextRange::new(esc_start, esc_start + TextSize::from(shown.len() as u32));
-    let mut d = msg!(COR016_INVALID, range, escape = shown);
+    let m = if fits_raw {
+        &COR016_INVALID
+    } else {
+        &COR016_MIXED
+    };
+    let mut d = msg!(m, range, escape = shown).with_severity(severity);
     if let Some(at) = fix_at {
         d = d.with_fix(Fix::safe(
             "Make it a raw string",
@@ -374,8 +401,17 @@ fn report_invalid(
 
 /// Every non-raw string / bytes / f-string literal piece with an invalid escape
 /// (`"\d"`); fixed with an `r` prefix when that keeps the value.
+///
+/// Text that is only printed, logged or a docstring gets a note: nothing reads its
+/// backslashes, only the warning is left.
 pub fn invalid_escape(ch: &mut Checker, expr: &Expr) {
     let source = ch.source.text.as_str();
+    let docstring = matches!(ch.parent(), Some(Node::Stmt(Stmt::Expr(_))));
+    let severity = if docstring || inside_logging_sink(ch, expr) {
+        Severity::Info
+    } else {
+        Severity::Warning
+    };
     for p in pieces(expr) {
         if !p.is_text() || p.prefix.raw {
             continue;
@@ -385,7 +421,9 @@ pub fn invalid_escape(ch: &mut Checker, expr: &Expr) {
             continue;
         };
         let fix_at = p.raw_prefix_at(source, Reader::Python);
-        report_invalid(ch, p.range.start(), body, at, fix_at);
+        // Whether a raw string would read the same: no escape of the literal does anything.
+        let fits_raw = !body.ends_with('\\') && escapes(body, p.prefix.bytes).all(|e| !e.valid);
+        report_invalid(ch, p.range.start(), body, at, fix_at, fits_raw, severity);
     }
 }
 

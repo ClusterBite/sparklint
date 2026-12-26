@@ -20,7 +20,7 @@ use ruff_python_ast::token::TokenKind;
 use ruff_python_parser::parse_unchecked_source;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use sparklint_semantic::{SemanticOptions, SummaryProvider, TypeInfo, build_model};
-use sparklint_source::SourceFile;
+use sparklint_source::{Copies, SourceFile};
 
 pub use config::{LinterSettings, NotebookMode};
 pub use diagnostic::{Applicability, Diagnostic, Edit, Fix, Severity};
@@ -69,6 +69,115 @@ fn syntax_diagnostics(
     out
 }
 
+/// `text` with every template placeholder (`<FILL_IN>`, `<your-catalog>`) as a Python name
+/// of the same length (`alone`: as blanks where it is all there is on its line, a step
+/// left out of a chain); `None` without one. `Dict<str>` is no placeholder but the type
+/// syntax of another language.
+fn filled_in(text: &str, alone: bool) -> Option<String> {
+    const LONGEST: usize = 40;
+    let mut out = String::with_capacity(text.len());
+    let mut found = false;
+    let mut rest = text;
+    while let Some(i) = rest.find('<') {
+        let (before, tail) = rest.split_at(i);
+        out.push_str(before);
+        let glued = before.ends_with(|c: char| c.is_alphanumeric());
+        let name = tail[1..].find('>').map(|end| &tail[1..=end]).filter(|n| {
+            let n = n.trim_matches(' ');
+            let word = n.contains(|c: char| c.is_ascii_lowercase())
+                && n.chars().all(|c| c.is_ascii_alphanumeric());
+            !(glued && word)
+                && n.len() <= LONGEST
+                && n.starts_with(|c: char| c.is_ascii_alphabetic())
+                && n.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.'))
+        });
+        let taken = match name {
+            Some(n) => {
+                found = true;
+                let after = tail[n.len() + 2..].lines().next().unwrap_or("");
+                let on_its_own = before.rsplit('\n').next().unwrap_or("").trim().is_empty()
+                    && (before.contains('\n') || out.trim_end_matches([' ', '\t']).is_empty())
+                    && after.trim().is_empty();
+                let fill = if alone && on_its_own { ' ' } else { '_' };
+                out.extend(std::iter::repeat_n(fill, n.len() + 2));
+                n.len() + 2
+            }
+            None => {
+                out.push('<');
+                1
+            }
+        };
+        rest = &tail[taken..];
+    }
+    out.push_str(rest);
+    found.then_some(out)
+}
+
+/// The syntax errors `found` in `text` when they all come from placeholders of a template
+/// that nobody filled in yet: filled in, the text parses. The code never ran, so nothing
+/// broke; another mistake in the same text keeps every error as it is, unless the
+/// placeholder itself says that it is one (`<FILL_IN>`). The message does not
+/// quote the placeholder: what stands between the brackets may be a password by now.
+fn as_template(text: &str, ty: ruff_python_ast::PySourceType, found: &mut [Diagnostic]) {
+    let before = parse_unchecked_source(text, ty).errors().len();
+    let parses = |alone| {
+        filled_in(text, alone).is_some_and(|t| parse_unchecked_source(&t, ty).errors().is_empty())
+    };
+    // `(spark` and then only a placeholder: the closing brackets are left out with it.
+    let open_end = || {
+        text.trim_end().ends_with('>')
+            && filled_in(text, true).is_some_and(|t| {
+                let t = format!("{})", t.trim_end());
+                parse_unchecked_source(&t, ty).errors().is_empty()
+            })
+    };
+    let to_fill = || {
+        let marked = text.to_ascii_lowercase();
+        ["<fill_in>", "<fill-in>", "<fill in>"]
+            .iter()
+            .any(|p| marked.contains(p))
+            && filled_in(text, false)
+                .is_some_and(|t| parse_unchecked_source(&t, ty).errors().len() < before)
+    };
+    if parses(false) || parses(true) || open_end() || to_fill() {
+        for d in found {
+            d.message = "Syntax error: a placeholder in `<..>` is still to be filled in".into();
+            d.severity = Severity::Info;
+        }
+    }
+}
+
+/// A copy of a file of Spark, Airflow or a library they carry, often of the Python 2
+/// days: an open-source licence at the top, in a folder where copies of other people's
+/// code are kept ([`sparklint_source::holds_copies`]). The licence alone proves nothing:
+/// firms put it, or a text much like it, at the top of their own jobs. One with a
+/// copyright line of its own is no file of the Apache foundation, which writes none.
+fn copied(source: &SourceFile) -> bool {
+    const TOP: usize = 40;
+    const APACHE: &str = "Licensed to the Apache Software Foundation";
+    const BSD: &str = "Redistribution and use in source and binary forms";
+    let top = || source.text.lines().take(TOP);
+    let owned = |l: &str| {
+        let l = l.to_ascii_lowercase();
+        l.split_once("copyright ").is_some_and(|(_, after)| {
+            after.starts_with(|c: char| c.is_ascii_digit()) || after.starts_with("(c)")
+        })
+    };
+    match sparklint_source::holds_copies(&source.path) {
+        Some(Copies::Installed) => top().any(|l| l.contains(APACHE) || l.contains(BSD)),
+        // `pyspark/join.py` came with a BSD licence of its own; a firm's own text says
+        // "strictly prohibited" there.
+        Some(Copies::Project) => {
+            let permits = || top().any(|l| l.contains("are permitted provided"));
+            top().any(|l| l.contains(APACHE)) && !top().any(owned)
+                || top().any(|l| l.contains(BSD)) && permits()
+        }
+        None => false,
+    }
+}
+
 /// A parsed source file: what the rules may look at and the syntax errors to report.
 pub struct ParsedSource {
     pub parsed: ruff_python_parser::Parsed<ruff_python_ast::ModModule>,
@@ -95,16 +204,21 @@ pub fn parse_source(source: &SourceFile) -> ParsedSource {
             lintable: true,
         };
     }
-    let whole = |parsed: ruff_python_parser::Parsed<ruff_python_ast::ModModule>| ParsedSource {
-        syntax_errors: syntax_diagnostics(source, parsed.errors(), TextSize::from(0)),
-        parsed,
-        lintable: false,
+    let whole = |parsed: ruff_python_parser::Parsed<ruff_python_ast::ModModule>| {
+        let mut errors = syntax_diagnostics(source, parsed.errors(), TextSize::from(0));
+        as_template(&source.text, ty, &mut errors);
+        ParsedSource {
+            syntax_errors: errors,
+            parsed,
+            lintable: false,
+        }
     };
     if source.cells.is_empty() {
         return whole(parsed);
     }
     let mut bytes = source.text.clone().into_bytes();
     let mut syntax_errors = Vec::new();
+    let mut read_otherwise = false;
     for cell in &source.cells {
         let body = source.slice(cell.range);
         if body.trim().is_empty() {
@@ -112,6 +226,14 @@ pub fn parse_source(source: &SourceFile) -> ParsedSource {
         }
         let cell_parse = parse_unchecked_source(body, ty);
         if !cell_parse.errors().is_empty() {
+            // IPython may still run it: an indented cell, `pip install x`.
+            if let Some(read) = sparklint_source::as_ipython_reads(body)
+                && parse_unchecked_source(&read, ty).errors().is_empty()
+            {
+                bytes[std::ops::Range::<usize>::from(cell.range)].copy_from_slice(read.as_bytes());
+                read_otherwise = true;
+                continue;
+            }
             let mut errors = syntax_diagnostics(source, cell_parse.errors(), cell.range.start());
             // "Unexpected end of file" sits after the cell's text: report it on the
             // cell's last line, not on the first line of the next cell.
@@ -122,6 +244,7 @@ pub fn parse_source(source: &SourceFile) -> ParsedSource {
                 }
             }
             errors.dedup_by_key(|d| source.line_index.line_of(d.range.start()));
+            as_template(body, ty, &mut errors);
             syntax_errors.extend(errors);
             sparklint_source::blank_range(&mut bytes, cell.range);
         }
@@ -131,7 +254,7 @@ pub fn parse_source(source: &SourceFile) -> ParsedSource {
     let Ok(text) = String::from_utf8(bytes) else {
         return whole(parsed);
     };
-    if syntax_errors.is_empty() {
+    if syntax_errors.is_empty() && !read_otherwise {
         return whole(parsed);
     }
     let rest = parse_unchecked_source(&text, ty);
@@ -174,7 +297,14 @@ fn lint_parsed(
         diagnostics.retain(|d| !is_suppressed(source, &suppressions, d));
     }
     if settings.is_enabled(registry::SYNTAX_ERROR) {
-        diagnostics.extend(p.syntax_errors.iter().cloned());
+        let copy = !p.syntax_errors.is_empty() && copied(source);
+        diagnostics.extend(p.syntax_errors.iter().cloned().map(|mut d| {
+            if copy {
+                d.message += " (in a copy of an open-source project's file)";
+                d.severity = Severity::Info;
+            }
+            d
+        }));
     }
     sort_diagnostics(&mut diagnostics);
     diagnostics
@@ -556,6 +686,85 @@ mod tests {
         let d = lint(module, &["ACT002", "SYN001"]);
         assert_eq!(lines(module, &d), [("SYN001", 2)]);
         assert!(lint(module, &["ACT002"]).is_empty());
+    }
+
+    #[test]
+    fn placeholders_of_a_template() {
+        // (code, severity of its SYN001)
+        for (code, want) in [
+            ("tags = {\n    <FILL_IN>\n}\n", Severity::Info),
+            (
+                "<FILL_IN>\ndef f(x):\n    return <FILL_IN>\n",
+                Severity::Info,
+            ),
+            ("df = spark.table(<your-catalog>)\n", Severity::Info),
+            ("display( < FILL_IN > )\nx = <FILL_IN>\n", Severity::Info),
+            // Filled in, it still does not parse.
+            ("df = <your-table>\nprint 'x'\n", Severity::Error),
+            ("df = <FILL_IN>\nprint 'x'\n", Severity::Info),
+            ("x = <FILL_IN>\n    input=<FILL_IN>,\n)\n", Severity::Info),
+            ("df = <a> <b>\n", Severity::Error),
+            ("x = = '<FILL_IN>'\n", Severity::Error),
+            ("if a <b> :\n    pass\n", Severity::Error),
+            ("x = <\n", Severity::Error),
+            ("def f(x: Dict<str>):\n    pass\n", Severity::Error),
+            ("ohe = {}\nohe<FILL IN>\n", Severity::Info),
+            ("print <b>\n", Severity::Error),
+            // A step left out of a chain.
+            (
+                "(spark\n  .readStream\n  <FILL-IN>\n  .load(p)\n  <FILL-IN>\n)\n",
+                Severity::Info,
+            ),
+            ("(spark\n  <FILL-IN>\n", Severity::Info),
+            ("(spark\n  <FILL-IN> .load(p) x\n)\n", Severity::Error),
+            ("(spark\n  .load(a > b)\n", Severity::Error),
+        ] {
+            let found = lint(code, &["SYN001"]);
+            assert!(!found.is_empty(), "{code}");
+            assert!(found.iter().all(|d| d.severity == want), "{code} {found:?}");
+        }
+        // One cell is a template, the next one is broken.
+        let notebook =
+            "# Databricks notebook source\nx = <FILL_IN>\n\n# COMMAND ----------\n\ny = = 1\n";
+        let found = lint(notebook, &["SYN001"]);
+        let sev: Vec<_> = found.iter().map(|d| d.severity).collect();
+        assert_eq!(sev, [Severity::Info, Severity::Error]);
+        assert!(found[0].message.contains("still to be filled in"));
+        let secret = lint("token = <dapi0123456789abcdef>\n", &["SYN001"]);
+        assert!(!secret[0].message.contains("dapi"), "{secret:?}");
+        assert_eq!(filled_in("a << 1, b >= c, x < 2 > y", false), None);
+    }
+
+    #[test]
+    fn a_copy_of_an_open_source_file() {
+        let licence =
+            "#\n# Licensed to the Apache Software Foundation (ASF) under one or more\n#\n";
+        let bsd = "# Copyright (c) 2006 A. Author\n# Redistribution and use in source and binary forms, with or without\n# modification, are permitted provided that\n";
+        let firm = "# Copyright (c) 2024 Acme Ltd. All rights reserved.\n# Redistribution and use in source and binary forms, with or without\n# modification, are strictly prohibited.\n";
+        let own = format!("# Copyright 2024 Acme\n{licence}");
+        let at = |path: &str, top: &str| {
+            let source = SourceFile::from_text(Path::new(path), format!("{top}print 'x'\n"));
+            let settings = LinterSettings::for_selectors(&["SYN001"]).unwrap();
+            let found = lint_source(&source, &settings, &sparklint_semantic::NoSummaries, None);
+            let copy = found[0].message.ends_with("open-source project's file)");
+            assert_eq!(copy, found[0].severity == Severity::Info, "{path}");
+            copy
+        };
+        for (path, top, copy) in [
+            ("build/pyspark/rdd.py", licence, true),
+            ("tools/spark/ec2/spark_ec2.py", licence, true),
+            ("env/lib/python2.7/bsddb/__init__.py", bsd, true),
+            ("env/site-packages/x/y.py", bsd, true),
+            ("build/pyspark/rdd.py", "", false),
+            ("build/pyspark/join.py", bsd, true),
+            // A firm's own job, whatever stands at its top.
+            ("jobs/daily.py", licence, false),
+            ("jobs/spark/daily.py", &own, false),
+            ("jobs/spark/daily.py", firm, false),
+            ("jobs/daily.py", bsd, false),
+        ] {
+            assert_eq!(at(path, top), copy, "{path} {top}");
+        }
     }
 
     #[test]

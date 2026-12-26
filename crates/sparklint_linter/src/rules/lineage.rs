@@ -9,25 +9,27 @@
 //! - [`cache_fate`]: whether a cache is unpersisted / escapes (PRF008, PRF009).
 
 use ruff_python_ast::Expr;
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashSet;
 use sparklint_semantic::call_run::RunKind;
+use sparklint_semantic::reader::read_again;
+use sparklint_semantic::transform::{Rerun, steps_shown};
 use sparklint_semantic::{BindingId, BindingKind, MODULE_SCOPE, SemanticModel};
 
 use super::Rule;
 use super::exec_context::Run;
-use super::flow::Sink;
+use super::flow::{RowCap, Sink};
 use super::helpers::*;
 use super::msg::Msg;
 use crate::checker::Checker;
-use crate::diagnostic::{Edit, Fix};
+use crate::diagnostic::{Edit, Fix, Severity};
 use crate::msg;
 
 /// PRF006/008/009 (see [`super::Rule`]).
 pub const RULES: &[Rule] = &[
     Rule::new("PRF006")
         .finish(finish_recomputed_lineage)
-        .msgs(&[PRF006]),
+        .msgs(&[PRF006, PRF006_READ]),
     Rule::new("PRF008")
         .finish(finish_cache)
         .msgs(&[PRF008_ONCE, PRF008_NEVER]),
@@ -39,9 +41,15 @@ pub const RULES: &[Rule] = &[
 const PRF006: Msg = Msg::new(
     "PRF006",
     "recomputed",
-    "`{name}` feeds {n} actions/writes without cache — its full lineage (joins/aggregations) is recomputed each time.",
+    "`{name}` is computed {n} times without cache — its full lineage ({steps}) is recomputed each time.",
 )
 .help("Persist it once (`x = x.persist()` … `x.unpersist()`), or restructure so one job produces all outputs.");
+const PRF006_READ: Msg = Msg::new(
+    "PRF006",
+    "read-again",
+    "`{name}` is computed {n} times without cache — {read} each time.",
+)
+.help("Persist it once (`x = x.persist()` … `x.unpersist()`), or load the source into a Delta table once and read that.");
 const PRF008_ONCE: Msg = Msg::new(
     "PRF008",
     "consumed-once",
@@ -148,6 +156,12 @@ pub(crate) struct Reached {
     pub at: TextRange,
     pub path: Vec<sparklint_semantic::BranchStep>,
     pub w: u32,
+    /// A row cap (`limit(n)`, `first()`, `take(n)`) reaches the frame there with only
+    /// projections and filters before it: a read stops after a few rows.
+    pub capped: bool,
+    /// A bare `count()` that parses no row of the read
+    /// ([`SemanticModel::counted_unparsed`]).
+    pub unparsed: bool,
 }
 
 /// Counts the consumers reached from a binding under a [`CountPolicy`].
@@ -171,9 +185,24 @@ impl<'c, 'a> Counter<'c, 'a> {
     /// Consumers reachable on one execution path from binding `b` (derived
     /// DataFrames included: their actions recompute `b` too).
     pub(crate) fn count(&mut self, b: BindingId) -> u32 {
+        self.count_where(b, |_| true)
+    }
+
+    /// The same, without the consumers that read only a few rows.
+    fn count_full_reads(&mut self, b: BindingId) -> u32 {
+        self.count_where(b, |r| !r.capped)
+    }
+
+    /// The same, only the consumers that have every row read and parsed.
+    fn count_parses(&mut self, b: BindingId) -> u32 {
+        self.count_where(b, |r| !r.capped && !r.unparsed)
+    }
+
+    fn count_where(&mut self, b: BindingId, counts: impl Fn(&Reached) -> bool) -> u32 {
         let items: Vec<_> = self
             .reached(b)
             .iter()
+            .filter(|r| counts(r))
             .map(|r| (r.path.clone(), r.w))
             .collect();
         SemanticModel::max_path_weight(&items)
@@ -209,6 +238,8 @@ impl<'c, 'a> Counter<'c, 'a> {
                 at: u.end,
                 path: u.path.clone(),
                 w: f,
+                capped: u.cap == RowCap::Capped,
+                unparsed: u.bare_count && self.counted_unparsed(b),
             };
             match &u.sink {
                 Sink::Action { kind, .. } if policy.consumer_counts(Consumer::of_action(*kind)) => {
@@ -230,9 +261,31 @@ impl<'c, 'a> Counter<'c, 'a> {
                             push(own);
                         }
                     } else {
+                        let few = model.binding(*d).ty.size().reads_few_rows();
+                        // `for c in cols: df = df.withColumn(..)`: only the first turn
+                        // reads `b`, so an action after the loop computes it once.
+                        // Not for PRF008: joins in the loop may read a cache several times,
+                        // nor for a step that reads the frame twice
+                        // (`df = df.join(df.groupBy(c).agg(..), c)`): it doubles every turn.
+                        let carried = policy == CountPolicy::RECOMPUTE
+                            && u.repeat
+                            && (self.ch.state.flow.uses.get(d))
+                                .is_some_and(|of_d| of_d.iter().any(|x| x.range == u.range))
+                            && !uses.iter().any(|x| {
+                                x.range != u.range
+                                    && matches!(&x.sink, Sink::Derived { binding, .. } if binding == d)
+                            });
+                        let (made, step) = (model.binding(b).stmt_range.start(), u.range.start());
+                        let once = |at: TextSize| {
+                            carried
+                                && model.function_scope_at(at) == model.function_scope_at(step)
+                                && !model.runs_since(at, made).repeats()
+                        };
                         for r in self.reached(*d).iter() {
                             push(Reached {
-                                w: r.w.saturating_mul(f),
+                                w: r.w.saturating_mul(if once(r.at.start()) { 1 } else { f }),
+                                capped: r.capped || few,
+                                unparsed: r.unparsed && self.counted_unparsed(*d),
                                 ..r.clone()
                             });
                         }
@@ -246,6 +299,13 @@ impl<'c, 'a> Counter<'c, 'a> {
         let out = std::rc::Rc::new(out);
         self.memo.insert(b, out.clone());
         out
+    }
+}
+
+impl Counter<'_, '_> {
+    fn counted_unparsed(&self, b: BindingId) -> bool {
+        let model = self.ch.model;
+        (model.binding(b).value).is_some_and(|v| model.counted_unparsed(v))
     }
 }
 
@@ -263,7 +323,7 @@ pub fn finish_recomputed_lineage(ch: &mut Checker) {
             continue;
         }
         let t = binding.ty;
-        if t.facts.cached || t.facts.streaming || t.size().has_row_bound() {
+        if t.facts.cached || t.facts.streaming || t.size().cheap_rerun() {
             continue;
         }
         let Some(value) = binding.value else { continue };
@@ -291,11 +351,30 @@ pub fn finish_recomputed_lineage(ch: &mut Checker) {
         if child_carries {
             continue;
         }
-        if !counter.ch.model.upstream_expensive(value) {
-            continue;
-        }
         let name = binding.name.clone();
-        out.push(msg!(PRF006, binding.range, name, n));
+        match counter.ch.model.rerun(value) {
+            Some(Rerun::Work(steps)) => {
+                let steps = steps_shown(&steps);
+                out.push(msg!(PRF006, binding.range, name, n, steps));
+            }
+            Some(Rerun::Read(format)) => {
+                let n = counter.count_full_reads(b);
+                if n >= 2 {
+                    let read = read_again(&format);
+                    // Parsing the files (or running the database query) again is the
+                    // work, unless it is one document that fits in memory.
+                    let severity = if counter.count_parses(b) < 2 || t.size().document() {
+                        Severity::Info
+                    } else {
+                        Severity::Warning
+                    };
+                    out.push(
+                        msg!(PRF006_READ, binding.range, name, n, read).with_severity(severity),
+                    );
+                }
+            }
+            None => {}
+        }
     }
     for d in out {
         ch.report(d);
@@ -503,6 +582,25 @@ mod tests {
                 Counter::new(ch, CountPolicy::CACHE_REUSE).count(b),
             )
         })
+    }
+
+    /// Filling the cache of `y` computes `x`, and so does the join: one write, two runs.
+    #[test]
+    fn the_message_counts_runs_not_writes() {
+        let src = format!(
+            "{PRELUDE}x = spark.table('t').distinct()\ny = x.select('d').cache()\nx.join(y, 'd').write.save('/o')\n"
+        );
+        let found = crate::lint_source(
+            &sparklint_source::SourceFile::from_text(std::path::Path::new("x.py"), src),
+            &crate::config::LinterSettings::for_selectors(&["PRF006"]).unwrap(),
+            &sparklint_semantic::NoSummaries,
+            None,
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].message.starts_with("`x` is computed 2 times"),
+            "{found:?}"
+        );
     }
 
     #[test]

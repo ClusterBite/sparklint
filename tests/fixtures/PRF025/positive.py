@@ -26,3 +26,8 @@ def build(session: SparkSession):
 
 for day in ["2026-01-01", "2026-01-02"]:
     spark.sql(f"SELECT * FROM e WHERE day = '{day}' AND id NOT IN (SELECT id FROM seen)").write.saveAsTable("t")  # expect: PRF025
+
+# Every query spelling plans the same null-aware anti join.
+g = spark.sql("SELECT * FROM a WHERE k NOT IN (FROM b SELECT k)")  # expect: PRF025
+h = spark.sql("SELECT * FROM a WHERE k NOT IN (TABLE b)")  # expect: PRF025
+i = spark.sql("SELECT * FROM a WHERE !(k IN (SELECT k FROM b))")  # expect: PRF025

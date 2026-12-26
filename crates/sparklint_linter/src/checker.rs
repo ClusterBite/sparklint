@@ -180,6 +180,14 @@ impl<'a> Checker<'a> {
             .run_at(site)
     }
 
+    /// Does this file measure Spark, or run a job ([`rules::experiment`])? Read once per
+    /// file on first use.
+    pub(crate) fn experiment(&self) -> &rules::experiment::Experiment {
+        self.state
+            .experiment
+            .get_or_init(|| rules::experiment::Experiment::read(self))
+    }
+
     /// Is an error raised at `site` handled by an enclosing `try:` that is bare or
     /// catches one of `names` (see [`rules::exec_context::ExecIndex::caught_at`])?
     pub fn caught_at(&self, site: TextRange, names: &[&str]) -> bool {

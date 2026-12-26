@@ -70,7 +70,7 @@ impl Checker<'_> {
     /// Whether `stmt` is the last top-level statement of its notebook cell. A
     /// notebook displays the value of an expression statement in that position, so it
     /// is used, not discarded. Always `false` outside notebooks.
-    fn is_cell_final(&self, stmt: &Stmt) -> bool {
+    pub(crate) fn is_cell_final(&self, stmt: &Stmt) -> bool {
         if self.source.cells.is_empty() {
             return false;
         }

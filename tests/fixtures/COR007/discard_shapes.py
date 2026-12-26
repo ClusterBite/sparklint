@@ -10,7 +10,7 @@ flag = True
 # Every value a comprehension statement builds is thrown away.
 [spark.table(t).filter("x > 1") for t in tables]  # expect: COR007 ~'Result of spark.table(t).filter("x > 1") is discarded'
 [spark.table(t) for t in tables]  # expect: COR007 ~"only defines a DataFrame"
-{t: rdd.map(len) for t in tables}  # expect: COR007 ~"RDDs are immutable"
+{t: rdd.map(len) for t in tables}  # expect: COR007 ~"an RDD is immutable"
 
 # Both arms of a conditional expression statement.
 df.filter("a > 1") if flag else df.filter("a < 1")  # expect: COR007, COR007

@@ -4,20 +4,23 @@ use crate::constant::{Const, Overflow};
 use ruff_python_ast::{self as ast, Expr, Number, Operator, UnaryOp};
 use ruff_text_size::Ranged;
 
-use crate::aggregates::{self, ColumnTree, FnKind, PerGroup, list_per_group};
+use crate::aggregates::{self, ColumnTree, FnKind, PerGroup};
 use crate::api::{self, canonical_qualified};
+use crate::callback::{self, FactoryFn};
 use crate::evidence::{self, Use};
 use crate::facts::Columns;
-use crate::facts::{Conversion, Facts, FileText, Step};
+use crate::facts::{Conversion, Facts, FileText, Params, PerKey, Step};
+use crate::grouping::{Grouping, OneGroup};
 use crate::library;
 use crate::model::{BindingId, BindingKind, SemanticModel};
 use crate::origin::{self, Maker};
 use crate::pandas_api::{self, Shape};
+use crate::reader::Chain;
 use crate::returns;
 use crate::sql::SqlText;
-use crate::transform::{self, Combine, OneGroup, Rows, Transform};
+use crate::transform::{self, Combine, Rows, Transform};
 use crate::types::{Confidence, Elem, Ty, TypeInfo};
-use crate::values::Hops;
+use crate::values::{Hops, Put};
 
 /// Python builtins we resolve as `builtins.<name>`.
 pub(crate) const BUILTINS: &[&str] = &[
@@ -31,6 +34,7 @@ pub(crate) const BUILTINS: &[&str] = &[
     "int",
     "float",
     "bool",
+    "bytes",
     "sum",
     "min",
     "max",
@@ -70,7 +74,21 @@ pub(crate) const BUILTINS: &[&str] = &[
     "exit",
 ];
 
-/// Positional argument `i` or keyword `kw` of a call.
+/// How far back [`SemanticModel::assumed_facts`] reads an untyped chain.
+const ASSUMED_DEPTH: u32 = 6;
+
+/// How a call hands a function its parameters.
+#[derive(Clone, Copy)]
+enum Passed {
+    /// `f(a, b)`: as written.
+    Written,
+    /// `x.f(b)`: `x` is the first one.
+    Bound,
+    /// `df.transform(f, b)`: `df`, few rows when these parameters are
+    /// ([`Facts::few_rows_when`]), stands for the first one, where `f` is written.
+    First(Option<Params>),
+}
+
 /// The argument values of `c` (positional and keyword).
 fn call_reads(c: &ast::ExprCall) -> Vec<&Expr> {
     c.arguments
@@ -80,6 +98,7 @@ fn call_reads(c: &ast::ExprCall) -> Vec<&Expr> {
         .collect()
 }
 
+/// Positional argument `i` or keyword `kw` of a call.
 pub fn call_arg<'e>(call: &'e ast::ExprCall, i: usize, kw: &str) -> Option<&'e Expr> {
     if let Some(k) = call
         .arguments
@@ -170,6 +189,23 @@ pub fn notebook_global(name: &str) -> Option<&'static NotebookGlobal> {
     NOTEBOOK_GLOBALS.iter().find(|g| g.name == name)
 }
 
+/// `GroupedData` methods that give one row per group.
+const GROUP_AGGREGATES: &[&str] = &["agg", "count", "sum", "avg", "mean", "max", "min"];
+
+/// What a value is per group when it is one of `paths`: one that varies on some path
+/// varies; an aggregate on one path and a constant on another is a constant (one value
+/// either way, but not an aggregate by itself).
+fn either_per_group(paths: impl IntoIterator<Item = PerGroup>) -> PerGroup {
+    paths
+        .into_iter()
+        .reduce(|a, b| match (a, b) {
+            (a, b) if a == b => a,
+            (PerGroup::Varies, _) | (_, PerGroup::Varies) => PerGroup::Varies,
+            _ => PerGroup::Constant,
+        })
+        .unwrap_or(PerGroup::Varies)
+}
+
 impl<'a> SemanticModel<'a> {
     /// The canonical qualified name an expression refers to, if it resolves to an
     /// import (or a builtin), e.g. `F.col` → `pyspark.sql.functions.col`.
@@ -185,7 +221,11 @@ impl<'a> SemanticModel<'a> {
                     if notebook_global(name).is_some_and(|g| g.ty == Ty::Function) {
                         return Some(format!("databricks.{name}"));
                     }
-                    if self.star_functions && api::api().function(name).is_some() {
+                    // The deprecated spellings are no longer in the function list.
+                    if self.star_functions
+                        && (api::api().function(name).is_some()
+                            || matches!(name, "countDistinct" | "sumDistinct"))
+                    {
                         return Some(format!("pyspark.sql.functions.{name}"));
                     }
                     if self.star_delta && name == "DeltaTable" {
@@ -376,7 +416,60 @@ impl<'a> SemanticModel<'a> {
         if t.is_unknown() {
             return self.name_heuristic(name, &use_site.reaching);
         }
+        let unknown = |b: &&BindingId| self.binding(**b).ty.is_unknown();
+        if t.is_dataframe() && use_site.reaching.iter().any(|b| unknown(&b)) {
+            return self.beside_untyped(&use_site.reaching);
+        }
         t
+    }
+
+    /// The type of a frame's name reached by `reaching`, some of them of unknown type. Those
+    /// may hold any number of rows, unless their own chain says how many
+    /// (`df = model.transform(df)`).
+    fn beside_untyped(&self, reaching: &[BindingId]) -> TypeInfo {
+        let (untyped, typed): (Vec<BindingId>, Vec<BindingId>) = reaching
+            .iter()
+            .partition(|b| self.binding(**b).ty.is_unknown());
+        let known = (typed.iter())
+            .map(|b| self.binding(*b).ty)
+            .reduce(TypeInfo::join)
+            .unwrap_or(TypeInfo::UNKNOWN);
+        let strict = known.join(TypeInfo::UNKNOWN);
+        if known.facts.few_rows_when().is_none() {
+            return strict;
+        }
+        // The question came back to this name on the way (a loop): the other paths decide.
+        if self.untyped_paths.borrow().contains(&untyped) {
+            return known.with_confidence(Confidence::Likely);
+        }
+        if self.untyped_paths.borrow().len() >= 3 {
+            return strict;
+        }
+        self.untyped_paths.borrow_mut().push(untyped.clone());
+        let outer = !self.assuming.replace(true);
+        let facts = untyped
+            .iter()
+            .map(|b| {
+                self.held_value(*b)
+                    .map_or(Facts::NONE, |v| self.assumed_facts(v, ASSUMED_DEPTH))
+            })
+            .reduce(Facts::meet)
+            .unwrap_or(Facts::NONE);
+        self.assuming.set(!outer);
+        // What was read on the way took this name for few rows.
+        self.assumed.borrow_mut().clear();
+        self.untyped_paths.borrow_mut().pop();
+        if facts.few_rows_when().is_none() {
+            return strict;
+        }
+        let facts = Facts {
+            columns: Columns::Unknown,
+            ..known.facts.meet(facts)
+        };
+        known.with_confidence(Confidence::Likely).with_facts(Facts {
+            streaming: known.facts.streaming,
+            ..facts
+        })
     }
 
     /// The name heuristic for a name of unknown type reached by `reaching`.
@@ -386,10 +479,15 @@ impl<'a> SemanticModel<'a> {
         }
         if is_dataframe_name(name) {
             // `result_df = fetch(); result_df.shape`: used as a pandas frame.
-            if self.pandas_used(reaching, true) {
+            if self.pandas_used(reaching, true) || self.schema_part(reaching) {
                 return TypeInfo::UNKNOWN;
             }
-            TypeInfo::likely(Ty::DataFrame)
+            let facts = reaching
+                .iter()
+                .map(|b| self.held_value(*b).map_or(Facts::NONE, |v| self.assume(v)))
+                .reduce(Facts::meet)
+                .unwrap_or(Facts::NONE);
+            TypeInfo::likely(Ty::DataFrame).with_facts(facts)
         } else if is_session_name(name) {
             TypeInfo::likely(Ty::SparkSession)
         } else if is_logger_name(name) {
@@ -397,6 +495,34 @@ impl<'a> SemanticModel<'a> {
         } else {
             TypeInfo::UNKNOWN
         }
+    }
+
+    /// Some binding in `reaching` holds a part of a schema (`df_field =
+    /// df.schema.fields[0]`): no frame, whatever the name.
+    fn schema_part(&self, reaching: &[BindingId]) -> bool {
+        reaching.iter().any(|b| {
+            let mut e = self.binding(*b).value;
+            while let Some(
+                Expr::Attribute(ast::ExprAttribute { value, .. })
+                | Expr::Subscript(ast::ExprSubscript { value, .. }),
+            ) = e
+            {
+                // No `ty_of` here: in a loop `df = df[..]` it would ask this question again.
+                let schema = match &**value {
+                    Expr::Attribute(a) => a.attr.as_str() == "schema",
+                    Expr::Name(n) => self
+                        .reaching(n)
+                        .iter()
+                        .any(|b| self.binding(*b).ty.ty == Ty::DataType),
+                    _ => false,
+                };
+                if schema {
+                    return true;
+                }
+                e = Some(value);
+            }
+            false
+        })
     }
 
     /// Some binding in `reaching` has a pandas-only use (`x.iloc`, `x.shape`): usage
@@ -462,7 +588,12 @@ impl<'a> SemanticModel<'a> {
             t if t.is_local_data() => non_spark(base),
             t if t.is_spark() => match api::api().method_of(t, attr) {
                 Some(m) if m.property => {
-                    let mut out = TypeInfo::certain(m.returns).with_confidence(base.confidence);
+                    let returns = match (t, attr) {
+                        // `df.schema`: a StructType (the API model has no type for it).
+                        (Ty::DataFrame, "schema") => Ty::DataType,
+                        _ => m.returns,
+                    };
+                    let mut out = TypeInfo::certain(returns).with_confidence(base.confidence);
                     if t == Ty::DataFrame {
                         out.facts = base.facts.after(&Step::Other);
                     }
@@ -478,6 +609,9 @@ impl<'a> SemanticModel<'a> {
                 Some(_) => TypeInfo::certain(Ty::Function),
                 // `df.colname` is a Column; private attributes (`self._jdf`,
                 // `df._cached_schema`) are not.
+                None if t == Ty::DataFrame && self.used_as_other(&base, &a.value) => {
+                    TypeInfo::UNKNOWN
+                }
                 None if t == Ty::DataFrame && !attr.starts_with('_') => {
                     TypeInfo::certain(Ty::Column).with_confidence(base.confidence)
                 }
@@ -495,6 +629,42 @@ impl<'a> SemanticModel<'a> {
             },
             _ => TypeInfo::UNKNOWN,
         }
+    }
+
+    /// `e`, typed as a DataFrame (`base`), is a name the code also treats as something
+    /// else: a guessed frame in `isinstance(df, pl.DataFrame)`, or any value whose
+    /// streaming-query members are read (`query.lastProgress`: a decorator may have
+    /// swapped the frame a function returns). Its attributes are then no columns.
+    fn used_as_other(&self, base: &TypeInfo, e: &Expr) -> bool {
+        let Expr::Name(n) = e else { return false };
+        self.reaching(n).iter().any(|b| {
+            (!base.is_certain() && self.foreign_tested.contains(&self.binding(*b).range))
+                || self.binding_uses(*b).any(|u| {
+                    u.attr
+                        .as_deref()
+                        .is_some_and(|a| evidence::QUERY_ONLY_ATTRS.contains(&a))
+                })
+        })
+    }
+
+    /// `f(..)` where `f` is a Spark function named like a Python builtin and the
+    /// arguments only fit the builtin: `sum(1 for r in rows)`, `max(a, b)`.
+    fn builtin_shaped(&self, f: &str, c: &ast::ExprCall) -> bool {
+        if !BUILTINS.contains(&f) {
+            return false;
+        }
+        let args = &c.arguments.args;
+        let Some(first) = args.first() else {
+            return false;
+        };
+        matches!(f, "sum" | "min" | "max") && args.len() > 1
+            || c.arguments.find_keyword("key").is_some()
+            || first.is_generator_expr()
+            || matches!(
+                self.ty_of(first).ty,
+                Ty::List(_) | Ty::Set | Ty::Tuple | Ty::Dict | Ty::Int | Ty::Float
+            )
+            || self.ty_of(first).ty.is_local_data()
     }
 
     fn class_attr(&self, class: u32, attr: &str) -> Option<TypeInfo> {
@@ -570,8 +740,12 @@ impl<'a> SemanticModel<'a> {
         {
             return Some(if f.is_udf {
                 TypeInfo::certain(Ty::Column)
-            } else {
+            } else if f.walked {
                 f.return_type()
+            } else {
+                // The body comes later: the first pass read it.
+                let known = self.prior.func_returns.get(&scope).copied();
+                known.unwrap_or_else(|| f.return_type())
             });
         }
         self.prior.func_returns.get(&scope).copied().or_else(|| {
@@ -583,6 +757,68 @@ impl<'a> SemanticModel<'a> {
                 (f.has_return_value && !t.is_unknown()).then_some(t)
             })
         })
+    }
+
+    /// `t`, what the function of `scope` returns, where the call `c` gives it its
+    /// arguments: a result that is few rows when some parameters are
+    /// ([`crate::facts::FewWhen`]) is few when those arguments are, or are `None`.
+    fn rows_of_call(
+        &self,
+        mut t: TypeInfo,
+        scope: u32,
+        c: &ast::ExprCall,
+        passed: Passed,
+    ) -> TypeInfo {
+        let Some(needed) = t.facts.few_when.filter(|p| !p.is_none_needed()) else {
+            return t;
+        };
+        t.facts.few_when = None;
+        let def = self
+            .function_summary(scope)
+            .and_then(|f| self.defs.get(&f.range))
+            .filter(|_| needed.belongs_to(scope));
+        let Some(def) = def else { return t };
+        let spread = c.arguments.args.iter().any(Expr::is_starred_expr)
+            || c.arguments.keywords.iter().any(|k| k.arg.is_none());
+        let ps = &def.parameters;
+        let by_position = ps.posonlyargs.len() + ps.args.len();
+        let mut all = Params::default();
+        for (i, p) in ps.iter_non_variadic_params().enumerate() {
+            if !needed.has(i) {
+                continue;
+            }
+            let name = p.parameter.name.as_str();
+            let at = match passed {
+                Passed::Bound => i.checked_sub(1),
+                _ => Some(i),
+            };
+            let when = match (at, passed) {
+                (None, _) => None,
+                (Some(0), Passed::First(when)) => when,
+                (Some(at), _) => {
+                    let at = if i < by_position { at } else { usize::MAX - 1 };
+                    match call_arg(c, at, name) {
+                        Some(a) if self.is_null(a) => Some(Params::default()),
+                        Some(a) => self.side_facts(a).few_rows_when(),
+                        None if spread => None,
+                        None => (p.default.as_deref())
+                            .filter(|d| self.is_null(d))
+                            .map(|_| Params::default()),
+                    }
+                }
+            };
+            let Some(both) = when.and_then(|w| all.and(w)) else {
+                return t;
+            };
+            all = both;
+        }
+        t.facts.few_when = Some(all);
+        if all.is_none_needed() {
+            // How many is not counted, and the work behind the arguments is done again.
+            t.facts.bounded = Some(u64::MAX);
+            t.facts.lookup.found = true;
+        }
+        t
     }
 
     fn ty_of_call(&self, c: &ast::ExprCall) -> TypeInfo {
@@ -597,11 +833,15 @@ impl<'a> SemanticModel<'a> {
                     if binding.ty.ty == Ty::Udf {
                         return TypeInfo::certain(Ty::Column);
                     }
-                    return self.local_function_return(s).unwrap_or(TypeInfo::UNKNOWN);
+                    let t = self.local_function_return(s).unwrap_or(TypeInfo::UNKNOWN);
+                    return self.rows_of_call(t, s, c, Passed::Written);
                 }
                 (BindingKind::ClassDef, Some(s)) => return TypeInfo::certain(Ty::Instance(s)),
                 _ => {}
             }
+        }
+        if self.shadowed_builtin(c).is_some() {
+            return TypeInfo::likely(Ty::Column);
         }
         if let Some(q) = self.qualified_name(func) {
             if let Some(t) = self.call_of_qualified(&q, c) {
@@ -627,19 +867,68 @@ impl<'a> SemanticModel<'a> {
                 let callee = self.ty_of(func);
                 match callee.ty {
                     Ty::Udf => TypeInfo::certain(Ty::Column),
+                    // `udf("int")(fn)`, `int_udf = udf("int"); int_udf(fn)`
+                    Ty::UdfFactory => TypeInfo::certain(Ty::Udf),
                     _ => TypeInfo::UNKNOWN,
                 }
             }
         }
     }
 
+    /// The `pyspark.sql.functions` name a call of a Python builtin's name really is after
+    /// `from pyspark.sql.functions import *`: `max("Close")`, `sum(col("x"))` (the first
+    /// argument is a column or a column name; `max(rows)`, `sum([1, 2])` stay builtins).
+    pub(crate) fn shadowed_builtin<'e>(&self, c: &'e ast::ExprCall) -> Option<&'e str> {
+        let Expr::Name(n) = &*c.func else { return None };
+        let name = n.id.as_str();
+        if !self.star_functions {
+            return None;
+        }
+        let a = c.arguments.args.first()?;
+        let reaching = &self.use_site(n)?.reaching;
+        if !reaching.is_empty() {
+            // `for k, count in totals.items()` elsewhere in the notebook: calling that value
+            // on a Column would fail, so `count(df["x"])` is the star import's.
+            let value = |b: &BindingId| self.binding(*b).kind == BindingKind::LoopVar;
+            return (reaching.iter().all(value)
+                && api::api().function(name).is_some()
+                && self.ty_of(a).is_column())
+            .then_some(name);
+        }
+        if !matches!(name, "sum" | "min" | "max" | "round" | "abs") {
+            return None;
+        }
+        (a.is_string_literal_expr() || self.ty_of(a).is_column() || self.is_column_name_item(a))
+            .then_some(name)
+    }
+
+    /// `e` is `c` in `for c in df.columns`: one column name of a frame.
+    fn is_column_name_item(&self, e: &Expr) -> bool {
+        let Expr::Name(n) = e else { return false };
+        self.use_site(n).is_some_and(|u| {
+            !u.reaching.is_empty()
+                && u.reaching.iter().all(|b| {
+                    matches!(self.iterable_of(*b), Some(Expr::Attribute(a))
+                        if a.attr.as_str() == "columns" && self.ty_of(&a.value).is_dataframe())
+                })
+        })
+    }
+
     fn call_of_qualified(&self, q: &str, c: &ast::ExprCall) -> Option<TypeInfo> {
         if let Some(l) = library::constructor(q) {
             return Some(TypeInfo::certain(Ty::Library(l)));
         }
+        if callback::makes_udf(q) {
+            return Some(TypeInfo::certain(match self.factory_fn(c) {
+                FactoryFn::Missing(_) => Ty::UdfFactory,
+                FactoryFn::Given(_) | FactoryFn::Unknown => Ty::Udf,
+            }));
+        }
         if let Some(f) = q.strip_prefix("pyspark.sql.functions.") {
+            if self.builtin_shaped(f, c) {
+                return Some(TypeInfo::UNKNOWN);
+            }
             return Some(match f {
-                "udf" | "pandas_udf" | "arrow_udf" => TypeInfo::certain(Ty::Udf),
                 "broadcast" => c
                     .arguments
                     .args
@@ -781,7 +1070,17 @@ impl<'a> SemanticModel<'a> {
 
     fn method_result(&self, recv: TypeInfo, m: &str, c: &ast::ExprCall) -> TypeInfo {
         let mut recv = recv;
-        if recv.is_unknown() {
+        // `out = None`, then `out = out.union(part)` in a loop: not run while it is `None`
+        // (the first walk of the loop body), so nothing said of the result.
+        if recv.ty == Ty::NoneTy
+            && matches!(m, "union" | "unionAll" | "unionByName")
+            && !self.loops_at(c.start()).is_empty()
+        {
+            return recv;
+        }
+        // `env.SESSION.createDataFrame(..)`: a value of another module, a session by this
+        // call.
+        if recv.is_unknown() || (recv.ty == Ty::Object && m == "createDataFrame") {
             if !self.opts.heuristics {
                 return TypeInfo::UNKNOWN;
             }
@@ -802,8 +1101,9 @@ impl<'a> SemanticModel<'a> {
                         {
                             return TypeInfo::UNKNOWN;
                         }
+                        recv.facts = self.assume(&a.value);
                     }
-                    recv = TypeInfo::likely(Ty::DataFrame);
+                    recv = TypeInfo::likely(Ty::DataFrame).with_facts(recv.facts);
                 }
                 // Of the session-only names only `createDataFrame` is trusted on a
                 // single call (the others are attributes, or rare enough not to guess).
@@ -819,8 +1119,20 @@ impl<'a> SemanticModel<'a> {
                 let Some(scope) = self.class_methods.get(&(cls, m.to_string())) else {
                     return TypeInfo::UNKNOWN;
                 };
-                self.local_function_return(*scope)
-                    .unwrap_or(TypeInfo::UNKNOWN)
+                let mut t = self
+                    .local_function_return(*scope)
+                    .unwrap_or(TypeInfo::UNKNOWN);
+                // Another class may answer the call.
+                if self.may_be_overridden(cls, m) {
+                    t.facts = t.facts.without_row_counts();
+                }
+                let is_static = self.scopes[*scope as usize].name.starts_with("@static:");
+                let passed = if is_static {
+                    Passed::Written
+                } else {
+                    Passed::Bound
+                };
+                self.rows_of_call(t, *scope, c, passed)
             }
             Ty::Library(l) => match library::method(l, m) {
                 Some(t) => {
@@ -837,6 +1149,7 @@ impl<'a> SemanticModel<'a> {
             },
             Ty::Logger => TypeInfo::certain(Ty::NoneTy),
             Ty::Udf => TypeInfo::certain(Ty::Udf),
+            Ty::UdfFactory => TypeInfo::UNKNOWN,
             Ty::DataFrame => self.dataframe_method(recv, m, c),
             Ty::SessionBuilder => match m {
                 "getOrCreate" | "create" => {
@@ -855,20 +1168,32 @@ impl<'a> SemanticModel<'a> {
                 Some(mi) => {
                     let mut t = TypeInfo::certain(mi.returns).with_confidence(conf);
                     // `df.groupBy().agg(..)`: no grouping keys, one global group.
-                    let one_row = mi.returns == Ty::DataFrame
-                        && (m == "agg" || matches!(aggregates::kind(m), FnKind::Aggregate { .. }))
-                        && keyless_grouping(&c.func);
+                    let aggregates = mi.returns == Ty::DataFrame
+                        && (m == "agg" || matches!(aggregates::kind(m), FnKind::Aggregate { .. }));
                     // An aggregate keeps the read side's limit (and adds none).
                     let kept = recv.facts.convert(Conversion::Keep);
                     t.facts = Facts {
-                        bounded: if one_row { Some(1) } else { kept.bounded },
                         reduced: mi.returns == Ty::DataFrame,
+                        per_key: if mi.returns == Ty::DataFrame {
+                            PerKey::Group
+                        } else {
+                            kept.per_key
+                        },
                         ..kept
                     };
+                    match &*c.func {
+                        Expr::Attribute(a) if aggregates => {
+                            self.aggregate_facts(&mut t.facts, &a.value, c, |_| recv.facts.lookup);
+                        }
+                        // `pivot(..)`: the same rows, grouped the same way.
+                        _ if mi.returns == Ty::GroupedData => t.facts.lookup = recv.facts.lookup,
+                        _ => {}
+                    }
                     // The aggregate's (or `pivot`'s) own columns.
                     if matches!(mi.returns, Ty::DataFrame | Ty::GroupedData) {
-                        t.facts.columns =
-                            self.made_columns(c.range(), recv.facts.columns, &call_reads(c));
+                        t.facts.columns = self.grouped_columns(m, c).unwrap_or_else(|| {
+                            self.made_columns(c.range(), recv.facts.columns, &call_reads(c))
+                        });
                     }
                     t
                 }
@@ -878,6 +1203,12 @@ impl<'a> SemanticModel<'a> {
                 Some(mi) => {
                     let mut t = TypeInfo::certain(mi.returns).with_confidence(conf);
                     t.facts.streaming = recv.ty == Ty::DataStreamReader || recv.facts.streaming;
+                    if recv.ty == Ty::DataFrameReader && m == "table" {
+                        t.facts = self.table_facts(c, t.facts);
+                    }
+                    if mi.returns == Ty::DataFrame {
+                        t.facts = self.read_facts(recv, m, c, t.facts);
+                    }
                     t
                 }
                 None => TypeInfo::UNKNOWN,
@@ -931,6 +1262,18 @@ impl<'a> SemanticModel<'a> {
                 if mi.returns == Ty::Rdd || mi.returns == Ty::DataFrame {
                     out.facts = recv.facts.convert(Conversion::Keep);
                 }
+                if t == Ty::DeltaTable
+                    && let Some(step) = self.delta_table_step(m, c)
+                {
+                    out.facts = out.facts.after(&step);
+                }
+                // `df.stat.freqItems(..)` is `df.freqItems(..)`.
+                if t == Ty::StatFunctions
+                    && out.ty == Ty::DataFrame
+                    && let Some(r) = transform::row(Ty::DataFrame, m)
+                {
+                    out.facts = out.facts.after(&self.row_step(r, c));
+                }
                 if t == Ty::Rdd && matches!(mi.returns, Ty::List(_)) {
                     out.facts = recv.facts.convert(Conversion::Pull);
                     if matches!(m, "take" | "takeOrdered" | "top" | "takeSample") {
@@ -941,6 +1284,18 @@ impl<'a> SemanticModel<'a> {
                 out
             }
             None => TypeInfo::UNKNOWN,
+        }
+    }
+
+    /// The rows of a Delta table's own records: `history(n)` is the last n versions,
+    /// `detail()` one row about the table. `history()` grows with every commit.
+    fn delta_table_step(&self, m: &str, c: &ast::ExprCall) -> Option<Step> {
+        match m {
+            "history" => call_arg(c, 0, "limit")
+                .filter(|n| !self.may_be_null(n))
+                .map(|n| Step::Limit(self.row_count(n).unwrap_or(u64::MAX))),
+            "detail" => Some(Step::Limit(1)),
+            _ => None,
         }
     }
 
@@ -968,6 +1323,19 @@ impl<'a> SemanticModel<'a> {
         if out.ty == Ty::Rdd {
             out.facts = recv.facts.after(&self.rdd_step(m, c));
         }
+        if m == "toDF"
+            && let Some(cols) = call_arg(c, 0, "schema").and_then(|s| self.schema_columns(s))
+        {
+            out.facts.columns = cols;
+        }
+        // `sc.parallelize([{"a": 1}, ..]).toDF()`: the names the rows bring.
+        if m == "toDF"
+            && c.arguments.is_empty()
+            && let Expr::Attribute(a) = &*c.func
+            && let Some(cols) = self.parallelized_columns(&a.value)
+        {
+            out.facts.columns = cols;
+        }
         out
     }
 
@@ -993,7 +1361,7 @@ impl<'a> SemanticModel<'a> {
         match (r.combine, r.rows) {
             (Some(k @ (Combine::Join | Combine::Union | Combine::Zip)), _) => Step::Combine {
                 union: k == Combine::Union,
-                other: args.first().map(|a| self.ty_of(a).facts),
+                other: call_arg(c, 0, "other").map(|a| self.side_facts(a)),
                 keeps_columns: r.keeps_columns(self, Some(c)),
             },
             (_, Rows::Limit) => Step::Limit(
@@ -1005,6 +1373,8 @@ impl<'a> SemanticModel<'a> {
             (_, Rows::Aggregate) => Step::Aggregate,
             (_, Rows::Describe) => Step::Describe,
             (_, Rows::Reduce) => Step::Reduce,
+            (_, Rows::Distinct) => Step::Distinct,
+            (_, Rows::Group) => Step::Group,
             (_, Rows::Values) => Step::Values,
             (_, Rows::Other) if r.keeps_columns(self, Some(c)) => Step::Keep,
             (_, Rows::Other) => r.derived_shape(self, c).map_or(Step::Other, Step::Derive),
@@ -1089,14 +1459,95 @@ impl<'a> SemanticModel<'a> {
         let conf = recv.confidence;
         // `createDataFrame` / `range` / `sql`: the origin table.
         if let Some(o) = origin::origin(Maker::Session, m) {
+            let mut facts = self.origin_facts(o, c, Facts::NONE);
+            let named = match m {
+                "createDataFrame" => match call_arg(c, 1, "schema") {
+                    Some(s) if !s.is_none_literal_expr() => self.schema_columns(s),
+                    _ => call_arg(c, 0, "data").and_then(|d| self.data_columns(d)),
+                },
+                "range" => Some(self.named_columns(vec!["id".to_string()])),
+                _ => None,
+            };
+            if let Some(cols) = named {
+                facts.columns = cols;
+            }
             return TypeInfo::certain(Ty::DataFrame)
                 .with_confidence(conf)
-                .with_facts(self.origin_facts(o, c, Facts::NONE));
+                .with_facts(facts);
         }
         match api::api().method_of(Ty::SparkSession, m) {
-            Some(mi) => TypeInfo::certain(mi.returns).with_confidence(conf),
+            Some(mi) => {
+                let mut t = TypeInfo::certain(mi.returns).with_confidence(conf);
+                if m == "table" {
+                    t.facts = self.table_facts(c, t.facts);
+                }
+                t
+            }
             None => TypeInfo::UNKNOWN,
         }
+    }
+
+    /// `spark.table(name)` / `spark.read.table(name)`: the facts of a temp view this file
+    /// registers under that name, or of catalog metadata.
+    fn table_facts(&self, c: &ast::ExprCall, base: Facts) -> Facts {
+        match call_arg(c, 0, "tableName").and_then(|n| self.exact_text(n)) {
+            Some(n) => self.query_facts(
+                &crate::sql::QueryRows {
+                    source: Some(n.to_ascii_lowercase()),
+                    ..Default::default()
+                },
+                base,
+            ),
+            None => base,
+        }
+    }
+
+    /// What the chain of the read `recv.m(..)` says about its frame: the rows of a
+    /// database read and the column names. Read once per call when the model is
+    /// finished: every step after a read asks for its type again, and an option chain
+    /// can be long.
+    fn read_facts(&self, recv: TypeInfo, m: &str, c: &ast::ExprCall, base: Facts) -> Facts {
+        // Inside another reader the answer may be cut short.
+        let settled = self.uses_final
+            && self.names_depth.get() == 0
+            && !self.assuming.get()
+            && !self.in_untyped.get();
+        if settled && let Some(f) = self.read_facts.borrow().get(&c.range()) {
+            return *f;
+        }
+        let Some(chain) = Chain::inferring(self, recv, m, c) else {
+            return base;
+        };
+        let mut facts = self.jdbc_facts(&chain, base);
+        if let Some(cols) = self.read_columns(&chain) {
+            facts.columns = cols;
+        }
+        facts.document |= chain.one_document();
+        if settled {
+            self.read_facts.borrow_mut().insert(c.range(), facts);
+        }
+        facts
+    }
+
+    /// The row-count facts of the query a database read runs ([`Chain::relation`]: its
+    /// limit, its grouping), and catalog metadata for a read of the database's own
+    /// catalog (`information_schema.tables`, Oracle's `all_tables`).
+    fn jdbc_facts(&self, chain: &Chain, base: Facts) -> Facts {
+        let Some(text) = chain.relation() else {
+            return base;
+        };
+        let rows = SqlText::new(&text).row_steps();
+        let mut f = self.query_facts(
+            &crate::sql::QueryRows {
+                source: rows.source.clone().filter(|t| origin::catalog_relation(t)),
+                ..rows.clone()
+            },
+            base,
+        );
+        // The database's columns are not Spark's.
+        f.columns = base.columns;
+        f.local |= rows.source.is_some_and(|t| origin::oracle_catalog(&t));
+        f
     }
 
     /// A row count argument (`take(n)`, `limit(n)`) as a constant, negative as 0.
@@ -1118,7 +1569,8 @@ impl<'a> SemanticModel<'a> {
         match m {
             "collect" | "toLocalIterator" => return rows(Ty::List(Elem::Row), recv.facts.bounded),
             "take" | "tail" => {
-                let n = args.first().and_then(|a| self.row_count(a));
+                // As with `limit(n)`: a number asked for, whatever it is.
+                let n = args.first().and_then(|a| self.asked_rows(a));
                 return rows(Ty::List(Elem::Row), n.or(recv.facts.bounded));
             }
             "head" => {
@@ -1126,7 +1578,7 @@ impl<'a> SemanticModel<'a> {
                     None => rows(Ty::Row, Some(1)),
                     Some(a) => rows(
                         Ty::List(Elem::Row),
-                        self.row_count(a).or(recv.facts.bounded),
+                        self.asked_rows(a).or(recv.facts.bounded),
                     ),
                 };
             }
@@ -1140,10 +1592,15 @@ impl<'a> SemanticModel<'a> {
                 let func = call_arg(c, i, kw);
                 let returned = match func {
                     Some(Expr::Name(n)) => match self.reaching(n) {
-                        [b] => self
-                            .binding(*b)
-                            .def_scope
-                            .and_then(|s| self.local_function_return(s)),
+                        [b] => self.binding(*b).def_scope.and_then(|s| {
+                            let t = self.local_function_return(s)?;
+                            Some(self.rows_of_call(
+                                t,
+                                s,
+                                c,
+                                Passed::First(recv.facts.few_rows_when()),
+                            ))
+                        }),
                         _ => None,
                     },
                     Some(Expr::Lambda(l)) => Some(self.ty_of(&l.body)),
@@ -1192,6 +1649,7 @@ impl<'a> SemanticModel<'a> {
             {
                 let recv_cols = self.receiver_columns(&a.value, recv.facts.columns);
                 t.facts.columns = self.made_columns(c.range(), recv_cols, &call_reads(c));
+                t.facts.lookup = recv.facts.lookup;
             }
             return t;
         }
@@ -1199,8 +1657,8 @@ impl<'a> SemanticModel<'a> {
         // aggregate-only `select` / `selectExpr` lists are read from the arguments.
         let step = match (m, transform::frame_row(m)) {
             ("select", _) => {
-                let items = select_items(args);
-                let per = list_per_group(items.iter().map(|a| ColumnTree::new(self, a)));
+                let per = self
+                    .items_per_group(args, &|a| aggregates::per_group(&ColumnTree::new(self, a)));
                 if per == PerGroup::Aggregate {
                     Step::Aggregate
                 } else if let Some(cols) = self.select_columns(c) {
@@ -1210,13 +1668,12 @@ impl<'a> SemanticModel<'a> {
                 }
             }
             ("selectExpr", _) => {
-                let items = select_items(args);
-                let per = PerGroup::combine(items.iter().map(|a| {
+                let per = self.items_per_group(args, &|a| {
                     self.resolve_text(a).map_or(PerGroup::Varies, |t| {
                         SqlText::new(&t).select_list_per_group()
                     })
-                }));
-                if !items.is_empty() && per == PerGroup::Aggregate {
+                });
+                if per == PerGroup::Aggregate {
                     Step::Aggregate
                 } else {
                     Step::Other
@@ -1231,13 +1688,263 @@ impl<'a> SemanticModel<'a> {
             recv.facts.columns = self.receiver_columns(&a.value, recv.facts.columns);
         }
 
-        let mut facts = recv.facts.after(&step);
+        let mut facts = self.step_facts(recv.facts, m, c, &step);
+        if let Some(cols) = self.step_columns(m, c, recv.facts.columns) {
+            facts.columns = cols;
+        }
         if facts.columns == Columns::Unknown {
             facts.columns = self.made_columns(c.range(), recv.facts.columns, &call_reads(c));
         }
         TypeInfo::certain(Ty::DataFrame)
             .with_confidence(conf)
             .with_facts(facts)
+    }
+
+    /// How many values per group the items of a `select(..)` / `selectExpr(..)` call
+    /// have, `item` answering for one: its arguments, or the elements of a list given as
+    /// the only argument or spread (`select([F.max("a"), F.min("b")])`,
+    /// `select(*[F.sum(c) for c in cols])`, `select(exprs)`). A comprehension's element
+    /// answers for all of them.
+    fn items_per_group(&self, args: &[Expr], item: &dyn Fn(&Expr) -> PerGroup) -> PerGroup {
+        match args {
+            [] => PerGroup::Varies,
+            [only] if !only.is_starred_expr() => self
+                .list_per_group(only, item, Hops::DEFAULT)
+                .unwrap_or_else(|| self.held_per_group(only, item)),
+            _ => PerGroup::combine(
+                args.iter()
+                    .map(|a| self.one_per_group(a, item, Hops::DEFAULT)),
+            ),
+        }
+    }
+
+    /// One written item: a spread list's items, or the item itself.
+    fn one_per_group(&self, e: &Expr, item: &dyn Fn(&Expr) -> PerGroup, h: Hops) -> PerGroup {
+        match e {
+            Expr::Starred(s) => self
+                .list_per_group(&s.value, item, h)
+                .unwrap_or(PerGroup::Varies),
+            _ => self.held_per_group(e, item),
+        }
+    }
+
+    /// An item, or the expression a name holds on every path (`total = F.sum("x")`).
+    fn held_per_group(&self, e: &Expr, item: &dyn Fn(&Expr) -> PerGroup) -> PerGroup {
+        match e {
+            Expr::Name(_) => match self.values_of(e, Hops::DEFAULT) {
+                Some(vs) if !vs.is_empty() => either_per_group(vs.iter().map(|v| item(v))),
+                _ => PerGroup::Varies,
+            },
+            _ => item(e),
+        }
+    }
+
+    /// The items of the list `e` together; `None` when `e` is no list written out here.
+    fn list_per_group(
+        &self,
+        e: &Expr,
+        item: &dyn Fn(&Expr) -> PerGroup,
+        h: Hops,
+    ) -> Option<PerGroup> {
+        let all =
+            |xs: &[Expr]| PerGroup::combine(xs.iter().map(|x| self.one_per_group(x, item, h)));
+        match e {
+            Expr::List(l) => Some(all(&l.elts)),
+            Expr::Tuple(t) => Some(all(&t.elts)),
+            Expr::ListComp(c) => Some(item(&c.elt)),
+            Expr::Generator(c) => Some(item(&c.elt)),
+            Expr::BinOp(b) if b.op == Operator::Add => Some(PerGroup::combine([
+                self.list_per_group(&b.left, item, h)?,
+                self.list_per_group(&b.right, item, h)?,
+            ])),
+            Expr::Name(_) => {
+                let (reached, rest) = self.hop(e, h)?;
+                let mut paths = Vec::new();
+                for r in reached {
+                    // What the name starts with, and what later stores put into it.
+                    let start = r.value.or_else(|| self.binding(r.binding).value)?;
+                    let mut parts = vec![self.list_per_group(start, item, rest)?];
+                    for s in self.stores(r.binding) {
+                        parts.push(match s.put {
+                            Put::Call {
+                                method: "append",
+                                call,
+                            } => self.one_per_group(call.arguments.args.first()?, item, rest),
+                            Put::Call {
+                                method: "extend",
+                                call,
+                            } => self.list_per_group(call.arguments.args.first()?, item, rest)?,
+                            _ => return Some(PerGroup::Varies),
+                        });
+                    }
+                    paths.push(PerGroup::combine(parts));
+                }
+                Some(either_per_group(paths))
+            }
+            _ => None,
+        }
+    }
+
+    /// The rows `take(n)` / `head(n)` / `tail(n)` ask for (`u64::MAX`: a name or an
+    /// attribute holding some number). `None` for a computed number: `take(df.count())`
+    /// asks for every row.
+    fn asked_rows(&self, n: &Expr) -> Option<u64> {
+        let named = matches!(n, Expr::Name(_) | Expr::Attribute(_))
+            && !matches!(self.value_of(n, Hops::DEFAULT), Expr::Call(_));
+        self.row_count(n).or(named.then_some(u64::MAX))
+    }
+
+    /// The facts of `e`, used as a DataFrame: the oracle's, or the row-count facts its own
+    /// chain says when the oracle has no type for it (`frame.limit(1).select("x")` on an
+    /// untyped parameter).
+    pub fn frame_facts(&self, e: &Expr) -> Facts {
+        let t = self.ty_of(e);
+        if t.is_dataframe() {
+            t.facts
+        } else {
+            self.assume(e)
+        }
+    }
+
+    /// The facts of `e`, the other side of a join or union (of frames or of RDDs).
+    fn side_facts(&self, e: &Expr) -> Facts {
+        let t = self.ty_of(e);
+        match t.is_unknown() {
+            true => self.assume(e),
+            false => t.facts,
+        }
+    }
+
+    /// [`Self::assumed_facts`] of `e`. Typing its parts can come back here
+    /// (`df = df.f()` in a loop, an untyped chain on an untyped name): the inner
+    /// question then adds nothing, the outer one walks on by itself.
+    fn assume(&self, e: &Expr) -> Facts {
+        if self.assuming.replace(true) {
+            return Facts::NONE;
+        }
+        let f = self.assumed_facts(e, ASSUMED_DEPTH);
+        self.assumed.borrow_mut().clear();
+        self.assuming.set(false);
+        f
+    }
+
+    /// The row-count facts of `e`, an expression of unknown type that a later use says is
+    /// a DataFrame: read off its own chain (`helper().limit(20)`, `model.transform(df)`).
+    fn assumed_facts(&self, e: &Expr, depth: u32) -> Facts {
+        let Some(depth) = depth.checked_sub(1) else {
+            return Facts::NONE;
+        };
+        let key = (e.range(), depth);
+        if let Some(f) = self.assumed.borrow().get(&key) {
+            return *f;
+        }
+        let f = self.read_assumed(e, depth);
+        self.assumed.borrow_mut().insert(key, f);
+        f
+    }
+
+    fn read_assumed(&self, e: &Expr, depth: u32) -> Facts {
+        let t = self.ty_of(e);
+        // A type read off names and method names alone comes without facts here.
+        let guessed = t.is_dataframe() && t.confidence == Confidence::Likely;
+        if !t.is_unknown() && !(guessed && !t.size().fits_driver()) {
+            return if t.is_dataframe() {
+                t.facts
+            } else {
+                Facts::NONE
+            };
+        }
+        match e {
+            Expr::Name(n) => self
+                .reaching(n)
+                .iter()
+                .map(|b| {
+                    self.held_value(*b)
+                        .map_or(Facts::NONE, |v| self.assumed_facts(v, depth))
+                })
+                .reduce(Facts::meet)
+                .unwrap_or(Facts::NONE),
+            // `df.ai.stats` (AI functions of Microsoft Fabric): the run's own statistics.
+            Expr::Attribute(a)
+                if a.attr.as_str() == "stats"
+                    && matches!(&*a.value, Expr::Attribute(ai) if ai.attr.as_str() == "ai") =>
+            {
+                Facts {
+                    local: true,
+                    ..Facts::NONE
+                }
+            }
+            Expr::Call(c) => {
+                let Expr::Attribute(a) = &*c.func else {
+                    return Facts::NONE;
+                };
+                let m = a.attr.as_str();
+                // A fitted model or transformer adds columns to the rows it is given.
+                if m == "transform"
+                    && let [x] = &*c.arguments.args
+                {
+                    let t = self.ty_of(x);
+                    let rows = match t.is_unknown() {
+                        // `few = model.transform(df).limit(5)`: untyped as well.
+                        true => self.assumed_facts(x, depth),
+                        false if t.is_dataframe() => t.facts,
+                        false => return Facts::NONE,
+                    };
+                    return Facts {
+                        columns: Columns::Unknown,
+                        ..rows.convert(Conversion::Keep)
+                    };
+                }
+                // `self.spark.sql("SHOW TABLES")`: a session of unknown type.
+                if m == "sql"
+                    && self.ty_of(&a.value).is_unknown()
+                    && let Some(o) = origin::origin(Maker::Session, m)
+                {
+                    return self.origin_facts(o, c, Facts::NONE);
+                }
+                // `Table.forPath(spark, p).history(n)`, the Delta class of unknown origin
+                // (a lazy import): the last n versions, one row about the table.
+                if let Some(step) = self.delta_table_step(m, c)
+                    && self.ty_of(&a.value).is_unknown()
+                    && matches!(&*a.value, Expr::Call(t) if matches!(&*t.func, Expr::Attribute(f)
+                        if matches!(f.attr.as_str(), "forPath" | "forName")))
+                {
+                    return Facts::NONE.after(&step);
+                }
+                // `<frame>.groupBy("k").agg(..)` is one row per group; an `agg` on a value
+                // that may be grouped (`grouped.agg(..)`) says nothing.
+                if GROUP_AGGREGATES.contains(&m) {
+                    match self.groupings(&a.value) {
+                        Some(gs) => {
+                            let mut f = gs
+                                .iter()
+                                .map(untyped_group)
+                                .reduce(Facts::meet)
+                                .unwrap_or(Facts::NONE);
+                            self.aggregate_facts(&mut f, &a.value, c, |g| {
+                                self.assumed_facts(g.frame, depth).lookup
+                            });
+                            return f;
+                        }
+                        None if !matches!(&*a.value, Expr::Call(_)) => return Facts::NONE,
+                        None => {}
+                    }
+                }
+                match transform::frame_row(m) {
+                    Some(r) => Facts {
+                        columns: Columns::Unknown,
+                        ..self.step_facts(
+                            self.assumed_facts(&a.value, depth),
+                            m,
+                            c,
+                            &self.row_step(r, c),
+                        )
+                    },
+                    None => Facts::NONE,
+                }
+            }
+            _ => Facts::NONE,
+        }
     }
 
     /// Whether `e` is an instance of a class imported from a non-Spark library, or a
@@ -1345,7 +2052,7 @@ fn non_spark(from: TypeInfo) -> TypeInfo {
 /// A class of a library outside the Spark universe, by its qualified import name:
 /// `dbldatagen.DataGenerator`, `tempo.TSDF`. Classes follow the CapWords convention;
 /// `pyspark`, `delta`, pipeline-module and Databricks Connect classes are Spark's own.
-fn is_foreign_class(q: &str) -> bool {
+pub(crate) fn is_foreign_class(q: &str) -> bool {
     const SPARK_ROOTS: &[&str] = &["pyspark", "delta", "databricks.connect", "builtins"];
     if crate::pipeline::under_module(q)
         || SPARK_ROOTS
@@ -1364,6 +2071,15 @@ fn is_foreign_class(q: &str) -> bool {
 /// `withX(..)`, `option(..)`, and the DataFrame-only names a builder may mirror.
 fn is_fluent_method(m: &str) -> bool {
     m.starts_with("with") || matches!(m, "option" | "options") || evidence::is_dataframe_only(m)
+}
+
+/// The facts of an aggregate of the grouping `g` of a frame the oracle has no type for,
+/// its row bound aside ([`SemanticModel::aggregate_facts`]).
+fn untyped_group(g: &Grouping) -> Facts {
+    match g.max_rows() {
+        Some(1) => Facts::NONE,
+        _ => Facts::NONE.after(&Step::Group),
+    }
 }
 
 /// WindowSpec fact transitions for `Window.<m>(…)` / `spec.<m>(…)`.
@@ -1454,38 +2170,6 @@ fn frame_bound(model: &SemanticModel, e: &Expr) -> Option<Bound> {
             }
         }
         _ => None,
-    }
-}
-
-/// Whether `func` (the `.agg` attribute of a `GroupedData` call) hangs off a grouping
-/// call without keys: `df.groupBy()`, `df.groupby().pivot("c")`, `df.rollup()`.
-fn keyless_grouping(func: &Expr) -> bool {
-    let Expr::Attribute(a) = func else {
-        return false;
-    };
-    let mut e = &*a.value;
-    loop {
-        let Expr::Call(c) = e else { return false };
-        let Expr::Attribute(g) = &*c.func else {
-            return false;
-        };
-        match g.attr.as_str() {
-            "pivot" => e = &g.value,
-            "groupBy" | "groupby" | "rollup" | "cube" => {
-                return c.arguments.args.is_empty() && c.arguments.keywords.is_empty();
-            }
-            _ => return false,
-        }
-    }
-}
-
-/// The items of a `select(..)` / `selectExpr(..)` call: its arguments, or the elements
-/// of a single list / tuple argument (`df.select([F.max("a"), F.min("b")])`).
-fn select_items(args: &[Expr]) -> &[Expr] {
-    match args {
-        [Expr::List(l)] => &l.elts,
-        [Expr::Tuple(t)] => &t.elts,
-        _ => args,
     }
 }
 

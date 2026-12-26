@@ -9,6 +9,11 @@
       "id": "replaced",
       "note": "(Set again later on the same configuration before the session starts, so this value is replaced.)",
       "severity": "info"
+    },
+    {
+      "id": "compared",
+      "note": "(This file compares runs or query plans, so it may be set on purpose.)",
+      "severity": "info"
     }
   ],
   "rules": [

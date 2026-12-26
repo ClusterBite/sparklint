@@ -60,6 +60,14 @@ QUERY = "select k, count(distinct a), count(distinct b), sum(distinct c) from t 
 q2 = spark.sql(QUERY)  # expect: PRF026
 table = "events"
 q3 = spark.sql(f"SELECT count(distinct a), count(distinct b), count(distinct a, c) FROM {table}")  # expect: PRF026
+# A scalar subquery in the select list is its own block: the outer SELECT keeps three.
+q4 = spark.sql(  # expect: PRF026
+    "SELECT count(DISTINCT a), (SELECT max(x) FROM u), count(DISTINCT b), count(DISTINCT c) FROM t"
+)
+# HAVING / ORDER BY aggregates join the SELECT's aggregation.
+q5 = spark.sql(  # expect: PRF026
+    "SELECT k, count(DISTINCT a) FROM t GROUP BY k HAVING count(DISTINCT b) > 1 ORDER BY count(DISTINCT c)"
+)
 
 
 # Typed parameter.

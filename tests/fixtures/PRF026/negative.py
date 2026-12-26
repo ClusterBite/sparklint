@@ -47,6 +47,13 @@ q4 = spark.sql(
     """
 )
 
+# DISTINCT inside a function that is not an aggregate (a UDF) is no distinct aggregate;
+# a scalar subquery's own distinct aggregate belongs to its own block.
+q5 = spark.sql("SELECT count(DISTINCT a), my_udf(DISTINCT c), count(DISTINCT d) FROM t")
+q6 = spark.sql(
+    "SELECT count(DISTINCT a), (SELECT count(DISTINCT x) FROM u), count(DISTINCT b) FROM t"
+)
+
 # Unknown column lists are not counted: a non-literal iterable, an `if` filter, two
 # `for` clauses, a name rebound on a branch.
 g1 = df.groupBy("k").agg(*[F.countDistinct(c) for c in df.columns])
@@ -75,6 +82,12 @@ class Stats:
 
 
 s = Stats().agg(F.countDistinct("a"), F.countDistinct("b"), F.countDistinct("c"))
+
+# Aggregates that ignore duplicates lose DISTINCT in the optimizer: one distinct set left.
+j = spark.sql(
+    "SELECT MAX(DISTINCT a), MIN(DISTINCT b), COLLECT_SET(DISTINCT c), COUNT(DISTINCT d) FROM t"
+)
+k = df.agg(F.expr("max(distinct a)"), F.expr("first(distinct b)"), F.countDistinct("c"), F.countDistinct("d"))
 
 # Explicit opt-out.
 i = df.agg(F.countDistinct("a"), F.countDistinct("b"), F.countDistinct("c"))  # noqa: PRF026

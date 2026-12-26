@@ -62,7 +62,9 @@ def symmetric_difference(left, right):
     return sdf_self.unionAll(sdf_other).exceptAll(sdf_self.intersectAll(sdf_other))
 
 
-other_refs = a.select(k1, "x").subtract(b.select(k2, "x"))  # expect: COR010
+# A column with another name is no sign of another order; one at another place is.
+same_places = a.select(k1, "x").subtract(b.select(k2, "x"))
+other_refs = a.select(k1, "x").subtract(b.select("x", k2))  # expect: COR010
 
 # Not reported: a fold over slices of one frame (every item has the same columns).
 events = spark.table("events")

@@ -1,6 +1,6 @@
 //! The steps from an expression back to its root, through names and branches. ONLY
 //! this module walks receiver -> receiver across names: the plan cost
-//! ([`SemanticModel::upstream_expensive`]), the reader/writer chain
+//! ([`SemanticModel::rerun`]), the reader/writer chain
 //! ([`crate::reader::Chain`]), the partitioning at a write and the rules that follow a
 //! frame or a handle back to where it was made ask [`SemanticModel::chain`] and filter
 //! the answer instead of walking themselves.
@@ -25,6 +25,20 @@ pub const MAX_PATHS: usize = 32;
 /// How many bindings deep a [`Budget::Bindings`] walk follows names (a guard; real
 /// chains are a few hops).
 pub const MAX_BINDINGS: usize = 32;
+
+/// How many bindings a [`Budget::Bindings`] walk crosses in total. A builder configured
+/// step by step under many `if`s (`if a: r = r.option(..)`) has twice as many paths
+/// after each of them; past this the names left are not followed.
+const MAX_CROSSED: usize = 2048;
+
+/// The bindings a walk has crossed.
+#[derive(Default)]
+struct Seen {
+    /// Those on the way to where it is now (a cycle guard).
+    path: Vec<BindingId>,
+    /// How many in total, on every path.
+    crossed: usize,
+}
 
 /// How far names are followed.
 #[derive(Debug, Clone, Copy)]
@@ -306,7 +320,7 @@ impl<'a> SemanticModel<'a> {
     where
         'a: 'e,
     {
-        self.chain_from(e, walk, through, &mut Vec::new())
+        self.chain_from(e, walk, through, &mut Seen::default())
     }
 
     fn chain_from<'e>(
@@ -314,7 +328,7 @@ impl<'a> SemanticModel<'a> {
         mut e: &'e Expr,
         walk: Walk,
         through: &mut impl FnMut(&'e Expr) -> Option<&'e Expr>,
-        seen: &mut Vec<BindingId>,
+        seen: &mut Seen,
     ) -> Tree<'e>
     where
         'a: 'e,
@@ -347,7 +361,7 @@ impl<'a> SemanticModel<'a> {
         n: &'e ExprName,
         walk: Walk,
         through: &mut impl FnMut(&'e Expr) -> Option<&'e Expr>,
-        seen: &mut Vec<BindingId>,
+        seen: &mut Seen,
     ) -> End<'e>
     where
         'a: 'e,
@@ -369,7 +383,9 @@ impl<'a> SemanticModel<'a> {
                 .iter()
                 .map(|&b| {
                     let v = self.binding(b).value.filter(|v| v.range() != e.range());
-                    let ok = !seen.contains(&b) && seen.len() < MAX_BINDINGS;
+                    let ok = !seen.path.contains(&b)
+                        && seen.path.len() < MAX_BINDINGS
+                        && seen.crossed < MAX_CROSSED;
                     (b, v.filter(|_| ok))
                 })
                 .collect(),
@@ -387,7 +403,7 @@ impl<'a> SemanticModel<'a> {
         values: Vec<(BindingId, Option<&'e Expr>)>,
         walk: Walk,
         through: &mut impl FnMut(&'e Expr) -> Option<&'e Expr>,
-        seen: &mut Vec<BindingId>,
+        seen: &mut Seen,
     ) -> End<'e>
     where
         'a: 'e,
@@ -398,9 +414,10 @@ impl<'a> SemanticModel<'a> {
         let mut out = Vec::with_capacity(values.len());
         for (b, v) in values {
             let Some(v) = v else { continue };
-            seen.push(b);
+            seen.path.push(b);
+            seen.crossed += 1;
             out.push((b, self.chain_from(v, walk, through, seen)));
-            seen.pop();
+            seen.path.pop();
         }
         End::Names(n, out)
     }
@@ -524,6 +541,21 @@ mod tests {
         for (src, walk, want) in cases.iter().chain(more) {
             assert_eq!(paths(src, *walk), *want, "{src}");
         }
+    }
+
+    /// A builder configured under many `if`s: the walk ends instead of following every
+    /// combination.
+    #[test]
+    fn many_ifs() {
+        let ifs: String = (0..40)
+            .map(|i| format!("if q:\n    x = x.b({i})\n"))
+            .collect();
+        let bindings = Walk {
+            budget: Budget::Bindings,
+            ..Walk::DEFAULT
+        };
+        let src = format!("x = A()\n{ifs}x.c()");
+        assert_eq!(paths(&src, bindings), ["c>?"]);
     }
 
     /// `outermost`: is the call written as `target` the outermost `p(..)` call of its

@@ -10,7 +10,7 @@
 //! **Timeline.** Every write of the file, in source order, resolved ONCE ([`Entry`]):
 //! its settings-catalogue row and meaning (every spelling of a setting is one
 //! meaning), whether it takes effect (a launch-time setting written on a session that
-//! already runs does nothing; the "session already running" evidence lives here too),
+//! already runs does nothing: [`super::session_state`]),
 //! its value read once by the row's kind (`spark_settings::Kind`), which setting it
 //! writes ([`SettingId`]: the catalogue meaning, else the folded key), whether Spark
 //! accepts it ([`Entry::accepted`]: the kind parse crossed with how the key is
@@ -25,12 +25,13 @@ use std::cell::OnceCell;
 
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr};
-use ruff_text_size::{Ranged, TextRange, TextSize};
+use ruff_text_size::{Ranged, TextRange};
 use sparklint_semantic::chain::{Budget, Unknown, Walk};
 use sparklint_semantic::{Hops, Ty, call_arg};
 use sparklint_source::spark_settings::{self as catalogue, Known, Meaning, Owner, Value};
 
 use super::helpers::*;
+use super::session_state::{Launch, SessionState, read_at_jvm_start};
 use crate::checker::Checker;
 
 // ------------------------------------------------------------------ timeline
@@ -85,6 +86,10 @@ pub(crate) struct Entry {
     /// whose session is already up — does nothing. CFG003 reports exactly the writes
     /// with `effect == false`; config-value verdicts only see the others.
     pub effect: bool,
+    /// Why a builder / `SparkConf` write takes no effect: the earlier session was
+    /// stopped, but the driver JVM that reads this key when it starts still runs
+    /// (`spark.driver.memory`, `spark.jars.packages`).
+    pub after_stop: bool,
     /// The written value read as the catalogue row's kind (`Kind::parse`, once per
     /// write); `None` for an unset, a value that is not constant, a key the catalogue
     /// does not know, or a value that does not parse as its kind (no verdict judges it).
@@ -233,12 +238,12 @@ fn other_object(a: Option<TextRange>, b: Option<TextRange>) -> bool {
 /// - a quoted SQL `SET` value that the key's kind does not take (Spark keeps the
 ///   quotes in the value, so it fails every kind but free text, which takes it quotes
 ///   and all; any quoted value of a key the catalogue does not know);
-/// - a value written on the running session (`spark.conf.set`, SQL `SET`) that a
-///   registered `spark.sql.*` key's kind does not parse (`Known::spark_refuses`: those
-///   parsers mirror Spark's converters).
+/// - a value the key's kind does not parse and no platform takes (`Known::unreadable`),
+///   however it is written and whoever owns the key (Databricks and launch-time keys,
+///   builder / `SparkConf` writes included): it fails when it is read, so it never
+///   undoes an earlier write.
 ///
-/// Other values that do not parse (Databricks keys, builder / `SparkConf` writes,
-/// unknown keys) still count as a write: they set nothing a verdict reads.
+/// A key the catalogue does not know has no parser: its writes still count.
 fn read_value(w: &Write, known: Option<Known>) -> (Option<Value>, bool) {
     let Some(text) = w.value.as_deref() else {
         return (None, true);
@@ -248,7 +253,7 @@ fn read_value(w: &Write, known: Option<Known>) -> (Option<Value>, bool) {
         return (value, true);
     }
     let quoted_sql = w.via == Via::Sql && text.starts_with(['\'', '"']);
-    let refused = w.via.is_runtime() && known.is_some_and(|k| k.spark_refuses(text));
+    let refused = known.is_some_and(|k| k.unreadable(text));
     (None, !(quoted_sql || refused))
 }
 
@@ -282,16 +287,18 @@ pub(crate) fn timeline<'c>(ch: &'c Checker) -> &'c Timeline {
         }
         let mut writes = v.writes;
         writes.sort_by_key(|w| w.at.start());
-        let evidence = OnceCell::new();
+        let session = OnceCell::new();
         let entries = writes
             .into_iter()
             .map(|write| {
                 let known = catalogue::lookup(&write.key);
                 let (value, accepted) = read_value(&write, known);
+                let (effect, after_stop) = takes_effect(ch, &session, &write);
                 Entry {
                     setting: SettingId::of(&write, known),
                     known,
-                    effect: takes_effect(ch, &evidence, &write),
+                    effect,
+                    after_stop,
                     value,
                     accepted,
                     write,
@@ -302,113 +309,25 @@ pub(crate) fn timeline<'c>(ch: &'c Checker) -> &'c Timeline {
     })
 }
 
-/// See [`Entry::effect`].
-fn takes_effect(ch: &Checker, evidence: &OnceCell<SessionEvidence>, w: &Write) -> bool {
+/// See [`Entry::effect`] and [`Entry::after_stop`].
+fn takes_effect(ch: &Checker, session: &OnceCell<SessionState>, w: &Write) -> (bool, bool) {
     if !catalogue::launch_time(&w.key) {
-        return true;
+        return (true, false);
     }
     if w.via.is_runtime() {
-        return false;
+        return (false, false);
     }
-    !(ch.is_notebook() && session_already_running(ch, evidence, w.at))
-}
-
-// ------------------------------------------------------------------ session evidence
-
-/// What a notebook file says about its Spark session already running.
-#[derive(Debug, Clone, Copy, Default)]
-struct SessionEvidence {
-    /// `spark` / `sc` / `sqlContext` / `dbutils` / `displayHTML` used without the file
-    /// ever defining them: the platform provides them, with a live session.
-    implicit_session: bool,
-    /// First use of the undefined `display` global. IPython has a builtin `display`
-    /// too, so it only counts before the session is built AND with
-    /// [`Self::databricks_paths`].
-    first_display: Option<TextSize>,
-    /// A string literal naming a Databricks-only storage location (`dbfs:/`, `/dbfs/`,
-    /// `/Volumes/`, `/Workspace/`): the notebook was written for Databricks.
-    databricks_paths: bool,
-    /// End of the first `….getOrCreate()` call.
-    first_get_or_create: Option<TextSize>,
-}
-
-fn session_evidence(ch: &Checker) -> SessionEvidence {
-    struct V<'c, 'a> {
-        ch: &'c Checker<'a>,
-        ev: SessionEvidence,
+    if !ch.is_notebook() {
+        return (true, false);
     }
-    impl<'b> Visitor<'b> for V<'_, '_> {
-        fn visit_expr(&mut self, e: &'b Expr) {
-            match e {
-                // A load of a name no binding reaches (assignment targets have no use site).
-                Expr::Name(n)
-                    if self
-                        .ch
-                        .model
-                        .use_site(n)
-                        .is_some_and(|u| u.reaching.is_empty()) =>
-                {
-                    match sparklint_semantic::notebook_global(n.id.as_str()) {
-                        Some(g) if g.platform_only => self.ev.implicit_session = true,
-                        Some(_) => {
-                            self.ev.first_display.get_or_insert(n.start());
-                        }
-                        None => {}
-                    }
-                }
-                Expr::StringLiteral(s) if is_databricks_path(s.value.to_str()) => {
-                    self.ev.databricks_paths = true;
-                }
-                Expr::Call(c) => {
-                    if let Expr::Attribute(a) = &*c.func
-                        && a.attr.as_str() == "getOrCreate"
-                    {
-                        let end = self
-                            .ev
-                            .first_get_or_create
-                            .map_or(c.end(), |p| p.min(c.end()));
-                        self.ev.first_get_or_create = Some(end);
-                    }
-                }
-                _ => {}
-            }
-            visitor::walk_expr(self, e);
-        }
+    let session = session.get_or_init(|| SessionState::read(ch));
+    match session.at(ch, w.at.start()) {
+        Launch::Fresh => (true, false),
+        Launch::Running => (false, false),
+        Launch::Context => (w.key.to_ascii_lowercase().starts_with("spark.sql."), false),
+        Launch::Stopped if read_at_jvm_start(&w.key) => (false, true),
+        Launch::Stopped => (true, false),
     }
-    let mut v = V {
-        ch,
-        ev: SessionEvidence::default(),
-    };
-    v.visit_body(&ch.module.body);
-    v.ev
-}
-
-/// Storage paths that only exist on Databricks compute.
-fn is_databricks_path(s: &str) -> bool {
-    const PREFIXES: &[&str] = &["dbfs:/", "/dbfs/", "/Volumes/", "/Workspace/"];
-    let s = s.trim_start();
-    PREFIXES.iter().any(|p| s.starts_with(p))
-}
-
-/// Whether the session already runs when the builder / `SparkConf` code at `at`
-/// executes, so a static setting made there is ignored. True in a Databricks notebook
-/// (and when the user forces notebook mode on a module); in any other notebook (plain
-/// Jupyter, where `SparkSession.builder` normally *creates* the session) only with
-/// evidence in the file: the platform globals used without a definition, an
-/// earlier `getOrCreate()`, or an earlier `display(..)` in a notebook that also names
-/// Databricks storage paths (IPython's own `display` alone proves nothing).
-fn session_already_running(
-    ch: &Checker,
-    evidence: &OnceCell<SessionEvidence>,
-    at: TextRange,
-) -> bool {
-    if ch.source.is_databricks() || !ch.source.is_notebook() {
-        return true;
-    }
-    let ev = evidence.get_or_init(|| session_evidence(ch));
-    ev.implicit_session
-        || (ev.databricks_paths && ev.first_display.is_some_and(|d| d < at.start()))
-        || ev.first_get_or_create.is_some_and(|g| g <= at.start())
 }
 
 // ------------------------------------------------------------------ matcher
@@ -970,13 +889,12 @@ mod tests {
                     ),
                     // A key the catalogue does not know: nothing reads its value.
                     ("spark.some.unknown", false, None),
-                    // Databricks-only key: its parser is not checked against Databricks,
-                    // so the write still counts.
-                    ("spark.databricks.io.cache.enabled", false, None),
+                    // Not a boolean on a Databricks key either: never written.
+                    ("spark.databricks.io.cache.enabled", true, None),
                     // A value Databricks takes beyond Spark's converter.
                     ("spark.sql.shuffle.partitions", false, None),
-                    // Builder writes are not judged by the parse.
-                    ("spark.sql.adaptive.enabled", false, None),
+                    // A builder write fails when the session reads it.
+                    ("spark.sql.adaptive.enabled", true, None),
                 ]
             );
             let end = TextRange::empty(TextSize::of(src.as_str()));
@@ -1063,9 +981,9 @@ mod tests {
                 Later::Kept,
             ),
             (
-                "a Databricks-only key's unparsed value still counts",
+                "a Databricks key's unreadable value sets nothing back",
                 "spark.conf.set('spark.databricks.io.cache.enabled', '1')\nspark.conf.set('spark.databricks.io.cache.enabled', 'nope')\n".into(),
-                Later::SetBack,
+                Later::Kept,
             ),
             (
                 "a platform value Spark does not know still counts",

@@ -1,11 +1,19 @@
 //! "Which function does this UDF wrap?" for every UDF rule.
 //!
-//! [`udf_target`] answers it for a call: `F.udf(fn_or_lambda, ...)` / bare `udf(...)`,
-//! `pandas_udf(fn, ...)` and `spark.udf.register("name", fn, ...)`, with the function
-//! positionally or as `f=`. [`decorated_udf`] answers it for a def decorated with the
-//! factory (`@udf`, `@F.udf("long")`, `@pandas_udf(...)`). [`wrapped_fns`] is the shared
-//! name resolution behind both, also used for other function-taking calls
-//! (`df.foreach(fn)`, `rdd.map(fn)`, `mapInPandas(fn)`).
+//! [`udf_target`] answers it for a call, however the UDF is made:
+//!
+//! - `F.udf(fn_or_lambda, ...)` / bare `udf(...)`, `pandas_udf(fn, ...)`,
+//!   `arrow_udf(fn, ...)`, with the function positionally or as `f=`;
+//! - in two steps, `udf("string")(fn)`, or through a factory held in a name
+//!   (`string_udf = F.udf(returnType="string")`, then `string_udf(fn)`);
+//! - `spark.udf.register("name", fn, ...)`.
+//!
+//! [`decorated_udf`] answers it for a def decorated with a factory (`@udf`,
+//! `@F.udf("long")`, `@pandas_udf(...)`, `@string_udf`). Whether a factory call is given
+//! its function is the callback table's answer
+//! ([`sparklint_semantic::callback::FactoryFn`]). [`wrapped_fns`] is the shared name
+//! resolution, also used for other function-taking calls (`df.foreach(fn)`,
+//! `rdd.map(fn)`, `mapInPandas(fn)`).
 //!
 //! For a pandas UDF it also answers how Spark evaluates it ([`UdfTarget::pandas_kind`]:
 //! scalar, scalar iterator, grouped aggregate, grouped map), from the call or decorator
@@ -19,8 +27,8 @@
 
 use ruff_python_ast::{self as ast, Expr};
 use sparklint_semantic::annotation::Annotation;
-use sparklint_semantic::callback::{self, Makes};
-use sparklint_semantic::{BindingId, Hops, call_arg};
+use sparklint_semantic::callback::{self, FactoryFn, Makes};
+use sparklint_semantic::{BindingId, BindingKind, Hops, call_arg};
 
 use crate::checker::Checker;
 
@@ -34,11 +42,11 @@ pub(crate) enum UdfFn<'a, 't> {
 /// How the UDF is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shape {
-    /// `F.udf(f, ...)`, `udf(lambda ...)`, `pandas_udf(f, ...)`.
+    /// `F.udf(f, ...)`, `udf(lambda ...)`, `pandas_udf(f, ...)`, `udf("int")(f)`.
     Factory,
     /// `spark.udf.register("name", f, ...)`.
     Register,
-    /// `@udf` / `@udf(...)` / `@pandas_udf(...)` on a def.
+    /// `@udf` / `@udf(...)` / `@pandas_udf(...)` / `@string_udf` on a def.
     Decorator,
 }
 
@@ -50,6 +58,19 @@ pub(crate) enum Factory {
     Udf,
     /// `pyspark.sql.functions.pandas_udf`.
     PandasUdf,
+    /// `pyspark.sql.functions.arrow_udf`.
+    ArrowUdf,
+}
+
+impl Factory {
+    fn of(makes: Makes) -> Option<Factory> {
+        match makes {
+            Makes::Udf => Some(Factory::Udf),
+            Makes::PandasUdf => Some(Factory::PandasUdf),
+            Makes::ArrowUdf => Some(Factory::ArrowUdf),
+            Makes::Call => None,
+        }
+    }
 }
 
 /// One function the argument may be.
@@ -81,15 +102,17 @@ pub(crate) struct UdfTarget<'a, 't> {
     pub shape: Shape,
     pub factory: Factory,
     /// The function argument (`None` for a decorator, or a factory call without one:
-    /// `udf("int")` is a return type, see the rule).
+    /// `udf("int")` holds a return type there).
     pub arg: Option<&'t Expr>,
     /// The function argument was passed by keyword (`f=`).
     pub keyword: bool,
     pub resolved: Resolved<'a, 't>,
     /// The decorator (shape [`Shape::Decorator`]).
     pub decorator: Option<&'a ast::Decorator>,
-    /// The factory / register call, or the decorator's call (`@pandas_udf(..)`).
-    pub call: Option<&'t ast::ExprCall>,
+    /// The calls that give the UDF's settings (return type, function type): the factory
+    /// / register call, the decorator's call (`@pandas_udf(..)`; none for a bare
+    /// `@udf`), or the factory call on each path of `udf("int")(f)` / `int_udf(f)`.
+    pub calls: Vec<&'t ast::ExprCall>,
 }
 
 /// The name a message shows: a def's name, a name-bound lambda's name, else `<lambda>`.
@@ -115,108 +138,179 @@ pub(crate) fn is_udf_factory(ch: &Checker, func: &Expr) -> bool {
             && ch.model.use_site(n).is_some_and(|u| u.reaching.is_empty()))
 }
 
-/// `pyspark.sql.functions.pandas_udf` (the callback row that makes a pandas UDF).
-pub(crate) fn is_pandas_udf(ch: &Checker, e: &Expr) -> bool {
-    ch.model
-        .qualified_name(e)
-        .and_then(|q| callback::function(&q))
-        .is_some_and(|r| r.makes == Makes::PandasUdf)
+/// The factory `func` is, when it is one of the UDF-making functions.
+fn factory_named(ch: &Checker, func: &Expr) -> Option<Factory> {
+    if is_udf_factory(ch, func) {
+        return Some(Factory::Udf);
+    }
+    if !matches!(func, Expr::Name(_) | Expr::Attribute(_)) {
+        return None;
+    }
+    let row = callback::function(&ch.model.qualified_name(func)?)?;
+    Factory::of(row.makes)
+}
+
+/// The factory calls `e` may be, `udf("string")` or a name holding one on every path,
+/// all of one kind of UDF. `None` when some path is anything else.
+fn held_factory<'a: 't, 't>(
+    ch: &Checker<'a>,
+    e: &'t Expr,
+    hops: Hops,
+) -> Option<(Factory, Vec<&'t ast::ExprCall>)> {
+    if let Expr::Call(c) = e {
+        let factory = factory_named(ch, &c.func)?;
+        return matches!(ch.model.factory_fn(c), FactoryFn::Missing(_)).then(|| (factory, vec![c]));
+    }
+    let (reached, rest) = ch.model.hop(e, hops)?;
+    let mut out: Option<(Factory, Vec<&'t ast::ExprCall>)> = None;
+    for r in reached {
+        let (factory, calls) = held_factory(ch, r.value?, rest)?;
+        match &mut out {
+            None => out = Some((factory, calls)),
+            Some((f, all)) if *f == factory => all.extend(calls),
+            Some(_) => return None,
+        }
+    }
+    out
 }
 
 /// The functions `arg` may be: an inline lambda, or a name followed through every reaching
 /// binding to a lambda value or a same-file def.
 pub(crate) fn wrapped_fns<'a: 't, 't>(ch: &Checker<'a>, arg: &'t Expr) -> Resolved<'a, 't> {
-    match arg {
-        Expr::Lambda(l) => Resolved {
-            fns: vec![Wrapped {
-                func: UdfFn::Lambda(l),
-                binding: None,
-            }],
-            bindings: 0,
-        },
-        Expr::Name(n) => {
-            let reaching = ch.model.reaching(n);
-            let fns = reaching
-                .iter()
-                .filter_map(|&id| {
-                    let b = ch.model.binding(id);
-                    let func = if let Some(Expr::Lambda(l)) = b.value {
-                        UdfFn::Lambda(l)
-                    } else {
-                        UdfFn::Def(ch.fn_defs.get(&b.range.start()).copied()?)
-                    };
-                    Some(Wrapped {
-                        func,
-                        binding: Some(id),
-                    })
-                })
-                .collect();
-            Resolved {
-                fns,
-                bindings: reaching.len(),
-            }
-        }
-        _ => Resolved::default(),
-    }
+    functions(ch, arg, Hops::ONE)
 }
 
-/// `F.udf(f)`, `udf(f=lambda ..)`, `pandas_udf(f, ...)`, `spark.udf.register("n", f)` /
-/// `register("n", f=..)`: what the call wraps. `None` when `expr` is no such call.
+/// [`wrapped_fns`] through up to `hops` names in a row (`alias = fn`, then `alias`): a
+/// binding that holds a name stands for the bindings of that name.
+fn functions<'a: 't, 't>(ch: &Checker<'a>, arg: &'t Expr, hops: Hops) -> Resolved<'a, 't> {
+    let mut out = Resolved::default();
+    match arg {
+        Expr::Lambda(l) => out.fns.push(Wrapped {
+            func: UdfFn::Lambda(l),
+            binding: None,
+        }),
+        Expr::Name(n) => {
+            let Some((reached, rest)) = ch.model.hop(arg, hops) else {
+                out.bindings = ch.model.reaching(n).len();
+                return out;
+            };
+            for r in reached {
+                let b = ch.model.binding(r.binding);
+                // `alias = fn` is a binding of kind `FunctionDef` too: its value is the
+                // name it stands for.
+                let held = match b.kind {
+                    BindingKind::FunctionDef => b.value,
+                    _ => r.value,
+                };
+                let func = match b.value {
+                    Some(Expr::Lambda(l)) => Some(UdfFn::Lambda(l)),
+                    _ => ch.fn_defs.get(&b.range.start()).copied().map(UdfFn::Def),
+                };
+                if let Some(func) = func {
+                    out.bindings += 1;
+                    out.fns.push(Wrapped {
+                        func,
+                        binding: Some(r.binding),
+                    });
+                } else if let Some(v @ Expr::Name(_)) = held {
+                    let inner = functions(ch, v, rest);
+                    out.bindings += inner.bindings.max(1);
+                    out.fns.extend(inner.fns);
+                } else {
+                    out.bindings += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// `F.udf(f)`, `udf(f=lambda ..)`, `pandas_udf(f, ...)`, `udf("int")(f)`,
+/// `string_udf(f)`, `spark.udf.register("n", f)` / `register("n", f=..)`: what the call
+/// wraps. `None` when `expr` is no such call.
 pub(crate) fn udf_target<'a: 't, 't>(
     ch: &Checker<'a>,
     expr: &'t Expr,
 ) -> Option<UdfTarget<'a, 't>> {
     let Expr::Call(c) = expr else { return None };
-    // The factory / register rows of the callback table say which argument is the
-    // function; an unbound `udf` under heuristics takes the `udf` row.
-    let row = if is_udf_factory(ch, &c.func) {
-        callback::function("pyspark.sql.functions.udf")?
+    let (shape, factory, arg, calls) = if let Some(factory) = factory_named(ch, &c.func) {
+        let arg = match ch.model.factory_fn(c) {
+            FactoryFn::Given(f) => Some(f),
+            FactoryFn::Missing(_) | FactoryFn::Unknown => None,
+        };
+        (Shape::Factory, factory, arg, vec![c])
+    } else if let Some(site) = ch.model.callback(expr) {
+        // `register`: the only method row that makes a UDF.
+        (
+            Shape::Register,
+            Factory::of(site.row.makes)?,
+            site.func,
+            vec![c],
+        )
     } else {
-        ch.model.callback(expr)?.row
+        let (factory, calls) = held_factory(ch, &c.func, Hops::DEFAULT)?;
+        (Shape::Factory, factory, call_arg(c, 0, "f"), calls)
     };
-    let factory = match row.makes {
-        Makes::Udf => Factory::Udf,
-        Makes::PandasUdf => Factory::PandasUdf,
-        Makes::Call => return None,
-    };
-    let shape = match row.at {
-        callback::At::Method(..) => Shape::Register,
-        _ => Shape::Factory,
-    };
-    let (index, kw) = row.slot;
-    let arg = call_arg(c, index, kw);
     let keyword = arg.is_some_and(|a| {
         c.arguments
             .keywords
             .iter()
             .any(|k| std::ptr::eq(&k.value, a))
     });
+    let hops = match shape {
+        Shape::Register => Hops::ONE,
+        _ => Hops::DEFAULT,
+    };
     Some(UdfTarget {
         shape,
         factory,
         arg,
         keyword,
-        resolved: arg.map(|a| wrapped_fns(ch, a)).unwrap_or_default(),
+        resolved: arg.map(|a| functions(ch, a, hops)).unwrap_or_default(),
         decorator: None,
-        call: Some(c),
+        calls,
     })
 }
 
-/// The first `factory` decorator on `f` (`@udf`, `@F.udf("long")`, `@pandas_udf(..)`).
+impl UdfTarget<'_, '_> {
+    /// Whether the factory call / decorator (not `register`) gives a return type:
+    /// positionally, as `returnType=`, or possibly through `*args` / `**opts` (on any
+    /// path of a held factory).
+    pub(crate) fn return_type_given(&self, ch: &Checker) -> bool {
+        self.calls.iter().any(|c| {
+            let keywords = &c.arguments.keywords;
+            c.arguments.args.len() >= 2
+                || keywords
+                    .iter()
+                    .any(|k| k.arg.as_ref().is_none_or(|a| a.as_str() == "returnType"))
+                || match ch.model.factory_fn(c) {
+                    FactoryFn::Missing(ty) => ty.is_some(),
+                    // What a decorator is given is no function.
+                    FactoryFn::Given(_) => self.shape == Shape::Decorator,
+                    FactoryFn::Unknown => true,
+                }
+        })
+    }
+}
+
+/// The first `factory` decorator on `f` (`@udf`, `@F.udf("long")`, `@pandas_udf(..)`, or
+/// a name holding a factory, `@string_udf`).
 pub(crate) fn decorated_udf<'a>(
     ch: &Checker<'a>,
     f: &'a ast::StmtFunctionDef,
     factory: Factory,
 ) -> Option<UdfTarget<'a, 'a>> {
-    let dec = f.decorator_list.iter().find(|d| {
-        let callee = match &d.expression {
-            Expr::Call(c) => &*c.func,
-            other => other,
+    let (dec, calls) = f.decorator_list.iter().find_map(|d| {
+        let (callee, call) = match &d.expression {
+            Expr::Call(c) => (&*c.func, Some(c)),
+            other => (other, None),
         };
-        match factory {
-            Factory::Udf => is_udf_factory(ch, callee),
-            Factory::PandasUdf => is_pandas_udf(ch, callee),
-        }
+        let (made, calls) = match factory_named(ch, callee) {
+            Some(made) => (made, call.into_iter().collect()),
+            None => held_factory(ch, &d.expression, Hops::DEFAULT)?,
+        };
+        (made == factory).then_some((d, calls))
     })?;
     Some(UdfTarget {
         shape: Shape::Decorator,
@@ -231,10 +325,7 @@ pub(crate) fn decorated_udf<'a>(
             bindings: 0,
         },
         decorator: Some(dec),
-        call: match &dec.expression {
-            Expr::Call(c) => Some(c),
-            _ => None,
-        },
+        calls,
     })
 }
 
@@ -262,7 +353,7 @@ impl PandasKind {
     }
 }
 
-/// The function-type spellings: `PandasUDFType.<name>`, pyspark's
+/// The function-type spellings: `PandasUDFType.<name>` / `ArrowUDFType.<name>`, pyspark's
 /// `PythonEvalType.<name>`, or the number.
 const FUNCTION_TYPES: &[(&str, i128, PandasKind)] = &[
     ("SCALAR", 200, PandasKind::Scalar),
@@ -273,6 +364,9 @@ const FUNCTION_TYPES: &[(&str, i128, PandasKind)] = &[
     ("SQL_GROUPED_AGG_PANDAS_UDF", 202, PandasKind::GroupedAgg),
     ("SCALAR_ITER", 204, PandasKind::ScalarIter),
     ("SQL_SCALAR_PANDAS_ITER_UDF", 204, PandasKind::ScalarIter),
+    ("SQL_SCALAR_ARROW_UDF", 250, PandasKind::Scalar),
+    ("SQL_SCALAR_ARROW_ITER_UDF", 251, PandasKind::ScalarIter),
+    ("SQL_GROUPED_AGG_ARROW_UDF", 252, PandasKind::GroupedAgg),
 ];
 
 /// The kind a function-type value names (through names bound to it), if it names one.
@@ -325,8 +419,8 @@ fn hinted_kind(ch: &Checker, f: &ast::StmtFunctionDef) -> PandasKind {
     }
 }
 
-/// A return annotation naming one value, not a batch: `int` / `float` / `bool` / `str` or
-/// a numpy scalar (every union member).
+/// A return annotation naming one value, not a batch: `int` / `float` / `bool` / `str`, a
+/// numpy or a pyarrow scalar (every union member).
 fn scalar_return(a: &Annotation) -> bool {
     let m = a.members();
     !m.types.is_empty()
@@ -334,19 +428,26 @@ fn scalar_return(a: &Annotation) -> bool {
             matches!(t, Annotation::Name(n) if n.q.as_deref().is_some_and(|q| {
                 matches!(q, "builtins.int" | "builtins.float" | "builtins.bool" | "builtins.str")
                     || (q.starts_with("numpy.") && q != "numpy.ndarray")
+                    || q == "pyarrow.Scalar"
             }))
         })
 }
 
 impl UdfTarget<'_, '_> {
-    /// How Spark evaluates this pandas UDF when it wraps `func`: the function type the
-    /// call / decorator gives (positional or `functionType=`), else `func`'s type hints,
-    /// else scalar. `None` when the factory is not `pandas_udf`.
+    /// How Spark evaluates this pandas / Arrow UDF when it wraps `func`: the function type
+    /// the factory call / decorator gives (positional or `functionType=`; unknown when the
+    /// paths of a held factory differ), else `func`'s type hints, else scalar. `None` for
+    /// a plain `udf`.
     pub(crate) fn pandas_kind(&self, ch: &Checker, func: Option<UdfFn>) -> Option<PandasKind> {
-        if self.factory != Factory::PandasUdf {
+        if self.factory == Factory::Udf {
             return None;
         }
-        let given = self.call.and_then(|c| given_function_type(ch, c));
+        let mut types = self.calls.iter().map(|c| given_function_type(ch, c));
+        let given = match types.next() {
+            Some(first) if types.all(|t| t == first) => first,
+            Some(_) => Some(PandasKind::Unknown),
+            None => None,
+        };
         Some(given.unwrap_or_else(|| match func {
             Some(UdfFn::Def(f)) => hinted_kind(ch, f),
             _ => PandasKind::Scalar,
@@ -497,6 +598,99 @@ mod tests {
                 "udf('int')",
                 Some((Shape::Factory, Udf, false, 0, vec![])),
             ),
+            // two steps, positionally and as f=
+            (
+                "def g(x):\n    return x\nu = F.udf(returnType='int')(g)\n",
+                "F.udf(returnType='int')(g)",
+                Some((Shape::Factory, Udf, false, 1, fns(&[("g", false)]))),
+            ),
+            (
+                "u = udf('int')(f=lambda x: x)\n",
+                "udf('int')(f=lambda x: x)",
+                Some((Shape::Factory, Udf, true, 0, fns(&[("<lambda>", true)]))),
+            ),
+            (
+                "def g(s):\n    return s\nu = pandas_udf('long')(g)\n",
+                "pandas_udf('long')(g)",
+                Some((Shape::Factory, PandasUdf, false, 1, fns(&[("g", false)]))),
+            ),
+            (
+                "def g(s):\n    return s\nu = F.arrow_udf('long')(g)\n",
+                "F.arrow_udf('long')(g)",
+                Some((
+                    Shape::Factory,
+                    Factory::ArrowUdf,
+                    false,
+                    1,
+                    fns(&[("g", false)]),
+                )),
+            ),
+            // a factory held in a name, through a second name, on both branches
+            (
+                "mk = udf('int')\nmk2 = mk\nu = mk2(lambda x: x)\n",
+                "mk2(lambda x: x)",
+                Some((Shape::Factory, Udf, false, 0, fns(&[("<lambda>", true)]))),
+            ),
+            (
+                "if c:\n    mk = udf('int')\nelse:\n    mk = udf('long')\nu = mk(lambda x: x)\n",
+                "mk(lambda x: x)",
+                Some((Shape::Factory, Udf, false, 0, fns(&[("<lambda>", true)]))),
+            ),
+            // a branch that is no factory, or one of another kind: unknown
+            (
+                "if c:\n    mk = udf('int')\nelse:\n    mk = make()\nu = mk(lambda x: x)\n",
+                "mk(lambda x: x)",
+                None,
+            ),
+            (
+                "if c:\n    mk = udf('int')\nelse:\n    mk = pandas_udf('int')\nu = mk(lambda x: x)\n",
+                "mk(lambda x: x)",
+                None,
+            ),
+            // a UDF called on a column makes nothing
+            (
+                "u = udf('int')(lambda x: x)\nv = u(F.col('a'))\n",
+                "u(F.col('a'))",
+                None,
+            ),
+            (
+                "u = udf(lambda x: x)\nv = u(F.col('a'))\n",
+                "u(F.col('a'))",
+                None,
+            ),
+            // the function through further names, every path
+            (
+                "def g(x):\n    return x\nh = g\nk = h\nu = F.udf(k)\n",
+                "F.udf(k)",
+                Some((Shape::Factory, Udf, false, 1, fns(&[("g", false)]))),
+            ),
+            (
+                "def g(x):\n    return x\ndef h(x):\n    return 1\nif c:\n    k = g\nelse:\n    k = h\nu = F.udf(k)\n",
+                "F.udf(k)",
+                Some((
+                    Shape::Factory,
+                    Udf,
+                    false,
+                    2,
+                    fns(&[("g", false), ("h", false)]),
+                )),
+            ),
+            (
+                "def g(x):\n    return x\nif c:\n    k = g\nelse:\n    k = make()\nu = F.udf(k)\n",
+                "F.udf(k)",
+                Some((Shape::Factory, Udf, false, 2, fns(&[("g", false)]))),
+            ),
+            (
+                "from m import g\nk = g\nu = F.udf(k)\n",
+                "F.udf(k)",
+                Some((Shape::Factory, Udf, false, 1, vec![])),
+            ),
+            // register reads the name itself only
+            (
+                "def g(x):\n    return x\nk = g\nspark.udf.register('g', k)\n",
+                "spark.udf.register('g', k)",
+                Some((Register, Udf, false, 1, vec![])),
+            ),
             // starred before the function: unknown
             (
                 "u = F.udf(*args)\n",
@@ -538,7 +732,9 @@ mod tests {
     #[test]
     fn decorator_table() {
         let src = format!(
-            "{PRELUDE}@udf\ndef a(x):\n    return x\n@F.udf('long')\ndef b(x):\n    return x\n@pandas_udf('long')\ndef c(s):\n    return s\ndef d(x):\n    return x\n"
+            "{PRELUDE}@udf\ndef a(x):\n    return x\n@F.udf('long')\ndef b(x):\n    return x\n@pandas_udf('long')\ndef c(s):\n    return s\ndef d(x):\n    return x\n\
+             mk = udf('int')\npk = pandas_udf('int')\n@mk\ndef e(x):\n    return x\n\
+             @pk\ndef g(x):\n    return x\n@F.arrow_udf('int')\ndef h(x):\n    return x\n"
         );
         with_checker(&src, &["ALL"], |ch| {
             let defs: Vec<&ast::StmtFunctionDef> = ch
@@ -558,7 +754,15 @@ mod tests {
                 .collect();
             assert_eq!(
                 got,
-                vec![(true, false), (true, false), (false, true), (false, false)]
+                vec![
+                    (true, false),
+                    (true, false),
+                    (false, true),
+                    (false, false),
+                    (true, false),
+                    (false, true),
+                    (false, false),
+                ]
             );
             let t = decorated_udf(ch, defs[1], Factory::Udf).unwrap();
             assert_eq!(t.shape, Shape::Decorator);
@@ -766,6 +970,37 @@ mod tests {
                 "if c:\n    def g(v: pd.Series) -> float:\n        return 1.0\nelse:\n    g = lambda v: v\n",
                 "pandas_udf(g, 'double')",
                 Some(&[GroupedAgg, Scalar]),
+            ),
+            // two steps: the function type is the factory call's, the hints the def's
+            (
+                F,
+                "pandas_udf('double', PandasUDFType.GROUPED_AGG)(g)",
+                Some(&[GroupedAgg]),
+            ),
+            (
+                &format!("{F}mk = pandas_udf('a long', functionType=PandasUDFType.GROUPED_MAP)\n"),
+                "mk(g)",
+                Some(&[GroupedMap]),
+            ),
+            (
+                "def g(v: pd.Series) -> float:\n    return 1.0\n",
+                "pandas_udf('double')(g)",
+                Some(&[GroupedAgg]),
+            ),
+            (
+                &format!(
+                    "{F}if c:\n    mk = pandas_udf('double', 202)\nelse:\n    mk = pandas_udf('double')\n"
+                ),
+                "mk(g)",
+                Some(&[Unknown]),
+            ),
+            // Arrow UDFs
+            (F, "F.arrow_udf(g, 'double')", Some(&[Scalar])),
+            (F, "F.arrow_udf(g, 'double', 252)", Some(&[GroupedAgg])),
+            (
+                "import pyarrow as pa\ndef g(v: pa.Array) -> pa.Scalar:\n    return v[0]\n",
+                "F.arrow_udf(g, 'double')",
+                Some(&[GroupedAgg]),
             ),
             // not a pandas UDF
             (F, "F.udf(g, 'double')", Some(&[])),

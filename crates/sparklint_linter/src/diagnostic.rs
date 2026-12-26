@@ -117,11 +117,19 @@ pub enum Later {
     /// A launch-time setting written again on the same builder / `SparkConf` before
     /// the session starts: this value is replaced.
     Replaced,
+    /// Nothing undoes it, but the file compares runs or query plans
+    /// ([`crate::rules::experiment`]): part of the comparison.
+    Compared,
 }
 
 impl Later {
     /// Every value, in declaration order.
-    pub const ALL: [Later; 3] = [Later::Kept, Later::SetBack, Later::Replaced];
+    pub const ALL: [Later; 4] = [
+        Later::Kept,
+        Later::SetBack,
+        Later::Replaced,
+        Later::Compared,
+    ];
 
     /// A short stable name (spec/later_notes.json, fixture expectations).
     pub const fn id(self) -> &'static str {
@@ -129,6 +137,7 @@ impl Later {
             Later::Kept => "kept",
             Later::SetBack => "set-back",
             Later::Replaced => "replaced",
+            Later::Compared => "compared",
         }
     }
 
@@ -142,6 +151,9 @@ impl Later {
             Later::Replaced => Some(
                 "(Set again later on the same configuration before the session starts, so this value is replaced.)",
             ),
+            Later::Compared => {
+                Some("(This file compares runs or query plans, so it may be set on purpose.)")
+            }
         }
     }
 }

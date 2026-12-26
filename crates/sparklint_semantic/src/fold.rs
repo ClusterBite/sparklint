@@ -24,6 +24,7 @@ use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::chain::{Budget, Unknown, Walk};
+use crate::fn_body::Func;
 use crate::handle::{self, Kind};
 use crate::loop_character::Repetition;
 use crate::model::SemanticModel;
@@ -453,7 +454,7 @@ impl<'a> SemanticModel<'a> {
     /// The function `df.transform(f)` hands its frame to ([`crate::callback::TRANSFORM`])
     /// as (first parameter, returned expression, from a def): an inline lambda, or a
     /// name whose one reaching binding is an undecorated same-file def whose body is
-    /// one `return` (after an optional docstring).
+    /// one `return` ([`crate::fn_body::FnBody::single`]).
     fn transform_body<'e>(&'e self, e: &'e Expr) -> Option<(&'e str, &'e Expr, bool)>
     where
         'a: 'e,
@@ -478,13 +479,7 @@ impl<'a> SemanticModel<'a> {
                     return None;
                 }
                 let p = f.parameters.iter_non_variadic_params().next()?;
-                let body = match f.body.as_slice() {
-                    [Stmt::Expr(doc), rest @ ..] if doc.value.is_string_literal_expr() => rest,
-                    all => all,
-                };
-                let [Stmt::Return(ast::StmtReturn { value: Some(v), .. })] = body else {
-                    return None;
-                };
+                let v = self.fn_body(Func::Def(f)).single()?;
                 Some((p.parameter.name.as_str(), v, true))
             }
             _ => None,

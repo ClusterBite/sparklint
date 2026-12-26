@@ -39,7 +39,7 @@ use ruff_python_ast::{self as ast, Expr};
 
 use crate::constant::Const;
 use crate::model::SemanticModel;
-use crate::sql::SqlSiteKind;
+use crate::sql::{SqlSiteKind, SqlText};
 use crate::types::{Elem, Ty};
 use crate::values::{Hops, Item};
 
@@ -391,6 +391,44 @@ impl<'e> Cond<'e> {
 }
 
 impl<'a> SemanticModel<'a> {
+    /// The columns the filter condition `arg` (a Column or SQL text) compares for equality
+    /// with a value, in a conjunct of its own (nothing below an OR or a NOT). Type
+    /// inference asks this for each filter, so it looks at the condition only.
+    pub(crate) fn pinned_columns(&self, arg: &Expr) -> Vec<String> {
+        if let Some((text, _)) = self.sql_text(arg) {
+            return SqlText::new(&text).pinned_columns();
+        }
+        let cond = self.condition(arg);
+        cond.conjuncts()
+            .iter()
+            .filter_map(|x| match &x.shape {
+                Shape::Cmp(Cmp {
+                    op: Op::Eq | Op::NullSafeEq,
+                    sides: Sides::Py(l, r),
+                    ..
+                }) => {
+                    let value = |v: &Expr| {
+                        matches!(
+                            self.ty_of(v).ty,
+                            Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Unknown
+                        ) && !self.column_operand(v)
+                    };
+                    let col = |c: &Expr| {
+                        self.column_operand(c)
+                            .then(|| crate::columns::column_name(self, c))
+                            .flatten()
+                    };
+                    match (col(l), col(r)) {
+                        (Some(n), None) if value(r) => Some(n),
+                        (None, Some(n)) if value(l) => Some(n),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The join / filter condition `e` as one tree (see the module docs).
     pub fn condition<'e>(&self, e: &'e Expr) -> Cond<'e>
     where

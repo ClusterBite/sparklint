@@ -19,6 +19,7 @@ use std::hash::{Hash, Hasher};
 
 use ruff_text_size::{TextRange, TextSize};
 
+use crate::aggregates::Makes;
 use crate::types::Ty;
 
 /// One oracle fact.
@@ -71,8 +72,14 @@ pub enum Step {
     Aggregate,
     /// `describe()` / `summary()`: at most 10 rows.
     Describe,
-    /// Row-reducing: filter/where/distinct/dropDuplicates/sample/dropna/intersect/subtract.
+    /// Row-reducing: filter/where/sample/dropna/intersect/subtract.
     Reduce,
+    /// One row per distinct value (or distinct key): `distinct()`, `dropDuplicates(..)`,
+    /// SQL `SELECT DISTINCT`.
+    Distinct,
+    /// One row per group: SQL `GROUP BY`, `rdd.reduceByKey(f)`, `rdd.groupByKey()`
+    /// (a `GroupedData` aggregate sets the same facts where it is typed).
+    Group,
     /// `cache()` / `persist()` / `checkpoint()` / `localCheckpoint()`.
     Cache,
     /// `join` / `crossJoin` / `union*` / `lateralJoin` with the first argument's facts;
@@ -83,6 +90,12 @@ pub enum Step {
         other: Option<Facts>,
         keeps_columns: bool,
     },
+    /// A filter that keeps the row numbered 1 (`WHERE rn = 1` over a `row_number()`): one row
+    /// of the `whole` frame, or one per key. Every row was read to number it.
+    Pick { whole: bool },
+    /// A projection with a generator, after the step for its columns: every row becomes
+    /// this many (`select(F.explode("xs"))`).
+    Explode(Makes),
     /// Another rows-only step: the receiver's columns, in order (`orderBy`,
     /// `repartition`, `coalesce`, `alias`, `hint`, `withWatermark`, `unpersist`).
     Keep,
@@ -166,33 +179,36 @@ pub enum ListItem<'s> {
 pub struct ColumnList {
     id: u64,
     at: Anchor,
+    /// Exactly one column: by position, any two such frames line up.
+    single: bool,
 }
 
 impl ColumnList {
-    /// A literal list of column names, in order (one name without `*` is
-    /// [`Self::one`]).
+    /// A literal list of column names, in order, compared without case as Spark
+    /// resolves them.
     pub fn names<'s>(names: impl IntoIterator<Item = &'s str>) -> Self {
         let names: Vec<&str> = names.into_iter().collect();
-        if let [n] = &*names
-            && !n.contains('*')
-        {
-            return Self::one();
-        }
+        let single = matches!(&*names, [n] if !n.contains('*'));
         let mut h = std::hash::DefaultHasher::new();
         0u8.hash(&mut h);
         for n in names {
-            n.hash(&mut h);
+            n.to_lowercase().hash(&mut h);
         }
         Self {
             id: h.finish(),
             at: None,
+            single,
         }
     }
 
     /// Exactly one column, whatever its name: by position, any two one-column
     /// frames line up.
     pub fn one() -> Self {
-        Self { id: 3, at: None }
+        Self {
+            id: 3,
+            at: None,
+            single: true,
+        }
     }
 
     /// A list of column references as written: string literals and names / attribute
@@ -216,7 +232,11 @@ impl ColumnList {
                 }
             }
         }
-        Self { id: h.finish(), at }
+        Self {
+            id: h.finish(),
+            at,
+            single: false,
+        }
     }
 
     /// The list a name holds, identified by the name and the bindings reaching it.
@@ -228,6 +248,7 @@ impl ColumnList {
         Self {
             id: h.finish(),
             at: latest(bindings),
+            single: false,
         }
     }
 }
@@ -312,7 +333,15 @@ pub struct Derived {
 impl Columns {
     /// Both sides have the same columns in the same order (neither unknown).
     pub fn agrees(self, other: Columns) -> bool {
-        self != Columns::Unknown && self == other
+        match (self, other) {
+            (Columns::Known(a), Columns::Known(b)) => a.single && b.single || a == b,
+            _ => self != Columns::Unknown && self == other,
+        }
+    }
+
+    /// The columns are spelled out in constants: the same list wherever it is read.
+    pub(crate) fn is_fixed(self) -> bool {
+        matches!(self, Columns::Known(l) if l.at.is_none())
     }
 
     /// The identity rests on something inside `r` (a binding there, a frame made
@@ -334,7 +363,7 @@ impl Columns {
     }
 
     /// The columns after a [`Step::Derive`] with this `shape`: unknown when these are.
-    fn derive(self, shape: u64) -> Columns {
+    pub(crate) fn derive(self, shape: u64) -> Columns {
         let Some(at) = self.anchor() else {
             return Columns::Unknown;
         };
@@ -351,7 +380,8 @@ impl Columns {
 /// Origin: `createDataFrame(<literal list>)`, `sc.parallelize(<literal list>)`, small
 /// `range(n)`, `spark.sql(".. LIMIT n")`, `take(n)`/`head(n)`/`first()` results. Merge: the larger bound if bounded on both
 /// paths. Step: `limit` lowers it, aggregates set 1, `describe` 10, join multiplies and
-/// union adds the two bounds.
+/// union adds the two bounds. A filter that pins every key of a grouped aggregate sets 1
+/// where it is typed ([`GroupLookup`]).
 pub struct Bounded;
 impl Fact for Bounded {
     type Value = Option<u64>;
@@ -415,8 +445,297 @@ impl Fact for Reduced {
     }
     fn step(v: bool, s: &Step) -> bool {
         match s {
-            Step::Reduce => true,
+            Step::Reduce | Step::Distinct | Step::Group => true,
             Step::Combine { .. } => false,
+            _ => v,
+        }
+    }
+}
+
+/// What one row of a frame stands for, when a grouping or de-duplication says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PerKey {
+    /// Not known: an input row, usually.
+    #[default]
+    No,
+    /// A distinct value or key (`select("year").distinct()`).
+    Distinct,
+    /// A group (`groupBy("status").count()`).
+    Group,
+}
+
+/// The frame has one row per group or distinct value ([`PerKey`]): usually few, but how
+/// many depends on the data. Origin: a GroupedData aggregate. Merge and join / union:
+/// what both sides are at least. Step: set by a grouping or de-duplicating step, kept by
+/// every other one.
+pub struct RowPerKey;
+impl Fact for RowPerKey {
+    type Value = PerKey;
+    const UNKNOWN: PerKey = PerKey::No;
+    const KEPT_BY: &'static [Conversion] = &[Conversion::Keep, Conversion::Pull];
+    fn merge(a: PerKey, b: PerKey) -> PerKey {
+        a.min(b)
+    }
+    fn step(v: PerKey, s: &Step) -> PerKey {
+        match s {
+            Step::Group => PerKey::Group,
+            Step::Distinct => v.max(PerKey::Distinct),
+            Step::Combine { other, .. } => v.min(other.map_or(PerKey::No, |o| o.per_key)),
+            _ => v,
+        }
+    }
+}
+
+/// A few column names, compared without case (hashes: the fact stays `Copy` and means the
+/// same in every file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct NameSet {
+    len: u8,
+    /// Sorted; zero past `len`.
+    ids: [u32; NameSet::MAX],
+}
+
+impl NameSet {
+    /// The most names a set holds.
+    pub const MAX: usize = 6;
+
+    /// No names.
+    pub const NONE: NameSet = NameSet {
+        len: 0,
+        ids: [0; NameSet::MAX],
+    };
+
+    fn id(name: &str) -> u32 {
+        let mut h = std::hash::DefaultHasher::new();
+        name.to_lowercase().hash(&mut h);
+        h.finish() as u32
+    }
+
+    fn ids(&self) -> &[u32] {
+        &self.ids[..usize::from(self.len)]
+    }
+
+    fn of_ids(ids: impl IntoIterator<Item = u32>) -> Option<NameSet> {
+        let mut v: Vec<u32> = ids.into_iter().collect();
+        v.sort_unstable();
+        v.dedup();
+        let mut out = NameSet::default();
+        out.ids.get_mut(..v.len())?.copy_from_slice(&v);
+        out.len = u8::try_from(v.len()).ok()?;
+        Some(out)
+    }
+
+    /// The set of `names`; `None` when there are more than [`NameSet::MAX`].
+    pub fn of<'s>(names: impl IntoIterator<Item = &'s str>) -> Option<NameSet> {
+        Self::of_ids(names.into_iter().map(Self::id))
+    }
+
+    /// The names of both sets (`self` when they are too many for one).
+    pub fn and(self, other: NameSet) -> NameSet {
+        Self::of_ids(self.ids().iter().chain(other.ids()).copied()).unwrap_or(self)
+    }
+
+    /// The names that are also in `other`.
+    pub fn within(self, other: NameSet) -> NameSet {
+        Self::of_ids(
+            self.ids()
+                .iter()
+                .copied()
+                .filter(|i| other.ids().contains(i)),
+        )
+        .unwrap_or_default()
+    }
+
+    /// The names that are not in `other`.
+    pub fn without(self, other: NameSet) -> NameSet {
+        Self::of_ids(
+            self.ids()
+                .iter()
+                .copied()
+                .filter(|i| !other.ids().contains(i)),
+        )
+        .unwrap_or_default()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Looking groups up by their keys ([`GroupLookup`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Lookup {
+    /// The columns that together name one row of a grouped aggregate and are not pinned
+    /// to one value yet (`groupBy("a", "b").count().filter("a = 1")`: `b`); `None` when
+    /// the frame is none, or such a column was rewritten, renamed or dropped since.
+    pub open_keys: Option<NameSet>,
+    /// The columns a filter compared for equality with a value: the same value on every
+    /// row.
+    pub pinned: NameSet,
+    /// The frame's row bound comes from a lookup: every key was pinned, so at most one
+    /// row is left, but the aggregate below read all of its input. Also set where one row
+    /// is left of a numbered frame ([`RowNumbers`]) and for the few counts a SQL statement
+    /// answers: getting the rows again is not cheap.
+    pub found: bool,
+}
+
+impl Lookup {
+    /// Every key has one value: at most one row.
+    pub fn one_group(&self) -> bool {
+        self.open_keys.is_some_and(NameSet::is_empty)
+    }
+
+    /// Nothing known about the frame's keys and values any more.
+    fn forget(self) -> Lookup {
+        Lookup {
+            found: self.found,
+            ..Lookup::default()
+        }
+    }
+}
+
+/// Which columns name a row of the frame and which hold one value ([`Lookup`]): a grouped
+/// aggregate filtered on every key is one row. Origin: a filter (`pinned`), a `GroupedData`
+/// aggregate (`open_keys`), both set where the call is typed (its arguments name the
+/// columns, [`crate::grouping`]). Merge: keys equal on both paths, else
+/// unknown; names pinned on both; `found` on any path. Step: a step that keeps or drops rows and keeps the columns
+/// keeps it; any other forgets the names, unless its arguments say which columns it
+/// changes ([`crate::transform::Transform::renames`]).
+pub struct GroupLookup;
+impl Fact for GroupLookup {
+    type Value = Lookup;
+    const UNKNOWN: Lookup = Lookup {
+        open_keys: None,
+        pinned: NameSet::NONE,
+        found: false,
+    };
+    const KEPT_BY: &'static [Conversion] = &[];
+    fn convert(v: Lookup, _: Conversion) -> Lookup {
+        v.forget()
+    }
+    fn merge(a: Lookup, b: Lookup) -> Lookup {
+        Lookup {
+            open_keys: a.open_keys.filter(|_| a.open_keys == b.open_keys),
+            pinned: a.pinned.within(b.pinned),
+            found: a.found || b.found,
+        }
+    }
+    fn step(v: Lookup, s: &Step) -> Lookup {
+        match s {
+            Step::Limit(_) | Step::Reduce | Step::Distinct | Step::Cache | Step::Keep => v,
+            Step::Combine { other, .. } => Lookup {
+                found: v.found || other.is_some_and(|o| o.lookup.found),
+                ..v.forget()
+            },
+            _ => v.forget(),
+        }
+    }
+}
+
+/// The columns that number a frame's rows 1, 2, 3, .. ([`RowNumbers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Numbered {
+    /// Over the whole frame: one row holds each number.
+    pub all: NameSet,
+    /// Within each key of the window (or of a window whose keys are not known): one row
+    /// per key holds each number.
+    pub per_key: NameSet,
+}
+
+impl Numbered {
+    pub fn is_empty(self) -> bool {
+        self.all.is_empty() && self.per_key.is_empty()
+    }
+}
+
+/// Which columns hold `F.row_number().over(w)` ([`Numbered`]): a filter that pins one
+/// (`rn = 1`) leaves one row, or one row per key. `rank` and `dense_rank` give tied rows
+/// the same number, so they are not listed. Origin: a `withColumn` / `select` that makes
+/// such a column, set where the call is typed ([`crate::grouping`]). Merge: on both paths.
+/// Step: as [`GroupLookup`]: kept by a step that keeps or drops rows and keeps the column.
+pub struct RowNumbers;
+impl Fact for RowNumbers {
+    type Value = Numbered;
+    const UNKNOWN: Numbered = Numbered {
+        all: NameSet::NONE,
+        per_key: NameSet::NONE,
+    };
+    const KEPT_BY: &'static [Conversion] = &[];
+    fn merge(a: Numbered, b: Numbered) -> Numbered {
+        // Over the whole frame on one path, per key on the other: per key.
+        let any = |n: Numbered| n.all.and(n.per_key);
+        let all = a.all.within(b.all);
+        Numbered {
+            all,
+            per_key: any(a).within(any(b)).without(all),
+        }
+    }
+    fn step(v: Numbered, s: &Step) -> Numbered {
+        match s {
+            Step::Limit(_) | Step::Reduce | Step::Distinct | Step::Cache | Step::Keep => v,
+            _ => Numbered::default(),
+        }
+    }
+}
+
+/// Parameters of one function, by position (the first 32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Params {
+    /// The function's scope (0 with no parameter).
+    of: u32,
+    set: u32,
+}
+
+impl Params {
+    /// Parameter `i` of the function whose scope is `of`.
+    pub fn one(of: u32, i: usize) -> Option<Params> {
+        (i < 32).then(|| Params { of, set: 1 << i })
+    }
+
+    pub fn is_none_needed(self) -> bool {
+        self.set == 0
+    }
+
+    pub fn belongs_to(self, scope: u32) -> bool {
+        self.of == scope
+    }
+
+    pub fn has(self, i: usize) -> bool {
+        i < 32 && self.set & (1 << i) != 0
+    }
+
+    /// Both sets; `None` for parameters of two functions.
+    pub fn and(self, o: Params) -> Option<Params> {
+        let of = match (self.set, o.set) {
+            (_, 0) => self.of,
+            (0, _) => o.of,
+            _ if self.of == o.of => self.of,
+            _ => return None,
+        };
+        Some(Params {
+            of,
+            set: self.set | o.set,
+        })
+    }
+}
+
+/// The frame holds a few rows whenever these parameters of the function around it do
+/// (`return df.withColumn(..)`, `return summary.union(df.limit(1))`): a call reads the
+/// answer off its arguments. `None`: not even then, or not known. Origin: a parameter that
+/// is a frame. Merge: what both paths need. Step: `limit` and aggregates need nothing any
+/// more, a join or union needs what both sides do.
+pub struct FewWhen;
+impl Fact for FewWhen {
+    type Value = Option<Params>;
+    const UNKNOWN: Option<Params> = None;
+    const KEPT_BY: &'static [Conversion] = &[Conversion::Keep];
+    fn merge(a: Option<Params>, b: Option<Params>) -> Option<Params> {
+        a?.and(b?)
+    }
+    fn step(v: Option<Params>, s: &Step) -> Option<Params> {
+        match s {
+            Step::Limit(_) | Step::Aggregate | Step::Describe => Some(Params::default()),
+            Step::Combine { other, .. } => v?.and(other.and_then(|o| o.few_rows_when())?),
             _ => v,
         }
     }
@@ -502,6 +821,25 @@ impl Fact for Local {
     fn step(v: bool, s: &Step) -> bool {
         match s {
             Step::Combine { other, .. } => v && other.is_some_and(|o| o.local),
+            _ => v,
+        }
+    }
+}
+
+/// Read from one document that one task holds in memory as a whole (`multiLine` JSON:
+/// [`crate::reader::Chain::one_document`]). Pulling it is fine; how many rows are in it is
+/// not known, and each job over it reads all of it again. Merge and step: as [`Local`].
+pub struct OneDocument;
+impl Fact for OneDocument {
+    type Value = bool;
+    const UNKNOWN: bool = false;
+    const KEPT_BY: &'static [Conversion] = &[Conversion::Keep, Conversion::Pull];
+    fn merge(a: bool, b: bool) -> bool {
+        a && b
+    }
+    fn step(v: bool, s: &Step) -> bool {
+        match s {
+            Step::Combine { other, .. } => v && other.is_some_and(|o| o.document || o.local),
             _ => v,
         }
     }
@@ -651,11 +989,23 @@ impl Fact for FrameColumns {
     const UNKNOWN: Columns = Columns::Unknown;
     const KEPT_BY: &'static [Conversion] = &[];
     fn merge(a: Columns, b: Columns) -> Columns {
-        if a == b { a } else { Columns::Unknown }
+        match (a, b) {
+            _ if a == b => a,
+            (Columns::Known(x), Columns::Known(y)) if x.single && y.single => {
+                Columns::Known(ColumnList::one())
+            }
+            _ => Columns::Unknown,
+        }
     }
     fn step(v: Columns, s: &Step) -> Columns {
         match s {
-            Step::Limit(_) | Step::Reduce | Step::Cache | Step::Keep => v,
+            Step::Limit(_)
+            | Step::Reduce
+            | Step::Pick { .. }
+            | Step::Distinct
+            | Step::Cache
+            | Step::Keep
+            | Step::Explode(_) => v,
             Step::Combine { keeps_columns, .. } => {
                 if *keeps_columns {
                     v
@@ -665,7 +1015,9 @@ impl Fact for FrameColumns {
             }
             Step::Project(c) => *c,
             Step::Derive(shape) => v.derive(*shape),
-            Step::Aggregate | Step::Describe | Step::Other | Step::Values => Columns::Unknown,
+            Step::Aggregate | Step::Group | Step::Describe | Step::Other | Step::Values => {
+                Columns::Unknown
+            }
             Step::PartitionBy { .. } | Step::OrderBy | Step::Frame { .. } => v,
         }
     }
@@ -703,7 +1055,7 @@ impl Fact for RawText {
     fn step(v: FileText, s: &Step) -> FileText {
         match s {
             Step::Values if v == FileText::PathAndText => FileText::Text,
-            Step::Reduce | Step::Keep | Step::Cache | Step::Limit(_) => v,
+            Step::Reduce | Step::Distinct | Step::Keep | Step::Cache | Step::Limit(_) => v,
             Step::Combine {
                 union: true,
                 other: Some(o),
@@ -734,8 +1086,8 @@ macro_rules! facts {
                 Facts { $( $field: <$row as Fact>::merge(self.$field, other.$field), )* }
             }
 
-            /// The facts after one DataFrame / RDD / WindowSpec step.
-            pub fn after(self, s: &Step) -> Facts {
+            /// The facts after one step, each fact on its own ([`Facts::after`]).
+            fn each_after(self, s: &Step) -> Facts {
                 Facts { $( $field: <$row as Fact>::step(self.$field, s), )* }
             }
 
@@ -761,6 +1113,14 @@ facts! {
     row_limited: RowLimited,
     /// See [`Reduced`].
     reduced: Reduced,
+    /// See [`RowPerKey`].
+    per_key: RowPerKey,
+    /// See [`GroupLookup`].
+    lookup: GroupLookup,
+    /// See [`RowNumbers`].
+    numbered: RowNumbers,
+    /// See [`FewWhen`].
+    few_when: FewWhen,
     /// See [`Cached`].
     cached: Cached,
     /// See [`Streaming`].
@@ -769,6 +1129,8 @@ facts! {
     from_spark: FromSpark,
     /// See [`Local`].
     local: Local,
+    /// See [`OneDocument`].
+    document: OneDocument,
     /// See [`WinKeys`].
     win_keys: WinKeys,
     /// See [`WinOrdered`].
@@ -803,6 +1165,88 @@ impl Facts {
         fresh_builder: true,
         ..Facts::NONE
     };
+
+    /// The facts after one DataFrame / RDD / WindowSpec step. How many rows are left when
+    /// each becomes several ([`Step::Explode`]) depends on more than one fact: an array
+    /// column of a few rows (`limit(5)`, rows built here, one row looked up) is a few more,
+    /// but one row that aggregates a whole frame can hold all of it (`collect_list`).
+    pub fn after(self, s: &Step) -> Facts {
+        if let Step::Pick { whole } = s {
+            let mut f = self.each_after(&Step::Reduce);
+            if !whole {
+                f.per_key = f.per_key.max(PerKey::Distinct);
+            } else if f.bounded.is_none_or(|n| n > 1) {
+                f.bounded = Some(1);
+                f.lookup.found = true;
+            }
+            return f;
+        }
+        let mut f = self.each_after(s);
+        let Step::Explode(makes) = s else { return f };
+        let small_input = self.row_limited || self.local || self.document || self.lookup.found;
+        match makes {
+            Makes::One => return f,
+            Makes::Few => {}
+            Makes::Column | Makes::Range if small_input => {}
+            _ => {
+                f.bounded = None;
+                f.few_when = None;
+            }
+        }
+        if *makes > Makes::Few {
+            f.per_key = PerKey::No;
+            f.few_when = f.few_when.filter(|p| p.is_none_needed());
+        }
+        if *makes == Makes::Many {
+            f.local = false;
+            f.document = false;
+            f.row_limited = false;
+        }
+        f.bounded = f.bounded.map(|_| u64::MAX);
+        f
+    }
+
+    /// The parameters that have to hold a few rows for this frame to ([`FewWhen`]): none
+    /// when it is known to hold few.
+    pub fn few_rows_when(&self) -> Option<Params> {
+        if self.bounded.is_some() || self.local || self.document {
+            Some(Params::default())
+        } else {
+            self.few_when
+        }
+    }
+
+    /// These facts with nothing said about how many rows there are.
+    pub fn without_row_counts(&self) -> Facts {
+        Facts {
+            bounded: None,
+            row_limited: false,
+            reduced: false,
+            per_key: PerKey::No,
+            lookup: GroupLookup::UNKNOWN,
+            numbered: RowNumbers::UNKNOWN,
+            few_when: None,
+            local: false,
+            document: false,
+            ..*self
+        }
+    }
+
+    /// Only what the facts say about how many rows there are: what stays true of a frame
+    /// handed on by name (a temp view, the result of a function).
+    pub fn row_counts(&self) -> Facts {
+        Facts {
+            bounded: self.bounded,
+            row_limited: self.row_limited,
+            reduced: self.reduced,
+            per_key: self.per_key,
+            lookup: self.lookup.forget(),
+            few_when: self.few_rows_when(),
+            local: self.local,
+            document: self.document,
+            ..Facts::NONE
+        }
+    }
 
     /// An RDD of raw file text ([`FileText::Text`]) on every path.
     pub fn raw_file_text(&self) -> bool {
@@ -961,6 +1405,184 @@ mod tests {
     }
 
     #[test]
+    fn row_per_key() {
+        use PerKey::{Distinct, Group, No};
+        let m = RowPerKey::merge;
+        assert_eq!((m(Group, Group), m(Group, Distinct)), (Group, Distinct));
+        assert_eq!((m(Group, No), m(No, Distinct)), (No, No));
+        let with = |k: Option<PerKey>| Step::Combine {
+            union: true,
+            other: k.map(|per_key| Facts {
+                per_key,
+                ..Facts::NONE
+            }),
+            keeps_columns: true,
+        };
+        for (v, step, want) in [
+            (No, Step::Group, Group),
+            (No, Step::Distinct, Distinct),
+            (Group, Step::Distinct, Group),
+            (Distinct, Step::Group, Group),
+            (Group, Step::Reduce, Group),
+            (Group, Step::Other, Group),
+            (Group, Step::Keep, Group),
+            (No, Step::Reduce, No),
+            (Group, with(Some(Group)), Group),
+            (Group, with(Some(Distinct)), Distinct),
+            (Group, with(Some(No)), No),
+            (Group, with(None), No),
+        ] {
+            assert_eq!(RowPerKey::step(v, &step), want, "{v:?} after {step:?}");
+        }
+    }
+
+    #[test]
+    fn group_lookup() {
+        let set = |names: &[&str]| NameSet::of(names.iter().copied()).expect("fits");
+        let look = |keys: &[&str], pinned: &[&str], found| Lookup {
+            open_keys: Some(set(keys)),
+            pinned: set(pinned),
+            found,
+        };
+        assert_eq!(set(&["a", "B"]), set(&["b", "A", "a"]));
+        assert_eq!(NameSet::of(["a", "b", "c", "d", "e", "f", "g"]), None);
+        assert_eq!(set(&["a", "b"]).without(set(&["A"])), set(&["b"]));
+        assert_eq!(set(&["a"]).and(set(&["b"])), set(&["b", "a"]));
+        assert!(look(&[], &["a"], F).one_group());
+        assert!(!look(&["b"], &["a"], F).one_group());
+        assert!(!Lookup::default().one_group());
+
+        let v = look(&["a"], &["b"], T);
+        let gone = Lookup {
+            found: T,
+            ..Lookup::default()
+        };
+        assert_eq!(GroupLookup::merge(v, look(&["a"], &["b"], F)), v);
+        assert_eq!(GroupLookup::merge(v, Lookup::default()), gone);
+        assert_eq!(
+            GroupLookup::merge(v, look(&["a"], &["c", "b"], F)),
+            look(&["a"], &["b"], T)
+        );
+        assert_eq!(GroupLookup::convert(v, Conversion::Keep), gone);
+        for s in DF_STEPS {
+            let keeps = matches!(
+                s,
+                Step::Limit(_) | Step::Reduce | Step::Cache | Step::Keep | Step::Distinct
+            );
+            let want = if keeps { v } else { gone };
+            assert_eq!(GroupLookup::step(v, s), want, "after {s:?}");
+        }
+        // The row bound of a join with a looked-up row rests on the lookup too.
+        let join = Step::Combine {
+            union: false,
+            other: Some(Facts {
+                lookup: v,
+                ..Facts::NONE
+            }),
+            keeps_columns: false,
+        };
+        assert_eq!(GroupLookup::step(Lookup::default(), &join), gone);
+    }
+
+    #[test]
+    fn row_numbers() {
+        let set = |names: &[&str]| NameSet::of(names.iter().copied()).expect("fits");
+        let n = |all: &[&str], per_key: &[&str]| Numbered {
+            all: set(all),
+            per_key: set(per_key),
+        };
+        for (a, b, want) in [
+            (n(&["a"], &["b"]), n(&["a"], &["b"]), n(&["a"], &["b"])),
+            (n(&["a"], &[]), n(&[], &["a"]), n(&[], &["a"])),
+            (n(&["a"], &["b"]), Numbered::default(), Numbered::default()),
+        ] {
+            assert_eq!(RowNumbers::merge(a, b), want);
+            assert_eq!(RowNumbers::merge(b, a), want);
+        }
+        let v = n(&["a"], &["b"]);
+        for s in DF_STEPS {
+            let keeps = matches!(
+                s,
+                Step::Limit(_) | Step::Reduce | Step::Cache | Step::Keep | Step::Distinct
+            );
+            let want = if keeps { v } else { Numbered::default() };
+            assert_eq!(RowNumbers::step(v, s), want, "after {s:?}");
+        }
+    }
+
+    #[test]
+    fn few_when() {
+        let (p, q, other) = (Params::one(7, 0), Params::one(7, 1), Params::one(8, 0));
+        let both = p.zip(q).and_then(|(p, q)| p.and(q));
+        let none = Some(Params::default());
+        for (a, b, want) in [
+            (p, p, p),
+            (p, q, both),
+            (p, none, p),
+            (p, None, None),
+            // Parameters of two functions.
+            (p, other, None),
+        ] {
+            assert_eq!(FewWhen::merge(a, b), want);
+            assert_eq!(FewWhen::merge(b, a), want);
+        }
+        let with = |o: Facts| Step::Combine {
+            union: true,
+            other: Some(o),
+            keeps_columns: true,
+        };
+        let few = Facts {
+            bounded: Some(3),
+            ..Facts::NONE
+        };
+        let param = Facts {
+            few_when: q,
+            ..Facts::NONE
+        };
+        for (s, want) in [
+            (Step::Limit(3), none),
+            (Step::Aggregate, none),
+            (Step::Reduce, p),
+            (Step::Other, p),
+            (with(few), p),
+            (with(param), both),
+            (with(Facts::NONE), None),
+        ] {
+            assert_eq!(FewWhen::step(p, &s), want, "after {s:?}");
+        }
+    }
+
+    /// (facts before, what the generator makes, rows and `local` after).
+    #[test]
+    fn explode() {
+        let agg = Facts::NONE.after(&Step::Aggregate);
+        let few = Facts::NONE.after(&Step::Limit(1));
+        let made_here = Facts {
+            local: true,
+            ..Facts::NONE
+        };
+        let many = Some(u64::MAX);
+        for (f, makes, want) in [
+            (few, Makes::One, (Some(1), F)),
+            (few, Makes::Few, (many, F)),
+            (few, Makes::Column, (many, F)),
+            (few, Makes::Range, (many, F)),
+            (few, Makes::Many, (None, F)),
+            // One row can hold every row of the frame below (`collect_list`).
+            (agg, Makes::Few, (many, F)),
+            (agg, Makes::Column, (None, F)),
+            (made_here, Makes::Column, (None, T)),
+            (made_here, Makes::Many, (None, F)),
+        ] {
+            let g = f.after(&Step::Explode(makes));
+            assert_eq!((g.bounded, g.local), want, "{makes:?}");
+        }
+        let grouped = Facts::NONE.after(&Step::Group);
+        let g = grouped.after(&Step::Explode(Makes::Column));
+        assert_eq!(g.per_key, PerKey::No);
+    }
+
+    #[test]
     fn cached() {
         merges::<Cached>(true);
         assert!(Cached::step(F, &Step::Cache));
@@ -1021,6 +1643,29 @@ mod tests {
         ] {
             assert!(Local::step(T, &s));
         }
+    }
+
+    #[test]
+    fn one_document() {
+        merges::<OneDocument>(true);
+        let with = |o: Facts| Step::Combine {
+            union: true,
+            other: Some(o),
+            keeps_columns: false,
+        };
+        let (doc, local) = (
+            Facts {
+                document: T,
+                ..Facts::NONE
+            },
+            Facts {
+                local: T,
+                ..Facts::NONE
+            },
+        );
+        assert!(OneDocument::step(T, &with(doc)) && OneDocument::step(T, &with(local)));
+        assert!(!OneDocument::step(T, &with(Facts::NONE)) && !OneDocument::step(F, &with(doc)));
+        assert!(OneDocument::step(T, &Step::Reduce));
     }
 
     #[test]
@@ -1186,10 +1831,22 @@ mod tests {
             bounded: Some(3),
             row_limited: true,
             reduced: true,
+            per_key: PerKey::Group,
+            lookup: Lookup {
+                open_keys: NameSet::of(["a"]),
+                pinned: NameSet::default(),
+                found: true,
+            },
+            numbered: Numbered {
+                all: NameSet::of(["n"]).expect("fits"),
+                per_key: NameSet::of(["m"]).expect("fits"),
+            },
+            few_when: Params::one(7, 1),
             cached: true,
             streaming: true,
             from_spark: true,
             local: true,
+            document: true,
             win_keys: PartitionKeys::None,
             win_ordered: true,
             win_framed: true,
@@ -1214,15 +1871,23 @@ mod tests {
                 f.local,
             );
             assert_eq!(got, want, "{c:?}");
+            assert_eq!(f.per_key, PerKey::Group, "{c:?}");
+            assert_eq!(f.few_when.is_some(), c == Keep, "{c:?}");
+            // Where the bound comes from is kept, the column names are not.
+            assert_eq!((f.lookup.found, f.lookup.open_keys), (true, None), "{c:?}");
             // Never kept: what belongs to the old value itself.
             assert_eq!(
                 Facts {
                     bounded: None,
                     row_limited: false,
                     reduced: false,
+                    per_key: PerKey::No,
+                    lookup: Lookup::default(),
+                    few_when: None,
                     streaming: false,
                     from_spark: false,
                     local: false,
+                    document: false,
                     ..f
                 },
                 Facts::NONE,

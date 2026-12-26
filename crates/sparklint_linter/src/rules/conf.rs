@@ -55,19 +55,22 @@ use super::settings::{Entry, SettingId, Timeline, timeline};
 use super::table_properties::TableProperty;
 use crate::checker::Checker;
 use crate::config::LinterSettings;
-use crate::diagnostic::{Diagnostic, Severity};
+use crate::diagnostic::{Diagnostic, Later, Severity};
 use crate::finding;
 
 /// The config-value rules (see [`Conf`]). CFG008's JDBC-reader half is a separate hook.
 pub const RULES: &[Rule] = &[
     Rule::new("CFG001")
-        .conf(&Conf::new(
-            &[M::AqeEnabled, M::AqeCoalesce, M::AqeSkewJoin],
-            aqe_disabled,
-        ))
+        .conf(
+            &Conf::new(
+                &[M::AqeEnabled, M::AqeCoalesce, M::AqeSkewJoin],
+                aqe_disabled,
+            )
+            .compared(),
+        )
         .msgs(&[CFG001_AQE, CFG001_COALESCE, CFG001_SKEW]),
     Rule::new("CFG002")
-        .conf(&Conf::new(BROADCAST_KEYS, broadcast_disabled))
+        .conf(&Conf::new(BROADCAST_KEYS, broadcast_disabled).compared())
         .msgs(&[CFG002]),
     Rule::new("CFG007")
         .conf(&Conf::new(BROADCAST_KEYS, broadcast_threshold_too_high))
@@ -330,6 +333,9 @@ pub struct Conf {
     /// A file where this answers `true` gets none of the row's session findings
     /// (IOD019: every write sets its own cap). Asked after the walk.
     pub unless: Option<fn(&Checker) -> bool>,
+    /// A switch that benchmark and lab code turns off on purpose, to see the plain plan:
+    /// info in a file that compares runs ([`super::experiment`]).
+    pub part_of_comparison: bool,
 }
 
 impl Conf {
@@ -338,7 +344,14 @@ impl Conf {
             keys,
             verdict,
             unless: None,
+            part_of_comparison: false,
         }
+    }
+
+    /// See [`Self::part_of_comparison`].
+    pub const fn compared(mut self) -> Self {
+        self.part_of_comparison = true;
+        self
     }
 
     /// Skip the session findings of a file where `f` answers `true`.
@@ -444,7 +457,8 @@ pub(crate) fn on_finish(ch: &mut Checker) {
 /// setting configures nothing) is judged by the row's verdict; a flagged write that
 /// the timeline says is undone later ([`super::settings::Timeline::replaced_after`]: a later effective
 /// write of the same key the rule does not flag — an accepted value, an unset, a
-/// value that is not constant) is info with a note.
+/// value that is not constant) is info with a note, and so is a switch a file that
+/// compares runs turns off ([`Conf::part_of_comparison`]).
 fn judge(ch: &Checker, code: &'static str, row: &Conf) -> Vec<Diagnostic> {
     let tl = timeline(ch);
     let judged: Vec<(&Entry, Option<Finding>)> = tl
@@ -485,11 +499,13 @@ fn judge(ch: &Checker, code: &'static str, row: &Conf) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     for (e, f) in &judged {
         let Some(f) = f else { continue };
-        out.push(
-            f.clone()
-                .diagnostic(code, e.write.at)
-                .with_later(tl.replaced_after(e, flagged)),
-        );
+        let later = match tl.replaced_after(e, flagged) {
+            Later::Kept if row.part_of_comparison && ch.experiment().compares_runs() => {
+                Later::Compared
+            }
+            later => later,
+        };
+        out.push(f.clone().diagnostic(code, e.write.at).with_later(later));
     }
     out
 }

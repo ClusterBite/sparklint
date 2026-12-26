@@ -87,6 +87,8 @@ Types are a small `enum` + flags; a value can be a *union* (bit set) for joins o
 branches (`if x: df = a else: df = b`). Every inferred type carries a *confidence*
 (`Certain` from annotation/known origin, `Likely` from name heuristics) so rules can
 require certainty or accept heuristics (`--heuristics` / per-rule).
+Name heuristics are off in a file that works with a library copying Spark's API on another
+engine (`look_alike.rs`: the one list of those libraries) and never imports pyspark.
 
 ### 3.2 Inference (sparklint_semantic)
 

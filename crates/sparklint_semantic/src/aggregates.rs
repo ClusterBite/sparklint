@@ -9,11 +9,13 @@
 //! answers for both. A new function is one catalogue row; `tests::pairs` pins that
 //! both spellings of a shape agree.
 
-use ruff_python_ast::Expr;
+use ruff_python_ast::{self as ast, Expr};
 
 use crate::infer::call_arg;
 use crate::model::SemanticModel;
+use crate::origin::SMALL_RANGE;
 use crate::sql::SqlText;
+use crate::values::Hops;
 
 /// What a function does to the rows it reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,15 +24,34 @@ pub enum FnKind {
     /// distinct spelling (`countDistinct`, `sum_distinct`): Spark expands the input
     /// once per distinct argument set (RewriteDistinctAggregates). `collects`: the
     /// value is an array that grows with the group (`collect_list`, `collect_set`,
-    /// `array_agg`), so a running window copies O(N²) elements.
-    Aggregate { distinct: bool, collects: bool },
+    /// `array_agg`), so a running window copies O(N²) elements. `ignores_duplicates`:
+    /// the result is the same with or without duplicate inputs, so Spark's
+    /// `EliminateDistinct` drops a `DISTINCT` before planning (`max`, `collect_set`).
+    Aggregate {
+        distinct: bool,
+        collects: bool,
+        ignores_duplicates: bool,
+    },
     /// A table-generating function (`explode`, `stack`, `json_tuple`).
     Generator(Gen),
     /// User code whose shape is not known (`udf`, `pandas_udf`).
     Opaque,
-    /// One value per input row: every function not in the catalogue (`round`,
-    /// `coalesce`, `upper`).
+    /// One value per input row (`round`, `coalesce`, `upper`, `rand`): every
+    /// function not in the catalogue, and the row-wise rows that say how their
+    /// value is made ([`Determinism`]).
     RowWise,
+}
+
+/// Whether a function gives the same value for the same input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Determinism {
+    /// The same input gives the same value (every function not marked otherwise).
+    Deterministic,
+    /// A random value per row (`rand`, `randn`, `uuid`).
+    Random,
+    /// Not random, but the value depends on where or when the row is read
+    /// (`monotonically_increasing_id`, `spark_partition_id`, `input_file_name`).
+    Nondeterministic,
 }
 
 /// What a generator makes.
@@ -113,16 +134,38 @@ impl Outputs {
 const A: FnKind = FnKind::Aggregate {
     distinct: false,
     collects: false,
+    ignores_duplicates: false,
 };
 const AD: FnKind = FnKind::Aggregate {
     distinct: true,
     collects: false,
+    ignores_duplicates: false,
 };
 /// An aggregate whose array value grows with the group.
 const AC: FnKind = FnKind::Aggregate {
     distinct: false,
     collects: true,
+    ignores_duplicates: false,
 };
+/// An aggregate Spark's `EliminateDistinct` strips `DISTINCT` from: Max, Min,
+/// BitAndAgg, BitOrAgg, First, Last, and the functions replaced by one of them
+/// (`bool_and` / `every` -> Min, `bool_or` / `some` / `any` -> Max, `any_value` ->
+/// First).
+const AI: FnKind = FnKind::Aggregate {
+    distinct: false,
+    collects: false,
+    ignores_duplicates: true,
+};
+/// `collect_set`: grows with the group and ignores duplicates.
+const ACI: FnKind = FnKind::Aggregate {
+    distinct: false,
+    collects: true,
+    ignores_duplicates: true,
+};
+const RW: FnKind = FnKind::RowWise;
+const D: Determinism = Determinism::Deterministic;
+const R: Determinism = Determinism::Random;
+const N: Determinism = Determinism::Nondeterministic;
 /// `explode` / `posexplode` / `inline` (+ `_outer`): array elements, map entries or
 /// struct fields; the element type is not known, so every default name counts
 /// (`inline`'s struct fields are not read).
@@ -157,121 +200,144 @@ use FnKind::Opaque as O;
 
 /// The catalogue: lower-case names, matched ASCII case-insensitively (SQL is
 /// case-insensitive; the pyspark spellings `countDistinct`, `sumDistinct`,
-/// `approxCountDistinct` are rows too). Names not listed are row-wise. Spark's
-/// aggregate functions (pyspark `functions` "Aggregate function" docstrings and the
-/// Spark SQL aggregate list); `aggregate` / `reduce` are array functions, not
-/// aggregates.
-const CATALOGUE: &[(&str, FnKind)] = &[
-    ("any", A),
-    ("any_value", A),
-    ("approx_count_distinct", A),
-    ("approxcountdistinct", A),
-    ("approx_percentile", A),
-    ("array_agg", AC),
-    ("avg", A),
-    ("bit_and", A),
-    ("bit_or", A),
-    ("bit_xor", A),
-    ("bitmap_and_agg", A),
-    ("bitmap_construct_agg", A),
-    ("bitmap_or_agg", A),
-    ("bool_and", A),
-    ("bool_or", A),
-    ("collect_list", AC),
-    ("collect_set", AC),
-    ("corr", A),
-    ("count", A),
-    ("count_distinct", AD),
-    ("countdistinct", AD),
-    ("count_if", A),
-    ("count_min_sketch", A),
-    ("covar_pop", A),
-    ("covar_samp", A),
-    ("every", A),
-    ("first", A),
-    ("first_value", A),
-    ("grouping", A),
-    ("grouping_id", A),
-    ("histogram_numeric", A),
-    ("hll_sketch_agg", A),
-    ("hll_union_agg", A),
-    ("kll_merge_agg_bigint", A),
-    ("kll_merge_agg_double", A),
-    ("kll_merge_agg_float", A),
-    ("kll_sketch_agg_bigint", A),
-    ("kll_sketch_agg_double", A),
-    ("kll_sketch_agg_float", A),
-    ("kurtosis", A),
-    ("last", A),
-    ("last_value", A),
-    ("listagg", A),
-    ("listagg_distinct", A),
-    ("max", A),
-    ("max_by", A),
-    ("mean", A),
-    ("median", A),
-    ("min", A),
-    ("min_by", A),
-    ("mode", A),
-    ("percentile", A),
-    ("percentile_approx", A),
-    ("percentile_cont", A),
-    ("percentile_disc", A),
-    ("product", A),
-    ("regr_avgx", A),
-    ("regr_avgy", A),
-    ("regr_count", A),
-    ("regr_intercept", A),
-    ("regr_r2", A),
-    ("regr_slope", A),
-    ("regr_sxx", A),
-    ("regr_sxy", A),
-    ("regr_syy", A),
-    ("skewness", A),
-    ("some", A),
-    ("std", A),
-    ("stddev", A),
-    ("stddev_pop", A),
-    ("stddev_samp", A),
-    ("string_agg", A),
-    ("string_agg_distinct", A),
-    ("sum", A),
-    ("sum_distinct", AD),
-    ("sumdistinct", AD),
-    ("theta_intersection_agg", A),
-    ("theta_sketch_agg", A),
-    ("theta_union_agg", A),
-    ("try_avg", A),
-    ("try_sum", A),
-    ("tuple_intersection_agg_double", A),
-    ("tuple_intersection_agg_integer", A),
-    ("tuple_sketch_agg_double", A),
-    ("tuple_sketch_agg_integer", A),
-    ("tuple_union_agg_double", A),
-    ("tuple_union_agg_integer", A),
-    ("var_pop", A),
-    ("var_samp", A),
-    ("variance", A),
-    ("explode", EXPLODE),
-    ("explode_outer", EXPLODE),
-    ("inline", EXPLODE),
-    ("inline_outer", EXPLODE),
-    ("json_tuple", JSON_TUPLE),
-    ("posexplode", POSEXPLODE),
-    ("posexplode_outer", POSEXPLODE),
-    ("stack", STACK),
-    ("variant_explode", VARIANT_EXPLODE),
-    ("variant_explode_outer", VARIANT_EXPLODE),
-    ("pandas_udf", O),
-    ("udf", O),
+/// `approxCountDistinct` are rows too). Names not listed are row-wise and
+/// deterministic. Spark's aggregate functions (pyspark `functions` "Aggregate
+/// function" docstrings and the Spark SQL aggregate list); `aggregate` / `reduce`
+/// are array functions, not aggregates. The row-wise rows at the end are Spark's
+/// random-value expressions (`Rand`, `Randn`, `Uuid`, `Uniform`, `RandStr`; SQL
+/// `random` = `rand`) and its other nondeterministic leaf expressions; `shuffle`
+/// (an array permutation) is not a value of its own and is left out.
+const CATALOGUE: &[(&str, FnKind, Determinism)] = &[
+    ("any", AI, D),
+    ("any_value", AI, D),
+    ("approx_count_distinct", A, D),
+    ("approxcountdistinct", A, D),
+    ("approx_percentile", A, D),
+    ("array_agg", AC, D),
+    ("avg", A, D),
+    ("bit_and", AI, D),
+    ("bit_or", AI, D),
+    ("bit_xor", A, D),
+    ("bitmap_and_agg", A, D),
+    ("bitmap_construct_agg", A, D),
+    ("bitmap_or_agg", A, D),
+    ("bool_and", AI, D),
+    ("bool_or", AI, D),
+    ("collect_list", AC, D),
+    ("collect_set", ACI, D),
+    ("corr", A, D),
+    ("count", A, D),
+    ("count_distinct", AD, D),
+    ("countdistinct", AD, D),
+    ("count_if", A, D),
+    ("count_min_sketch", A, D),
+    ("covar_pop", A, D),
+    ("covar_samp", A, D),
+    ("every", AI, D),
+    ("first", AI, D),
+    ("first_value", AI, D),
+    ("grouping", A, D),
+    ("grouping_id", A, D),
+    ("histogram_numeric", A, D),
+    ("hll_sketch_agg", A, D),
+    ("hll_union_agg", A, D),
+    ("kll_merge_agg_bigint", A, D),
+    ("kll_merge_agg_double", A, D),
+    ("kll_merge_agg_float", A, D),
+    ("kll_sketch_agg_bigint", A, D),
+    ("kll_sketch_agg_double", A, D),
+    ("kll_sketch_agg_float", A, D),
+    ("kurtosis", A, D),
+    ("last", AI, D),
+    ("last_value", AI, D),
+    ("listagg", A, D),
+    ("listagg_distinct", A, D),
+    ("max", AI, D),
+    ("max_by", A, D),
+    ("mean", A, D),
+    ("median", A, D),
+    ("min", AI, D),
+    ("min_by", A, D),
+    ("mode", A, D),
+    ("percentile", A, D),
+    ("percentile_approx", A, D),
+    ("percentile_cont", A, D),
+    ("percentile_disc", A, D),
+    ("product", A, D),
+    ("regr_avgx", A, D),
+    ("regr_avgy", A, D),
+    ("regr_count", A, D),
+    ("regr_intercept", A, D),
+    ("regr_r2", A, D),
+    ("regr_slope", A, D),
+    ("regr_sxx", A, D),
+    ("regr_sxy", A, D),
+    ("regr_syy", A, D),
+    ("skewness", A, D),
+    ("some", AI, D),
+    ("std", A, D),
+    ("stddev", A, D),
+    ("stddev_pop", A, D),
+    ("stddev_samp", A, D),
+    ("string_agg", A, D),
+    ("string_agg_distinct", A, D),
+    ("sum", A, D),
+    ("sum_distinct", AD, D),
+    ("sumdistinct", AD, D),
+    ("theta_intersection_agg", A, D),
+    ("theta_sketch_agg", A, D),
+    ("theta_union_agg", A, D),
+    ("try_avg", A, D),
+    ("try_sum", A, D),
+    ("tuple_intersection_agg_double", A, D),
+    ("tuple_intersection_agg_integer", A, D),
+    ("tuple_sketch_agg_double", A, D),
+    ("tuple_sketch_agg_integer", A, D),
+    ("tuple_union_agg_double", A, D),
+    ("tuple_union_agg_integer", A, D),
+    ("var_pop", A, D),
+    ("var_samp", A, D),
+    ("variance", A, D),
+    ("explode", EXPLODE, D),
+    ("explode_outer", EXPLODE, D),
+    ("inline", EXPLODE, D),
+    ("inline_outer", EXPLODE, D),
+    ("json_tuple", JSON_TUPLE, D),
+    ("posexplode", POSEXPLODE, D),
+    ("posexplode_outer", POSEXPLODE, D),
+    ("stack", STACK, D),
+    ("variant_explode", VARIANT_EXPLODE, D),
+    ("variant_explode_outer", VARIANT_EXPLODE, D),
+    ("pandas_udf", O, D),
+    ("udf", O, D),
+    ("input_file_block_length", RW, N),
+    ("input_file_block_start", RW, N),
+    ("input_file_name", RW, N),
+    ("monotonically_increasing_id", RW, N),
+    ("rand", RW, R),
+    ("randn", RW, R),
+    ("random", RW, R),
+    ("randstr", RW, R),
+    ("spark_partition_id", RW, N),
+    ("uniform", RW, R),
+    ("uuid", RW, R),
 ];
+
+fn row(name: &str) -> Option<&'static (&'static str, FnKind, Determinism)> {
+    CATALOGUE
+        .iter()
+        .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
+}
 
 /// What function `name` is.
 pub fn kind(name: &str) -> FnKind {
-    CATALOGUE
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name))
-        .map_or(FnKind::RowWise, |(_, k)| *k)
+    row(name).map_or(FnKind::RowWise, |(_, k, _)| *k)
+}
+
+/// Whether function `name` gives the same value for the same input (ASCII
+/// case-insensitive; unlisted = deterministic).
+pub fn determinism(name: &str) -> Determinism {
+    row(name).map_or(Determinism::Deterministic, |(_, _, d)| *d)
 }
 
 /// Whether `name` is an aggregate whose value is an array that grows with the group
@@ -284,8 +350,13 @@ pub fn collects(name: &str) -> bool {
 pub enum Node<T> {
     /// A value that reads no column: a literal, `F.lit(1)`.
     Constant,
-    /// A function call by name with its argument nodes.
-    Call { name: String, args: Vec<T> },
+    /// A function call by name with its argument nodes. `distinct`: the arguments
+    /// start with `DISTINCT` (SQL `count(DISTINCT a, b)`).
+    Call {
+        name: String,
+        args: Vec<T>,
+        distinct: bool,
+    },
     /// An operator over its operands (arithmetic, comparison, `CASE`).
     Operator(Vec<T>),
     /// Passes its one operand through (cast, unary minus, parentheses).
@@ -301,7 +372,21 @@ pub enum Node<T> {
 
 /// How an expression tree reads an adapter's syntax.
 pub trait Tree: Sized {
+    /// A string given to a function names a column (`F.explode("xs")`).
+    const NAMES_COLUMNS: bool;
     fn node(&self) -> Node<Self>;
+    /// The whole number written here (`10`, `F.lit(10)`).
+    fn int(&self) -> Option<i64>;
+    /// Dates by the day or coarser (`to_date('..')`, `interval 1 day`) or by the clock
+    /// (`interval 5 minutes`), when the text says so.
+    fn dates(&self) -> Option<Dates>;
+}
+
+/// What a written date or interval counts in ([`Tree::dates`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Dates {
+    Days,
+    Clock,
 }
 
 /// How many values an expression has per group of input rows.
@@ -341,7 +426,7 @@ pub fn per_group<T: Tree>(t: &T) -> PerGroup {
         Node::Text(t) => t.select_list_per_group(),
         Node::Other => PerGroup::Varies,
         Node::Operator(xs) => PerGroup::combine(xs.iter().map(per_group)),
-        Node::Call { name, args } => match kind(&name) {
+        Node::Call { name, args, .. } => match kind(&name) {
             FnKind::Aggregate { .. } => PerGroup::Aggregate,
             FnKind::Generator(_) | FnKind::Opaque => PerGroup::Varies,
             FnKind::RowWise => PerGroup::combine(args.iter().map(per_group)),
@@ -396,7 +481,7 @@ fn add_generators<T: Tree>(t: &T, alias: Option<Vec<String>>, out: &mut Vec<Gene
         Node::Alias(x, names) => add_generators(&x, Some(names), out),
         Node::Same(x) => add_generators(&x, alias, out),
         Node::Operator(xs) => xs.iter().for_each(|x| add_generators(x, None, out)),
-        Node::Call { name, args } => {
+        Node::Call { name, args, .. } => {
             if let FnKind::Generator(kind) = kind(&name) {
                 out.push(Generator {
                     name,
@@ -411,6 +496,105 @@ fn add_generators<T: Tree>(t: &T, alias: Option<Vec<String>>, out: &mut Vec<Gene
     }
 }
 
+/// How many rows a projection makes of each row it reads ([`makes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Makes {
+    /// One: no generator.
+    One,
+    /// A few, written here: `explode(array(a, b))`, `stack(2, ..)`, `sequence(1, 12)`, a
+    /// calendar (`sequence(to_date(..), to_date(..))`).
+    Few,
+    /// The items of a column's array: as many as the data put there.
+    Column,
+    /// `sequence(a, b)` between two values that are not written here.
+    Range,
+    /// Counted out, and not visibly few: `sequence(1, 1000000)`, `sequence(1, n)`,
+    /// `array_repeat(x, 1000000)`, a sequence by the hour or finer.
+    Many,
+}
+
+/// The rows the select item (or column) `t` makes of each row.
+pub fn makes<T: Tree>(t: &T) -> Makes {
+    match t.node() {
+        Node::Alias(x, _) | Node::Same(x) => makes(&x),
+        Node::Operator(xs) => xs.iter().map(makes).max().unwrap_or(Makes::One),
+        Node::Call { name, args, .. } => {
+            let name = name.to_ascii_lowercase();
+            let own = match kind(&name) {
+                FnKind::Generator(g) if !g.multiplies => Makes::One,
+                FnKind::Generator(_) if name.starts_with("stack") => Makes::Few,
+                FnKind::Generator(_) => args.first().map_or(Makes::Few, length),
+                _ => Makes::One,
+            };
+            args.iter().map(makes).fold(own, Makes::max)
+        }
+        Node::Text(s) => s.select_list_makes(),
+        Node::Constant | Node::Other => Makes::One,
+    }
+}
+
+/// How long the array `t` is.
+pub(crate) fn length<T: Tree>(t: &T) -> Makes {
+    let small = |n: Option<u64>| match n {
+        Some(n) if n <= SMALL_RANGE as u64 => Makes::Few,
+        _ => Makes::Many,
+    };
+    match t.node() {
+        Node::Alias(x, _) | Node::Same(x) => length(&x),
+        Node::Constant if !T::NAMES_COLUMNS => Makes::Few,
+        Node::Constant | Node::Operator(_) | Node::Other => Makes::Column,
+        Node::Text(s) => s.array_length(),
+        Node::Call { name, args, .. } => match &*name.to_ascii_lowercase() {
+            "array" | "map" | "create_map" | "lit" => Makes::Few,
+            "sequence" => {
+                let end = |i: usize| args.get(i).and_then(T::int);
+                match (end(0), end(1)) {
+                    (Some(a), Some(b)) => small(a.abs_diff(b).checked_add(1)),
+                    // A number at one end: the other is one too.
+                    (Some(_), None) | (None, Some(_)) => Makes::Many,
+                    _ => match args.iter().filter_map(T::dates).max() {
+                        Some(Dates::Days) => Makes::Few,
+                        Some(Dates::Clock) => Makes::Many,
+                        None => Makes::Range,
+                    },
+                }
+            }
+            "array_repeat" | "repeat" => match args.get(1).map(T::int) {
+                Some(Some(n)) => small(Some(n.unsigned_abs())),
+                _ => Makes::Range,
+            },
+            // The arrays of an array: one length times another.
+            "flatten" if args.iter().any(counts_out) => Makes::Many,
+            // As long as what they are given.
+            "split" | "from_json" => args.first().map_or(Makes::Column, length),
+            "array_distinct" | "array_sort" | "sort_array" | "map_entries" | "map_keys"
+            | "map_values" | "array_union" | "arrays_zip" => {
+                args.iter().map(length).max().unwrap_or(Makes::Column)
+            }
+            _ => args.iter().map(length).fold(Makes::Column, Makes::max),
+        },
+    }
+}
+
+/// A function that gives a date (`to_date`, `date_add`, `current_date`, `last_day`).
+pub(crate) fn is_date_fn(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    (n.contains("date") && !n.contains("update")) || matches!(&*n, "add_months" | "last_day")
+}
+
+/// `t` calls `sequence(..)` or `array_repeat(..)` somewhere.
+fn counts_out<T: Tree>(t: &T) -> bool {
+    match t.node() {
+        Node::Alias(x, _) | Node::Same(x) => counts_out(&x),
+        Node::Operator(xs) => xs.iter().any(counts_out),
+        Node::Call { name, args, .. } => {
+            ["sequence", "array_repeat"].contains(&&*name.to_ascii_lowercase())
+                || args.iter().any(counts_out)
+        }
+        Node::Text(_) | Node::Constant | Node::Other => false,
+    }
+}
+
 // ------------------------------------------------------------------ Distinct sets
 
 /// One exact distinct aggregate in an expression tree.
@@ -422,7 +606,11 @@ pub enum Distinct<T> {
     Text(Vec<String>),
 }
 
-/// Every exact distinct aggregate in `t`, outermost first.
+/// Every exact distinct aggregate in `t`, outermost first: a distinct spelling of
+/// the catalogue (`countDistinct`), or a catalogue aggregate called with `DISTINCT`
+/// (`count(DISTINCT a)`; `my_udf(DISTINCT a)` is none). An aggregate whose result
+/// ignores duplicates (`max(DISTINCT a)`) is none: Spark's `EliminateDistinct`
+/// drops its `DISTINCT` before planning.
 pub fn distinct_sets<T: Tree>(t: &T) -> Vec<Distinct<T>> {
     let mut out = Vec::new();
     add_distinct(t, &mut out);
@@ -433,10 +621,24 @@ fn add_distinct<T: Tree>(t: &T, out: &mut Vec<Distinct<T>>) {
     match t.node() {
         Node::Alias(x, _) | Node::Same(x) => add_distinct(&x, out),
         Node::Operator(xs) => xs.iter().for_each(|x| add_distinct(x, out)),
-        Node::Call { name, args } => {
+        Node::Call {
+            name,
+            args,
+            distinct,
+        } => {
             let nested =
                 |out: &mut Vec<Distinct<T>>| args.iter().for_each(|x| add_distinct(x, out));
-            if kind(&name) == AD {
+            let k = kind(&name);
+            if k == AD
+                || (distinct
+                    && matches!(
+                        k,
+                        FnKind::Aggregate {
+                            ignores_duplicates: false,
+                            ..
+                        }
+                    ))
+            {
                 let mut inner = Vec::new();
                 nested(&mut inner);
                 out.push(Distinct::Call(args));
@@ -446,12 +648,88 @@ fn add_distinct<T: Tree>(t: &T, out: &mut Vec<Distinct<T>>) {
             }
         }
         Node::Text(s) => {
-            let keys: Vec<String> = s.distinct_aggregates().into_iter().flatten().collect();
+            let keys: Vec<String> = s.distinct_sets().into_iter().flatten().collect();
             if !keys.is_empty() {
                 out.push(Distinct::Text(keys));
             }
         }
         Node::Constant | Node::Other => {}
+    }
+}
+
+// ------------------------------------------------------------------ Random values
+
+/// What an expression's value is as a sort key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+    /// Reads no column and no random value (`1`, `F.lit(1)`).
+    Fixed,
+    /// A random value that reads no column (`F.rand() * 100`).
+    Random,
+    /// Anything else (a column, an aggregate, a nondeterministic row id, an
+    /// unread shape).
+    Varies,
+}
+
+fn combine_order(parts: impl IntoIterator<Item = Order>) -> Order {
+    let mut out = Order::Fixed;
+    for p in parts {
+        match p {
+            Order::Varies => return Order::Varies,
+            Order::Random => out = Order::Random,
+            Order::Fixed => {}
+        }
+    }
+    out
+}
+
+fn order<T: Tree>(t: &T) -> Order {
+    match t.node() {
+        Node::Constant => Order::Fixed,
+        Node::Same(x) | Node::Alias(x, _) => order(&x),
+        Node::Operator(xs) => combine_order(xs.iter().map(order)),
+        Node::Call { name, args, .. } => {
+            let here = match (kind(&name), determinism(&name)) {
+                // The arguments are a seed or fixed bounds, never a column
+                // (`F.rand(seed)`).
+                (FnKind::RowWise, Determinism::Random) => return Order::Random,
+                (FnKind::RowWise, Determinism::Deterministic) => Order::Fixed,
+                _ => return Order::Varies,
+            };
+            combine_order(std::iter::once(here).chain(args.iter().map(order)))
+        }
+        Node::Text(s) => {
+            if s.select_item_random_order() {
+                Order::Random
+            } else {
+                Order::Varies
+            }
+        }
+        Node::Other => Order::Varies,
+    }
+}
+
+/// Whether `t` is a random order: a random-value call (`rand`, `uuid`) reached
+/// through row-wise calls, operators and aliases, with no column read anywhere
+/// (`F.rand() * 100`, `F.lit(1) + F.rand()`, `rand() AS r`; not `F.col("ts") +
+/// F.rand()`, not `monotonically_increasing_id()`). Sorting by it puts the rows in
+/// random order. SQL text (`F.expr("..")`) counts when it is one such item.
+pub fn random_order<T: Tree>(t: &T) -> bool {
+    order(t) == Order::Random
+}
+
+/// Whether `t` reads a random or otherwise nondeterministic function anywhere
+/// (`F.rand()`, `F.col("x") + F.rand()`, `F.monotonically_increasing_id()`, SQL text
+/// included).
+pub fn nondeterministic<T: Tree>(t: &T) -> bool {
+    match t.node() {
+        Node::Same(x) | Node::Alias(x, _) => nondeterministic(&x),
+        Node::Operator(xs) => xs.iter().any(nondeterministic),
+        Node::Call { name, args, .. } => {
+            determinism(&name) != Determinism::Deterministic || args.iter().any(nondeterministic)
+        }
+        Node::Text(s) => s.select_list_nondeterministic(),
+        Node::Constant | Node::Other => false,
     }
 }
 
@@ -476,6 +754,16 @@ const COLUMN_OPERATORS: &[&str] = &[
     "startswith",
     "endswith",
     "substr",
+];
+
+/// Column methods that only give a sort direction to the receiver's value.
+const ORDERINGS: &[&str] = &[
+    "asc",
+    "desc",
+    "asc_nulls_first",
+    "asc_nulls_last",
+    "desc_nulls_first",
+    "desc_nulls_last",
 ];
 
 /// A Column expression (`F.round(F.avg("x"), 2).alias("a")`) read as a [`Tree`].
@@ -519,7 +807,31 @@ impl<'m, 'a, 'e> ColumnTree<'m, 'a, 'e> {
     }
 }
 
+impl SemanticModel<'_> {
+    /// The name of the `pyspark.sql.functions` function `c` calls (`max` of `F.max(..)`).
+    pub(crate) fn spark_function_called(&self, c: &ast::ExprCall) -> Option<String> {
+        if let Some(name) = self.shadowed_builtin(c) {
+            return Some(name.to_string());
+        }
+        match (self.qualified_name(&c.func), &*c.func) {
+            (Some(q), _) => q.strip_prefix("pyspark.sql.functions.").map(str::to_string),
+            // `F.max(..)` with no `F` in the file (a notebook's `%run` setup or another
+            // module's star import defines it): the usual alias.
+            (None, Expr::Attribute(a))
+                if matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "F"
+                    && self.use_site(n).is_some_and(|u| u.reaching.is_empty()))
+                    && crate::api::api().function(a.attr.as_str()).is_some() =>
+            {
+                Some(a.attr.to_string())
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Tree for ColumnTree<'_, '_, '_> {
+    const NAMES_COLUMNS: bool = true;
+
     fn node(&self) -> Node<Self> {
         let (m, e) = (self.model, self.e);
         if e.is_literal_expr() {
@@ -551,6 +863,14 @@ impl Tree for ColumnTree<'_, '_, '_> {
                         _ => Node::Same(x),
                     };
                 }
+                // A sort direction (`.desc()`, `.asc_nulls_last()`): the same value.
+                if let Expr::Attribute(a) = &*c.func
+                    && ORDERINGS.contains(&a.attr.as_str())
+                    && c.arguments.is_empty()
+                    && m.ty_of(&a.value).is_column()
+                {
+                    return Node::Same(self.same(&a.value));
+                }
                 // A row-wise Column method (`CASE` parts, predicates, field access):
                 // an operator over the receiver and its arguments, as in SQL.
                 if let Expr::Attribute(a) = &*c.func
@@ -566,13 +886,10 @@ impl Tree for ColumnTree<'_, '_, '_> {
                             .collect(),
                     );
                 }
-                let Some(q) = m.qualified_name(&c.func) else {
+                let Some(name) = m.spark_function_called(c) else {
                     return Node::Other;
                 };
-                let Some(name) = q.strip_prefix("pyspark.sql.functions.") else {
-                    return Node::Other;
-                };
-                match name {
+                match &*name {
                     _ if name.contains('.') => Node::Other,
                     // A column reference, whatever its argument.
                     "col" | "column" => Node::Other,
@@ -582,7 +899,8 @@ impl Tree for ColumnTree<'_, '_, '_> {
                         None => Node::Other,
                     },
                     _ => Node::Call {
-                        name: name.to_string(),
+                        distinct: false,
+                        name: name.clone(),
                         args: c
                             .arguments
                             .args
@@ -595,6 +913,49 @@ impl Tree for ColumnTree<'_, '_, '_> {
             }
             _ => Node::Other,
         }
+    }
+
+    fn int(&self) -> Option<i64> {
+        let m = self.model;
+        let e = m.value_of(self.e, Hops::DEFAULT);
+        let n = match e {
+            Expr::Call(c) if m.is_spark_function(&c.func, "lit") => c.arguments.args.first()?,
+            e => e,
+        };
+        m.constant(n)?.as_int()?.try_into().ok()
+    }
+
+    fn dates(&self) -> Option<Dates> {
+        let m = self.model;
+        let Expr::Call(c) = m.value_of(self.e, Hops::DEFAULT) else {
+            return None;
+        };
+        let (name, recv) = match &*c.func {
+            Expr::Attribute(a) => (a.attr.as_str(), Some(&*a.value)),
+            Expr::Name(n) => (n.id.as_str(), None),
+            _ => return None,
+        };
+        let text = |e: &Expr| m.exact_text(e).and_then(|t| SqlText::new(&t).dates());
+        let own = match name {
+            "expr" => call_arg(c, 0, "str").and_then(text),
+            // `F.lit("2024-01-01").cast("date")`, `.cast(DateType())`.
+            "cast" | "astype" => match c.arguments.args.first() {
+                Some(Expr::Call(t)) => match &*t.func {
+                    Expr::Name(n) => (n.id.as_str() == "DateType").then_some(Dates::Days),
+                    Expr::Attribute(a) => (a.attr.as_str() == "DateType").then_some(Dates::Days),
+                    _ => None,
+                },
+                Some(t) => text(t),
+                None => None,
+            },
+            _ => is_date_fn(name).then_some(Dates::Days),
+        };
+        let parts = recv.into_iter().chain(c.arguments.args.iter());
+        parts
+            .filter(|e| e.is_call_expr())
+            .filter_map(|e| self.inner(e).dates())
+            .chain(own)
+            .max()
     }
 }
 
@@ -616,18 +977,147 @@ mod tests {
         assert_eq!(kind("collect_list"), AC);
         let growing: Vec<_> = CATALOGUE
             .iter()
-            .filter(|(n, _)| collects(n))
-            .map(|(n, _)| *n)
+            .filter(|(n, _, _)| collects(n))
+            .map(|(n, _, _)| *n)
             .collect();
         assert_eq!(growing, ["array_agg", "collect_list", "collect_set"]);
         assert!(collects("COLLECT_SET") && collects("Array_Agg"));
         assert!(!collects("count") && !collects("explode") && !collects("round"));
-        let names: Vec<_> = CATALOGUE.iter().map(|(n, _)| *n).collect();
+        let names: Vec<_> = CATALOGUE.iter().map(|(n, _, _)| *n).collect();
         let mut sorted = names.clone();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), names.len(), "duplicate catalogue row");
         assert!(names.iter().all(|n| *n == n.to_ascii_lowercase()));
+        // Row properties: random / nondeterministic rows are row-wise.
+        let with = |d: Determinism| -> Vec<&str> {
+            CATALOGUE
+                .iter()
+                .filter(|(_, _, x)| *x == d)
+                .map(|(n, k, _)| {
+                    assert_eq!(*k, FnKind::RowWise, "{n}");
+                    *n
+                })
+                .collect()
+        };
+        assert_eq!(
+            with(Determinism::Random),
+            ["rand", "randn", "random", "randstr", "uniform", "uuid"]
+        );
+        assert_eq!(
+            with(Determinism::Nondeterministic),
+            [
+                "input_file_block_length",
+                "input_file_block_start",
+                "input_file_name",
+                "monotonically_increasing_id",
+                "spark_partition_id",
+            ]
+        );
+        assert_eq!(kind("RAND"), FnKind::RowWise);
+        assert_eq!(determinism("Uuid"), Determinism::Random);
+        assert_eq!(determinism("shuffle"), Determinism::Deterministic);
+        assert_eq!(determinism("round"), Determinism::Deterministic);
+        let ignoring: Vec<_> = CATALOGUE
+            .iter()
+            .filter(|(_, k, _)| {
+                matches!(
+                    k,
+                    FnKind::Aggregate {
+                        ignores_duplicates: true,
+                        ..
+                    }
+                )
+            })
+            .map(|(n, _, _)| *n)
+            .collect();
+        assert_eq!(
+            ignoring,
+            [
+                "any",
+                "any_value",
+                "bit_and",
+                "bit_or",
+                "bool_and",
+                "bool_or",
+                "collect_set",
+                "every",
+                "first",
+                "first_value",
+                "last",
+                "last_value",
+                "max",
+                "min",
+                "some",
+            ]
+        );
+    }
+
+    /// Random orders and nondeterministic values: `df.select(<py>)` and
+    /// `F.expr("<sql>")` agree.
+    #[test]
+    fn random_table() {
+        let order = |items: &[ColumnTree]| items.iter().map(random_order).collect::<Vec<_>>();
+        let nondet = |items: &[ColumnTree]| items.iter().map(nondeterministic).collect::<Vec<_>>();
+        for (py, sql, random, nd) in [
+            (r#"F.rand()"#, "rand()", true, true),
+            (r#"F.randn(42)"#, "RANDN(42)", true, true),
+            (r#"F.rand(seed=7)"#, "random(7)", true, true),
+            // A seed the file does not spell out.
+            (r#"F.rand(seed)"#, "rand({})", true, true),
+            (r#"F.rand() * 100"#, "rand() * 100", true, true),
+            (r#"F.lit(1) + F.rand()"#, "1 + rand()", true, true),
+            (r#"F.uuid()"#, "uuid()", true, true),
+            (r#"F.rand().alias("r")"#, "rand() AS r", true, true),
+            (r#"F.rand().desc()"#, "rand()", true, true),
+            (r#"F.rand().asc_nulls_last()"#, "rand()", true, true),
+            (r#"F.desc(F.rand())"#, "rand()", true, true),
+            (
+                r#"F.round(F.rand() * 10).cast("int")"#,
+                "CAST(round(rand() * 10) AS INT)",
+                true,
+                true,
+            ),
+            (
+                r#"F.uniform(F.lit(0), F.lit(10))"#,
+                "uniform(0, 10)",
+                true,
+                true,
+            ),
+            (r#"F.expr("rand() * 2")"#, "rand() * 2", true, true),
+            (r#"F.col("ts") + F.rand()"#, "ts + rand()", false, true),
+            (
+                r#"F.monotonically_increasing_id()"#,
+                "monotonically_increasing_id()",
+                false,
+                true,
+            ),
+            (
+                r#"F.monotonically_increasing_id() + F.rand()"#,
+                "monotonically_increasing_id() + rand()",
+                false,
+                true,
+            ),
+            (
+                r#"F.spark_partition_id()"#,
+                "spark_partition_id()",
+                false,
+                true,
+            ),
+            (r#"F.input_file_name()"#, "input_file_name()", false, true),
+            (r#"F.sum(F.rand())"#, "sum(rand())", false, true),
+            (r#"F.lit(1)"#, "1", false, false),
+            (r#""ts""#, "ts", false, false),
+            (r#"F.year("ts")"#, "year(ts)", false, false),
+            (r#"F.shuffle("xs")"#, "shuffle(xs)", false, false),
+        ] {
+            assert_eq!(
+                both(py, sql, order),
+                [vec![random], vec![random]],
+                "{py} / {sql}"
+            );
+            assert_eq!(both(py, sql, nondet), [vec![nd], vec![nd]], "{py} / {sql}");
+        }
     }
 
     /// Whether `df.select(<py>)`, `df.selectExpr("<sql>")` and
@@ -850,6 +1340,16 @@ mod tests {
                 r#"F.approx_count_distinct("a"), F.count("b")"#,
                 "approx_count_distinct(a), count(b)",
                 [vec![], vec![]],
+            ),
+            (
+                r#"F.sum_distinct("a"), F.count("b"), F.countDistinct("c", "d")"#,
+                "sum(DISTINCT a), count(ALL b), COUNT(DISTINCT `D`, c)",
+                [vec!["1 args", "2 args"], vec!["a", "c,d"]],
+            ),
+            (
+                r#"F.when(F.countDistinct("a") > 1, 1).alias("many")"#,
+                "CASE WHEN count(DISTINCT a) > 1 THEN 1 END AS many",
+                [vec!["1 args"], vec!["a"]],
             ),
         ] {
             let want = want.map(|w| w.into_iter().map(String::from).collect::<Vec<_>>());

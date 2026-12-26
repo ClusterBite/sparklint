@@ -89,11 +89,6 @@ impl<'e> SparkCall<'e> {
         self.receiver_ty.size()
     }
 
-    /// The receiver fits in driver memory: `self.size().fits_driver()`.
-    pub fn driver_sized(&self) -> bool {
-        self.receiver_ty.driver_sized()
-    }
-
     /// Positional arguments.
     pub fn args(&self) -> &'e [Expr] {
         &self.call.arguments.args

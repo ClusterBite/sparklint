@@ -14,6 +14,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::annotation::Annotation;
 use crate::api::{self, canonical_qualified};
 use crate::evidence::{self, Evidence};
+use crate::facts::{Facts, Params};
+use crate::look_alike;
 use crate::model::*;
 use crate::types::{Elem, Ty, TypeInfo};
 use crate::values::{Put, Store};
@@ -27,6 +29,10 @@ pub fn build_model<'a>(
     opts: SemanticOptions,
     external: &'a dyn SummaryProvider,
 ) -> SemanticModel<'a> {
+    let opts = SemanticOptions {
+        heuristics: opts.heuristics && look_alike::names_mean_spark(module),
+        ..opts
+    };
     // Pass 1: compute summaries.
     let mut pass1 = Walker::run(module, source_len, opts.clone(), external, Prior::default());
     // Usage evidence needs every use of a binding, so it is read off pass 1. A value
@@ -48,10 +54,14 @@ pub fn build_model<'a>(
         }
     }
     prior.class_attrs = pass1.class_attrs.clone();
+    prior.subclasses = std::mem::take(&mut pass1.subclasses);
+    prior.abstract_classes = std::mem::take(&mut pass1.abstract_classes);
     prior.arg_evidence = pass1.arg_evidence.clone();
     prior.callbacks = pass1.callbacks.clone();
     prior.pandas_used = pandas_used;
     prior.stored_counts = Some(pass1.stored_counts());
+    prior.holder_uses = Some(pass1.all_holder_uses());
+    prior.views = std::mem::take(&mut pass1.views);
     drop(pass1);
     // Pass 2: the final model.
     let mut m = Walker::run(module, source_len, opts, external, prior);
@@ -82,6 +92,8 @@ struct Walker<'a> {
     /// Function summary index for the function body currently being walked.
     current_function: Option<usize>,
     module_name: Option<String>,
+    /// See [`look_alike::own_classes`].
+    own_classes: FxHashSet<String>,
 }
 
 fn kind_tag(k: BindingKind) -> u8 {
@@ -121,6 +133,7 @@ impl<'a> Walker<'a> {
             pending_attr: None,
             current_function: None,
             module_name,
+            own_classes: look_alike::own_classes(module),
         };
         w.visit_body(&module.body);
         while let Some((def, scope)) = w.deferred.pop_front() {
@@ -362,6 +375,59 @@ impl<'a> Walker<'a> {
         self.m.branches.push(BranchInfo { range, arms });
     }
 
+    /// The names `test` proves are not `None` when it is `holds`: `x`, `x is not None`,
+    /// `isinstance(x, C)`, through `not` / `and` / `or`.
+    fn proven_names<'e>(test: &'e Expr, holds: bool, out: &mut Vec<&'e ast::ExprName>) {
+        match test {
+            Expr::Name(n) if holds => out.push(n),
+            Expr::Named(n) => {
+                if let (Expr::Name(t), true) = (&*n.target, holds) {
+                    out.push(t);
+                }
+            }
+            Expr::UnaryOp(u) if u.op == ast::UnaryOp::Not => {
+                Self::proven_names(&u.operand, !holds, out)
+            }
+            Expr::BoolOp(b) if (b.op == ast::BoolOp::And) == holds => {
+                for v in &b.values {
+                    Self::proven_names(v, holds, out);
+                }
+            }
+            Expr::Compare(c) => {
+                if let Some((Expr::Name(n), op, Expr::NoneLiteral(_))) = c.as_single() {
+                    let not_none = matches!(op, ast::CmpOp::IsNot | ast::CmpOp::NotEq);
+                    let none = matches!(op, ast::CmpOp::Is | ast::CmpOp::Eq);
+                    if (not_none && holds) || (none && !holds) {
+                        out.push(n);
+                    }
+                }
+            }
+            Expr::Call(c) if holds => {
+                if matches!(&*c.func, Expr::Name(f) if f.id.as_str() == "isinstance")
+                    && let Some(Expr::Name(n)) = c.arguments.args.first()
+                {
+                    out.push(n);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `region` only runs when `test` (already visited) is `holds`.
+    fn push_not_none(&mut self, test: &Expr, holds: bool, region: Option<TextRange>) {
+        let Some(region) = region else { return };
+        let mut names = Vec::new();
+        Self::proven_names(test, holds, &mut names);
+        for n in names {
+            let reaching = self.lookup(n.id.as_str());
+            self.m.not_none.push(NotNone {
+                name: n.id.to_string(),
+                reaching,
+                region,
+            });
+        }
+    }
+
     /// Early exits in `body`: an `if`/`match` statement with an arm that ends in
     /// `return`/`raise`/`continue`/`break` and code after it in the same block. The
     /// exiting arms and the rest of the block never run in one pass; the other arms
@@ -446,6 +512,11 @@ impl<'a> Walker<'a> {
         kind: BindingKind,
         stmt_range: TextRange,
     ) {
+        if let Some(v) = value
+            && !target.is_name_expr()
+        {
+            self.m.stored_values.insert(v.range());
+        }
         match target {
             Expr::Name(n) => {
                 let qualified = value.and_then(|v| match v {
@@ -579,6 +650,7 @@ impl<'a> Walker<'a> {
 
     fn qualified_of_annotation_name(&self, e: &Expr) -> Option<String> {
         match e {
+            Expr::Name(n) if self.own_classes.contains(n.id.as_str()) => Some(format!(".{}", n.id)),
             Expr::Name(n) => {
                 let reaching = self.lookup(n.id.as_str());
                 if reaching.is_empty() {
@@ -629,10 +701,10 @@ impl<'a> Walker<'a> {
                 Expr::Call(c) => &*c.func,
                 other => other,
             };
+            // `@string_udf`, a factory held in a name.
+            is_udf |= self.m.ty_of(&d.expression).ty == Ty::UdfFactory;
             match self.m.qualified_name(callee).as_deref() {
-                Some("pyspark.sql.functions.udf" | "pyspark.sql.functions.pandas_udf") => {
-                    is_udf = true
-                }
+                Some(q) if crate::callback::makes_udf(q) => is_udf = true,
                 Some("builtins.staticmethod") => is_static = true,
                 Some("builtins.classmethod") => is_classmethod = true,
                 _ => {}
@@ -709,6 +781,8 @@ impl<'a> Walker<'a> {
                 returns: TypeInfo::UNKNOWN,
                 has_return_value: false,
                 annotated_return,
+                returned_rows: None,
+                walked: false,
                 is_udf,
                 range: f.range,
             });
@@ -745,6 +819,118 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// The bases of class `c` ([`SemanticModel::may_be_overridden`]).
+    fn record_bases(&mut self, c: &'a ast::StmtClassDef, scope: ScopeId) {
+        let abstract_name = |m: &SemanticModel, e: &Expr| {
+            m.qualified_name(e).is_some_and(|q| {
+                let last = q.rsplit('.').next().unwrap_or_default();
+                matches!(last, "ABC" | "ABCMeta" | "Protocol")
+            })
+        };
+        let bases = c.arguments.iter().flat_map(|a| &a.args);
+        let given = (c.arguments.iter().flat_map(|a| &a.keywords)).map(|k| &k.value);
+        let abstract_method = c.body.iter().any(|s| {
+            matches!(s, Stmt::FunctionDef(f) if f.decorator_list.iter().any(|d| {
+                match &d.expression {
+                    Expr::Name(n) => n.id.as_str() == "abstractmethod",
+                    Expr::Attribute(a) => a.attr.as_str() == "abstractmethod",
+                    _ => false,
+                }
+            }))
+        });
+        if abstract_method
+            || bases.clone().chain(given).any(|e| match e {
+                Expr::Subscript(s) => abstract_name(&self.m, &s.value),
+                e => abstract_name(&self.m, e),
+            })
+        {
+            self.m.abstract_classes.insert(scope);
+        }
+        for b in bases {
+            if let Expr::Name(n) = b
+                && let [b] = self.m.reaching(n)
+                && let Some(base) = self.m.bindings[*b as usize].def_scope
+            {
+                let subs = self.m.subclasses.entry(base).or_default();
+                if !subs.contains(&scope) {
+                    subs.push(scope);
+                }
+            }
+        }
+    }
+
+    /// The facts of the frame `value`, assigned to `n`, when that runs in a loop and builds
+    /// on what `n` held: `out = out.union(few)` adds a few rows each time, how many is not
+    /// counted; `out = out.union(out)` and `out = out.crossJoin(few)` multiply them.
+    fn grown(&self, n: &ast::ExprName, value: &Expr, facts: Facts) -> Facts {
+        let few = facts.few_rows_when().is_some();
+        let loops = self.m.loops_at(n.range.start());
+        if !few || loops.is_empty() {
+            return facts;
+        }
+        let name = n.id.as_str();
+        let (mut e, mut adds) = (value, false);
+        while let Expr::Call(c) = e
+            && let Expr::Attribute(a) = &*c.func
+        {
+            let args = || {
+                let keywords = c.arguments.keywords.iter().map(|k| &k.value);
+                c.arguments.args.iter().chain(keywords)
+            };
+            let within = |e: &Expr| crate::columns::mentions_name(e, name);
+            match a.attr.as_str() {
+                "crossJoin" if within(&a.value) || args().any(within) => {
+                    return facts.without_row_counts();
+                }
+                "union" | "unionAll" | "unionByName" => {
+                    let (left, right) = (within(&a.value), args().any(within));
+                    if left && right {
+                        // Eight rounds of a few written rows: still a count.
+                        let rounds = loops.iter().try_fold(1u64, |all, l| {
+                            let iter = self.m.loop_nodes.get(&l.range).and_then(|n| n.iter);
+                            let counted = match iter {
+                                Some(Expr::Call(c))
+                                    if self.m.qualified_name(&c.func).as_deref()
+                                        == Some("builtins.range") =>
+                                {
+                                    self.m.range_rows(c)
+                                }
+                                _ => self.m.loop_times(l).count(),
+                            };
+                            all.checked_mul(counted?)
+                        });
+                        let before = (self.lookup(name).iter())
+                            .map(|b| &self.m.bindings[*b as usize])
+                            .filter(|b| !loops[0].range.contains(b.range.start()))
+                            .map(|b| b.ty.bounded())
+                            .try_fold(0, |most, rows| Some(rows?.max(most)));
+                        let most = rounds
+                            .and_then(|r| 1u64.checked_shl(u32::try_from(r).ok()?))
+                            .zip(before)
+                            .and_then(|(times, rows)| rows.checked_mul(times))
+                            .filter(|n| *n <= crate::origin::SMALL_RANGE as u64);
+                        return match most {
+                            Some(n) => Facts {
+                                bounded: Some(n),
+                                ..facts
+                            },
+                            None => facts.without_row_counts(),
+                        };
+                    }
+                    adds |= left || right;
+                }
+                // Cut to size again.
+                "limit" => return facts,
+                _ => {}
+            }
+            e = &a.value;
+        }
+        Facts {
+            bounded: facts.bounded.map(|b| if adds { u64::MAX } else { b }),
+            ..facts
+        }
+    }
+
     fn visit_annotation_expr(&mut self, e: &'a Expr) {
         // Record uses of names in (non-string) annotations.
         self.visit_expr(e);
@@ -758,8 +944,11 @@ impl<'a> Walker<'a> {
         self.loop_nesting = 0;
         self.current_function = self.m.func_by_scope.get(&fscope).copied();
         if let Some(i) = self.current_function {
-            self.m.functions[i].returns = TypeInfo::UNKNOWN;
-            self.m.functions[i].has_return_value = false;
+            let f = &mut self.m.functions[i];
+            f.returns = TypeInfo::UNKNOWN;
+            f.has_return_value = false;
+            f.returned_rows = None;
+            f.walked = false;
         }
         let parent = self.m.scopes[fscope as usize]
             .parent
@@ -786,13 +975,23 @@ impl<'a> Walker<'a> {
                 .len()
                 .saturating_sub(usize::from(is_plain_method)),
         );
-        let arg_evidence = self
-            .m
-            .prior
-            .arg_evidence
-            .get(&fscope)
-            .cloned()
-            .unwrap_or_default();
+        // Spark runs a UDF's body on Python values: neither the Columns the UDF is
+        // called with nor a `Column` annotation say what a parameter holds there.
+        let on_executors = self
+            .current_function
+            .is_some_and(|i| self.m.functions[i].is_udf)
+            || self.m.callbacks.executor_defs.contains(&fscope)
+            || self.m.prior.callbacks.executor_defs.contains(&fscope);
+        let arg_evidence = if on_executors {
+            Vec::new()
+        } else {
+            self.m
+                .prior
+                .arg_evidence
+                .get(&fscope)
+                .cloned()
+                .unwrap_or_default()
+        };
         let mut summary_params = Vec::new();
         for (i, p) in f.parameters.iter_non_variadic_params().enumerate() {
             let name = p.parameter.name.as_str();
@@ -801,6 +1000,7 @@ impl<'a> Walker<'a> {
                 .annotation
                 .as_ref()
                 .and_then(|a| self.resolve_annotation(a))
+                .filter(|t| !(on_executors && t.is_column()))
                 .unwrap_or(TypeInfo::UNKNOWN);
             if ti.is_unknown() && i == 0 && is_plain_method {
                 ti = TypeInfo::certain(Ty::Instance(parent));
@@ -838,6 +1038,9 @@ impl<'a> Walker<'a> {
                 }
             }
             summary_params.push((name.to_string(), ti));
+            if ti.is_dataframe() {
+                ti.facts.few_when = Params::one(fscope, i);
+            }
             self.add_binding(
                 name,
                 BindingKind::Param,
@@ -878,11 +1081,14 @@ impl<'a> Walker<'a> {
             self.m.functions[i].params = summary_params;
         }
         self.visit_body(&f.body);
-        if contains_yield(&f.body)
-            && let Some(i) = self.current_function
-        {
-            self.m.functions[i].returns = TypeInfo::UNKNOWN;
-            self.m.functions[i].has_return_value = true;
+        if let Some(i) = self.current_function {
+            let s = &mut self.m.functions[i];
+            if contains_yield(&f.body) {
+                s.returns = TypeInfo::UNKNOWN;
+                s.has_return_value = true;
+                s.returned_rows = None;
+            }
+            s.walked = true;
         }
         self.scope = saved_scope;
         self.current_function = saved_fn;
@@ -1007,6 +1213,7 @@ impl<'a> Walker<'a> {
                     TypeInfo::certain(Ty::Object),
                     Some(cscope),
                 );
+                self.record_bases(c, cscope);
                 let saved = self.scope;
                 self.scope = cscope;
                 self.visit_body(&c.body);
@@ -1023,8 +1230,21 @@ impl<'a> Walker<'a> {
                 if let Some(i) = self.current_function
                     && self.func_scope_of(self.scope) == self.m.functions[i].scope
                 {
+                    // `return None` hands on no rows.
+                    let rows = r
+                        .value
+                        .as_deref()
+                        .filter(|_| {
+                            (self.m.functions[i].annotated_return).is_some_and(|a| a.is_dataframe())
+                                && t.is_some_and(|t| t.ty != Ty::NoneTy)
+                        })
+                        .map(|v| self.m.frame_facts(v).row_counts());
                     let f = &mut self.m.functions[i];
-                    let t = t.unwrap_or(TypeInfo::certain(Ty::NoneTy));
+                    if let Some(rows) = rows {
+                        f.returned_rows = Some(f.returned_rows.map_or(rows, |r| r.meet(rows)));
+                    }
+                    let mut t = t.unwrap_or(TypeInfo::certain(Ty::NoneTy));
+                    t.facts.few_when = t.facts.few_rows_when().filter(|_| t.is_dataframe());
                     if f.has_return_value {
                         f.returns = f.returns.join(t);
                     } else {
@@ -1046,7 +1266,13 @@ impl<'a> Walker<'a> {
             }
             Stmt::Assign(a) => {
                 self.visit_expr(&a.value);
-                let ti = self.m.ty_of(&a.value);
+                self.chained_cache_markers(&a.value, stmt);
+                let mut ti = self.m.ty_of(&a.value);
+                if let [Expr::Name(n)] = &*a.targets
+                    && ti.is_dataframe()
+                {
+                    ti.facts = self.grown(n, &a.value, ti.facts);
+                }
                 for t in &a.targets {
                     if let Expr::Subscript(s) = t
                         && let n @ Expr::Name(_) = &*s.value
@@ -1207,6 +1433,17 @@ impl<'a> Walker<'a> {
                     branches.push(&clause.body);
                 }
                 self.push_branch(i.range, &branches);
+                let mut test = Some(&*i.test);
+                for (n, body) in branches.iter().enumerate() {
+                    let region = Self::block_range(body);
+                    match test {
+                        Some(t) => self.push_not_none(t, true, region),
+                        // A plain `else`: the one test before it failed.
+                        None if n == 1 => self.push_not_none(&i.test, false, region),
+                        None => {}
+                    }
+                    test = i.elif_else_clauses.get(n).and_then(|c| c.test.as_ref());
+                }
                 self.visit_branches(&branches, has_else);
             }
             Stmt::With(w) => {
@@ -1282,6 +1519,9 @@ impl<'a> Walker<'a> {
                 self.visit_body(&t.finalbody);
             }
             Stmt::Assert(a) => {
+                if let Some(n) = counted_as_one(&a.test) {
+                    self.m.asserted_one_row.insert(n.range.start());
+                }
                 self.visit_expr(&a.test);
                 if let Some(m) = &a.msg {
                     self.visit_expr(m);
@@ -1290,6 +1530,7 @@ impl<'a> Walker<'a> {
             Stmt::Import(_) | Stmt::ImportFrom(_) => self.visit_import(stmt),
             Stmt::Global(g) => {
                 for n in &g.names {
+                    self.m.global_writes.insert(n.as_str().to_string());
                     self.globals[self.scope as usize].insert(n.as_str().to_string());
                 }
             }
@@ -1297,8 +1538,43 @@ impl<'a> Walker<'a> {
             Stmt::Expr(e) => {
                 self.visit_expr(&e.value);
                 self.cache_marker(&e.value, stmt);
+                self.chained_cache_markers(&e.value, stmt);
             }
             Stmt::Pass(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::IpyEscapeCommand(_) => {}
+        }
+    }
+
+    /// `df.cache().count()`: the cache step inside a longer expression marks `df` too, as
+    /// `df.cache()` on a line of its own does. Not where it may not run (`x if c else y`,
+    /// `a and b`, a lambda) or runs per item.
+    fn chained_cache_markers(&mut self, value: &'a Expr, stmt: &'a Stmt) {
+        struct Chained<'a>(Vec<&'a Expr>);
+        impl<'a> Visitor<'a> for Chained<'a> {
+            fn visit_expr(&mut self, e: &'a Expr) {
+                match e {
+                    Expr::Lambda(_)
+                    | Expr::If(_)
+                    | Expr::BoolOp(_)
+                    | Expr::ListComp(_)
+                    | Expr::SetComp(_)
+                    | Expr::DictComp(_)
+                    | Expr::Generator(_) => return,
+                    Expr::Call(c) => {
+                        if let Expr::Attribute(a) = &*c.func
+                            && let inner @ Expr::Call(_) = &*a.value
+                        {
+                            self.0.push(inner);
+                        }
+                    }
+                    _ => {}
+                }
+                visitor::walk_expr(self, e);
+            }
+        }
+        let mut found = Chained(Vec::new());
+        found.visit_expr(value);
+        for inner in found.0 {
+            self.cache_marker(inner, stmt);
         }
     }
 
@@ -1404,12 +1680,17 @@ impl<'a> Walker<'a> {
             .iter()
             .any(|b| self.m.bindings[*b as usize].kind == BindingKind::FunctionDef)
         {
+            let args = c.arguments.args.iter();
+            let items = args
+                .map(|a| self.m.item_count(a, crate::Hops::DEFAULT).at_most())
+                .collect();
             self.m.calls.insert(
                 n.range.start(),
                 CallSite {
                     call: c.range(),
                     name: n.range,
                     args: tys.clone(),
+                    items,
                 },
             );
         }
@@ -1421,6 +1702,7 @@ impl<'a> Walker<'a> {
     /// bound to a lambda and a same-file def (typed from the next pass).
     fn record_callback(&mut self, c: &'a ast::ExprCall) {
         use crate::callback::Passes;
+        self.record_executor_def(c);
         let Some(site) = self.m.callback_where(c, |r| {
             !matches!(r.passes, Passes::Unknown | Passes::Batches)
         }) else {
@@ -1466,6 +1748,89 @@ impl<'a> Walker<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `isinstance(x, pl.DataFrame)`: the code expects an object of another library.
+    fn record_foreign_test(&mut self, c: &'a ast::ExprCall) {
+        let [Expr::Name(x), classes] = &*c.arguments.args else {
+            return;
+        };
+        if self.m.qualified_name(&c.func).as_deref() != Some("builtins.isinstance") {
+            return;
+        }
+        let classes = match classes {
+            Expr::Tuple(t) => &t.elts[..],
+            one => std::slice::from_ref(one),
+        };
+        let foreign = classes.iter().any(|k| {
+            self.m
+                .qualified_name(k)
+                .is_some_and(|q| crate::infer::is_foreign_class(&q))
+        });
+        if foreign {
+            for b in self.m.reaching(x).to_vec() {
+                let at = self.m.bindings[b as usize].range;
+                self.m.foreign_tested.insert(at);
+            }
+        }
+    }
+
+    /// A same-file def handed to Spark to run on the executors: `udf(f)`,
+    /// `udf("int")(f)`, `spark.udf.register("n", Tools.clean)`, `rdd.map(f)`.
+    fn record_executor_def(&mut self, c: &'a ast::ExprCall) {
+        use crate::callback::Runs;
+        // The def is looked up first: the receiver is typed only for a call that is
+        // given one.
+        let mut defs: Vec<(TextRange, ScopeId)> = Vec::new();
+        for a in c
+            .arguments
+            .args
+            .iter()
+            .chain(c.arguments.keywords.iter().map(|k| &k.value))
+        {
+            defs.extend(self.defs_named(a).into_iter().map(|s| (a.range(), s)));
+        }
+        if defs.is_empty() {
+            return;
+        }
+        let site = self
+            .m
+            .callback_where(c, |r| !matches!(r.runs, Runs::Driver | Runs::PerMicroBatch));
+        let func = match site {
+            Some(s) => s.func,
+            None if self.m.ty_of(&c.func).ty == Ty::UdfFactory => c.arguments.args.first(),
+            None => return,
+        };
+        let Some(func) = func else { return };
+        for (at, s) in defs {
+            if at == func.range() {
+                self.m.callbacks.executor_defs.insert(s);
+            }
+        }
+    }
+
+    /// The same-file defs `e` names: `f`, or `Tools.clean` of a class defined here.
+    fn defs_named(&self, e: &Expr) -> Vec<ScopeId> {
+        // The arguments are visited after the call: look the name up.
+        let named = |name: &str, kind: BindingKind| -> Vec<ScopeId> {
+            self.lookup(name)
+                .into_iter()
+                .map(|b| &self.m.bindings[b as usize])
+                .filter(|b| b.kind == kind)
+                .filter_map(|b| b.def_scope)
+                .collect()
+        };
+        match e {
+            Expr::Name(n) => named(n.id.as_str(), BindingKind::FunctionDef),
+            Expr::Attribute(a) => match &*a.value {
+                Expr::Name(n) => named(n.id.as_str(), BindingKind::ClassDef)
+                    .into_iter()
+                    .filter_map(|c| self.m.class_method(c, a.attr.as_str()))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
         }
     }
 
@@ -1529,7 +1894,19 @@ impl<'a> Visitor<'a> for Walker<'a> {
 
     fn visit_body(&mut self, body: &'a [Stmt]) {
         self.push_early_exits(body);
-        visitor::walk_body(self, body);
+        for (i, stmt) in body.iter().enumerate() {
+            self.visit_stmt(stmt);
+            // The rest of the block only runs when the assert held / the exit was
+            // not taken.
+            let rest = || Self::block_range(&body[i + 1..]);
+            match stmt {
+                Stmt::Assert(a) => self.push_not_none(&a.test, true, rest()),
+                Stmt::If(s) if s.elif_else_clauses.is_empty() && Self::terminates(&s.body) => {
+                    self.push_not_none(&s.test, false, rest())
+                }
+                _ => {}
+            }
+        }
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
@@ -1576,6 +1953,11 @@ impl<'a> Visitor<'a> for Walker<'a> {
                     if a.attr.as_str() == "partitionBy" {
                         self.m.partition_calls.insert(c.range(), c);
                     }
+                    if crate::transform::frame_row(a.attr.as_str())
+                        .is_some_and(|r| r.narrow.is_some())
+                    {
+                        self.m.frame_steps.insert(c.range(), c);
+                    }
                 }
                 self.visit_expr(&c.func);
                 self.pending_attr = None;
@@ -1587,6 +1969,33 @@ impl<'a> Visitor<'a> for Walker<'a> {
                     self.visit_expr(&k.value);
                 }
                 self.record_call_evidence(c);
+                self.record_foreign_test(c);
+                // Typed only when an argument can hold a test on a Column.
+                let args = || c.arguments.args.iter();
+                let mut given = args().chain(c.arguments.keywords.iter().map(|k| &k.value));
+                if given
+                    .any(|x| !x.is_literal_expr() && !x.is_name_expr() && !x.is_attribute_expr())
+                    && self.m.ty_of(expr).ty.is_spark()
+                {
+                    self.m.spark_args.push(c.arguments.range());
+                }
+                if self
+                    .m
+                    .qualified_name(&c.func)
+                    .as_deref()
+                    .and_then(crate::pipeline::function)
+                    .is_some_and(|f| f.starts_with("expect"))
+                {
+                    self.m.expectations.extend(&c.arguments.args);
+                    let named = c.arguments.keywords.iter().map(|k| &k.value);
+                    self.m.expectations.extend(named);
+                }
+                if let Some((name, facts)) = self.m.registered_view(c) {
+                    // A loop body is walked twice: the last answer for a call counts.
+                    let made = self.m.views.entry(name).or_default();
+                    made.retain(|(r, _)| *r != c.range());
+                    made.push((c.range(), facts));
+                }
             }
             Expr::Lambda(l) => {
                 if let Some(p) = &l.parameters {
@@ -1666,7 +2075,23 @@ impl<'a> Visitor<'a> for Walker<'a> {
                 );
                 self.scope = saved;
             }
+            Expr::BoolOp(b) => {
+                self.pending_attr = None;
+                let end = b.values.last().map(Ranged::end);
+                for (i, v) in b.values.iter().enumerate() {
+                    self.visit_expr(v);
+                    if let (Some(next), Some(end)) = (b.values.get(i + 1), end) {
+                        self.push_not_none(
+                            v,
+                            b.op == ast::BoolOp::And,
+                            Some(TextRange::new(next.start(), end)),
+                        );
+                    }
+                }
+            }
             Expr::If(x) => {
+                self.push_not_none(&x.test, true, Some(x.body.range()));
+                self.push_not_none(&x.test, false, Some(x.orelse.range()));
                 self.push_branch_arms(x.range, vec![vec![x.body.range()], vec![x.orelse.range()]]);
                 self.pending_attr = None;
                 visitor::walk_expr(self, expr)
@@ -1676,6 +2101,29 @@ impl<'a> Visitor<'a> for Walker<'a> {
                 visitor::walk_expr(self, expr)
             }
         }
+    }
+}
+
+/// The name in `<name>.count() == 1`.
+fn counted_as_one(test: &Expr) -> Option<&ast::ExprName> {
+    let Expr::Compare(c) = test else { return None };
+    if *c.ops != [ast::CmpOp::Eq] {
+        return None;
+    }
+    let (count, one) = match &*c.operands {
+        [a, b] if a.is_call_expr() => (a, b),
+        [a, b] => (b, a),
+        _ => return None,
+    };
+    if crate::constant::int_literal(one) != Some(1) {
+        return None;
+    }
+    let Expr::Call(call) = count else { return None };
+    match &*call.func {
+        Expr::Attribute(a) if a.attr.as_str() == "count" && call.arguments.is_empty() => {
+            a.value.as_name_expr()
+        }
+        _ => None,
     }
 }
 
@@ -1750,7 +2198,10 @@ fn param_evidence(body: &[Stmt], params: &[&str]) -> FxHashMap<String, Ty> {
 fn pandas_used_bindings(m: &SemanticModel) -> FxHashMap<TextRange, bool> {
     (0..m.bindings().len() as BindingId)
         .filter_map(|b| {
-            let e = Evidence::of_attrs(m.binding_uses(b).filter_map(|u| u.attr.as_deref()));
+            let e = Evidence::of_attrs(
+                m.binding_uses(b)
+                    .filter_map(|u| Some((u.attr.as_deref()?, u.called))),
+            );
             e.has_pandas()
                 .then(|| (m.binding(b).range, e.verdict() == Some(Ty::PandasFrame)))
         })

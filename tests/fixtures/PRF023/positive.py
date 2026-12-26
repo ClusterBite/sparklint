@@ -8,6 +8,10 @@ wide = df.groupBy("year").pivot("course").sum("earnings")  # expect: PRF023
 wide2 = df.groupBy("year").pivot(F.col("course")).agg(F.sum("x"))  # expect: PRF023
 wide3 = df.groupBy("year").pivot("course", None).count()  # expect: PRF023
 wide4 = df.groupBy("year").pivot(pivot_col="course").count()  # expect: PRF023
+# A name bound only to None is no values either.
+NO_VALUES = None
+wide6 = df.groupBy("year").pivot("course", NO_VALUES).count()  # expect: PRF023
+wide7 = df.groupBy("year").pivot("course", values=NO_VALUES).count()  # expect: PRF023
 
 grouped = df.groupBy("year", "region")
 wide5 = grouped.pivot("course").sum("earnings")  # expect: PRF023

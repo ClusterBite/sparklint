@@ -31,7 +31,7 @@
 //! the same way.
 
 use ruff_python_ast::{self as ast, Expr};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::model::{BindingId, BindingKind, SemanticModel};
 use crate::returns::{self, Items as BuiltinItems};
@@ -314,6 +314,65 @@ impl<'a> SemanticModel<'a> {
     pub fn stores(&self, b: BindingId) -> impl Iterator<Item = &Store<'a>> {
         self.binding_uses(b)
             .filter_map(|u| self.stores.get(&u.range.start()))
+    }
+
+    /// The stores into the container binding `b` holds that are written before `at`, in
+    /// source order, and whether they are everything that was done to it: no removal, no
+    /// store that is not recorded, none further down that runs before `at` all the same (in
+    /// a loop around both, in another function). Stores in a branch that excludes `at` are
+    /// left out. While the model is being built the uses after the current statement are
+    /// not known: the stores walked so far are given, and a container that is touched at
+    /// all is never complete.
+    pub(crate) fn stores_before(&self, b: BindingId, at: TextSize) -> (Vec<&Store<'a>>, bool) {
+        let start = |s: &Store| s.container.range().start();
+        let reached =
+            |s: &&Store| matches!(s.container, Expr::Name(n) if self.reaching(n).contains(&b));
+        let mut found: Vec<&Store<'a>> = if self.uses_final {
+            self.stores(b).collect()
+        } else {
+            self.stores.values().filter(reached).collect()
+        };
+        if found.is_empty() && self.uses_final && !self.touched(b) {
+            return (found, true);
+        }
+        found.retain(|s| !self.mutually_exclusive(start(s), at));
+        found.sort_by_key(|s| start(s));
+        let runs_first = |s: &Store| {
+            self.function_scope_at(start(s)) != self.function_scope_at(at)
+                || (self.loops_at(start(s)).iter()).any(|l| l.contains_in_body(at))
+        };
+        let later = found.iter().any(|s| start(s) >= at && runs_first(s));
+        found.retain(|s| start(s) < at);
+        (found, !later && !self.touched(b))
+    }
+
+    /// Something other than a recorded store changes the container binding `b` holds (a
+    /// removal, `d[k] += v` on a slice). Any store at all while the model is being built.
+    fn touched(&self, b: BindingId) -> bool {
+        if !self.uses_final {
+            let binding = self.binding(b);
+            let key = (binding.range, binding.kind);
+            let counts = self.prior.stored_counts.as_ref();
+            return counts.is_none_or(|m| m.contains_key(&key));
+        }
+        self.binding_uses(b).any(|u| {
+            let at = u.range.start();
+            !self.stores.contains_key(&at)
+                && (self.item_stores.contains(&at)
+                    || (u.called
+                        && u.attr.as_deref().is_some_and(|a| {
+                            CONTAINER_MUTATORS.contains(&a) || CONTAINER_REMOVERS.contains(&a)
+                        })))
+        })
+    }
+
+    /// The code at `a` ran whenever the code at `b`, further down, does: the same function,
+    /// no branch and no loop around `a` that is not around `b` too.
+    pub(crate) fn runs_with(&self, a: TextSize, b: TextSize) -> bool {
+        let steps = self.branch_path(b);
+        self.function_scope_at(a) == self.function_scope_at(b)
+            && self.branch_path(a).iter().all(|s| steps.contains(s))
+            && self.loops_at(a).iter().all(|l| l.contains_in_body(b))
     }
 
     /// For an augmented assignment binding (`acc += part`): the target as read (a
@@ -873,7 +932,6 @@ mod tests {
     use super::*;
     use crate::{NoSummaries, SemanticOptions};
     use ruff_python_ast::visitor::{self, Visitor};
-    use ruff_text_size::TextSize;
 
     struct LastName<'a> {
         name: &'a str,

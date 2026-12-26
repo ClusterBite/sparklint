@@ -27,12 +27,21 @@ pub enum Use {
 }
 
 /// What the use `x.<attr>` says about `x`; `call` is the call when the attribute is
-/// called (`x.<attr>(..)`).
+/// called (`x.<attr>(..)`). A DataFrame method that is only read (`entry.alias`) is a
+/// field of some other object.
 pub fn of_use(attr: &str, call: Option<&ast::ExprCall>) -> Option<Use> {
     if call.is_some_and(|c| call_shape_rules_out_dataframe(attr, c)) {
         return None;
     }
+    of_access(attr, call.is_some())
+}
+
+/// [`of_use`] when only whether the attribute is `called` is known.
+fn of_access(attr: &str, called: bool) -> Option<Use> {
     if DATAFRAME_ONLY_METHODS.contains(&attr) {
+        if !called && !DATAFRAME_PROPERTIES.contains(&attr) {
+            return None;
+        }
         Some(Use::DataFrame)
     } else if SESSION_ONLY_ATTRS.contains(&attr) {
         Some(Use::Session)
@@ -81,11 +90,12 @@ impl Evidence {
         }
     }
 
-    /// The evidence of plain attribute uses (`x.attr`, call shapes not seen).
-    pub fn of_attrs<'a>(attrs: impl IntoIterator<Item = &'a str>) -> Evidence {
+    /// The evidence of attribute uses: the name and whether it is called (call shapes
+    /// not seen).
+    pub fn of_attrs<'a>(attrs: impl IntoIterator<Item = (&'a str, bool)>) -> Evidence {
         let mut e = Evidence::default();
-        for a in attrs {
-            e.add(of_use(a, None));
+        for (a, called) in attrs {
+            e.add(of_access(a, called));
         }
         e
     }
@@ -188,6 +198,18 @@ pub const DATAFRAME_ONLY_METHODS: &[&str] = &[
     "approxQuantile",
 ];
 
+/// The members of [`DATAFRAME_ONLY_METHODS`] that are properties.
+const DATAFRAME_PROPERTIES: &[&str] = &["writeStream", "isStreaming"];
+
+/// Members of a `StreamingQuery` that are no plausible column names: a value used with
+/// one is a query, not a frame.
+pub const QUERY_ONLY_ATTRS: &[&str] = &[
+    "awaitTermination",
+    "lastProgress",
+    "processAllAvailable",
+    "recentProgress",
+];
+
 /// Methods that only exist on a SparkSession (evidence for untyped parameters).
 pub const SESSION_ONLY_ATTRS: &[&str] = &[
     "read",
@@ -242,7 +264,9 @@ mod tests {
         ] {
             assert_eq!(use_of(src), want, "{src}");
         }
-        assert_eq!(of_use("withColumn", None), Some(Use::DataFrame));
+        // read, not called: another object's field
+        assert_eq!(of_use("alias", None), None);
+        assert_eq!(of_use("isStreaming", None), Some(Use::DataFrame));
         assert_eq!(of_use("iloc", None), Some(Use::Pandas));
         assert_eq!(of_use("read", None), Some(Use::Session));
         assert_eq!(of_use("columns", None), None);

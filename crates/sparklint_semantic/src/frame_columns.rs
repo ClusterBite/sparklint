@@ -17,13 +17,14 @@ use ruff_text_size::{Ranged, TextRange};
 
 use crate::aggregates::{self, FnKind};
 use crate::facts::{Arity, ColumnList, Columns, Fact, FrameColumns, ListItem, Origin};
-use crate::model::{BindingKind, SemanticModel};
+use crate::model::{BindingId, BindingKind, SemanticModel};
 use crate::template::Part;
+use crate::values::Put;
 
 /// How far names are followed to the frame they hold.
 const NAME_HOPS: u32 = crate::values::NAME_HOPS;
 
-impl SemanticModel<'_> {
+impl<'a> SemanticModel<'a> {
     /// The columns of the frame `e` evaluates to: [`Columns::Known`] for a `select` of a
     /// readable list, [`Columns::Derived`] after steps changing columns by constant
     /// names, otherwise [`Columns::SameAs`] the frame it was derived from by rows-only
@@ -45,8 +46,18 @@ impl SemanticModel<'_> {
         if let Some((root, path)) = plain_path(e) {
             return Columns::SameAs(Origin::path(path, &self.binding_ranges(root)));
         }
+        // `parts[0]`: a frame of the list.
+        if let Expr::Subscript(s) = e
+            && !s.slice.is_slice_expr()
+            && let Some(c) = self.nested(|| self.item_columns(&s.value, hops + 1))
+        {
+            return c;
+        }
         match known.unwrap_or_else(|| self.ty_of(e).facts.columns) {
-            Columns::Unknown => Columns::SameAs(Origin::Expr(e.range())),
+            // A `select` on a frame of unknown type names its columns all the same.
+            Columns::Unknown => self
+                .untyped_select(e)
+                .unwrap_or(Columns::SameAs(Origin::Expr(e.range()))),
             c => c,
         }
     }
@@ -60,22 +71,157 @@ impl SemanticModel<'_> {
             return Columns::SameAs(Origin::Expr(n.range));
         }
         if hops < NAME_HOPS {
-            let merged = reaching
-                .iter()
-                .map(|b| match self.plain_value(*b) {
-                    Some(v) if v.range() != n.range => {
-                        self.columns_at(v, Some(self.binding(*b).ty.facts.columns), hops + 1)
-                    }
-                    _ => Columns::Unknown,
-                })
-                .reduce(FrameColumns::merge)
-                .unwrap_or_default();
+            let held = |b: BindingId| match self.plain_value(b) {
+                Some(v) if v.range() != n.range => {
+                    self.columns_at(v, Some(self.binding(b).ty.facts.columns), hops + 1)
+                }
+                Some(_) => Columns::Unknown,
+                // `for part in parts:`
+                None => self
+                    .iterable_of(b)
+                    .and_then(|parts| self.nested(|| self.item_columns(parts, hops + 1)))
+                    .unwrap_or_default(),
+            };
+            let merge = |bs: &[BindingId]| {
+                bs.iter()
+                    .map(|b| held(*b))
+                    .reduce(FrameColumns::merge)
+                    .unwrap_or_default()
+            };
+            let merged = merge(reaching);
             if merged != Columns::Unknown {
                 return merged;
+            }
+            // `out = None`, then `out = part` or `out = out.union(part)` in a loop: the
+            // parts give the columns, when they are the same in every round.
+            let (starts, grown): (Vec<BindingId>, Vec<BindingId>) = reaching
+                .iter()
+                .filter(|b| {
+                    !self
+                        .plain_value(**b)
+                        .is_some_and(Expr::is_none_literal_expr)
+                })
+                .partition(|b| !self.grows(**b, n.id.as_str()));
+            if !starts.is_empty() && starts.len() < reaching.len() {
+                let merged = merge(&starts);
+                let steady = grown
+                    .iter()
+                    .chain(&starts)
+                    .all(|b| self.steady_at(merged, self.binding(*b).range));
+                if steady {
+                    return merged;
+                }
             }
         }
         let ranges: Vec<TextRange> = reaching.iter().map(|b| self.binding(*b).range).collect();
         Columns::SameAs(Origin::bindings(n.id.as_str(), &ranges))
+    }
+
+    /// Binding `b` is `name = name.union(..)`: its columns are those `name` had.
+    fn grows(&self, b: BindingId, name: &str) -> bool {
+        let mut e = self.plain_value(b);
+        let mut steps = 0;
+        while let Some(Expr::Call(c)) = e {
+            let Expr::Attribute(a) = &*c.func else {
+                return false;
+            };
+            if !crate::transform::frame_row(a.attr.as_str())
+                .is_some_and(|r| r.keeps_columns(self, Some(c)))
+            {
+                return false;
+            }
+            steps += 1;
+            e = Some(&a.value);
+        }
+        steps > 0 && matches!(e, Some(Expr::Name(n)) if n.id.as_str() == name)
+    }
+
+    /// `c`, made at `at`, is the same list in every round of the loops around `at`.
+    fn steady_at(&self, c: Columns, at: TextRange) -> bool {
+        c != Columns::Unknown
+            && (self.one_round.get()
+                || self
+                    .loops()
+                    .iter()
+                    .filter(|l| l.body.contains_range(at))
+                    .all(|l| !c.rests_within(l.range)))
+    }
+
+    /// The two frames are made by the same code, run for another item: the rounds of a
+    /// loop that gathers its frames (`out = out.union(load(path))`). Their columns may
+    /// differ, but nothing in the code says so.
+    pub fn made_alike(&self, a: &Expr, b: &Expr) -> bool {
+        self.one_round.set(true);
+        let alike = self.line_up(a, b);
+        self.one_round.set(false);
+        alike
+    }
+
+    /// [`Self::made_alike`] for all the frames of an iterable
+    /// (`[spark.table(t) for t in names]`).
+    pub fn items_alike(&self, items: &Expr) -> bool {
+        self.one_round.set(true);
+        let alike = self.items_agree(items);
+        self.one_round.set(false);
+        alike
+    }
+
+    /// The columns every frame of the iterable `items` has, by construction (see
+    /// [`Self::items_agree`]).
+    fn item_columns(&self, items: &Expr, hops: u32) -> Option<Columns> {
+        let agreed = |mut all: Vec<Columns>| {
+            let first = all.pop()?;
+            all.iter().all(|c| first.agrees(*c)).then_some(first)
+        };
+        match items {
+            Expr::Subscript(s) if s.slice.is_slice_expr() => self.item_columns(&s.value, hops),
+            Expr::ListComp(ast::ExprListComp { elt, range, .. })
+            | Expr::Generator(ast::ExprGenerator { elt, range, .. }) => {
+                let c = self.columns_at(elt, None, hops);
+                (self.one_round.get() || !c.rests_within(*range)).then_some(c)
+            }
+            Expr::List(ast::ExprList { elts, .. }) | Expr::Tuple(ast::ExprTuple { elts, .. }) => {
+                if elts.iter().any(Expr::is_starred_expr) {
+                    return None;
+                }
+                agreed(
+                    elts.iter()
+                        .map(|x| self.columns_at(x, None, hops))
+                        .collect(),
+                )
+            }
+            Expr::Name(n) if hops < NAME_HOPS => {
+                let b = self.single_binding(n)?;
+                let v = self.plain_value(b).filter(|v| v.range() != n.range)?;
+                if !self.mutated(b) {
+                    return self.item_columns(v, hops + 1);
+                }
+                // `parts = []`, then `parts.append(frame)`.
+                if !matches!(v, Expr::List(l) if l.is_empty()) {
+                    return None;
+                }
+                let mut all = Vec::new();
+                for s in self.stores(b) {
+                    let Put::Call {
+                        method: "append",
+                        call,
+                    } = s.put
+                    else {
+                        return None;
+                    };
+                    let [part] = &*call.arguments.args else {
+                        return None;
+                    };
+                    let c = self.columns_at(part, None, hops + 1);
+                    if !self.steady_at(c, call.range()) {
+                        return None;
+                    }
+                    all.push(c);
+                }
+                agreed(all)
+            }
+            _ => None,
+        }
     }
 
     /// The target ranges of the bindings reaching `n`.
@@ -93,11 +239,13 @@ impl SemanticModel<'_> {
     /// (`[df.filter(c == i).withColumn("fold", F.lit(i)) for i in ..]`: rows-only steps
     /// and column values may read its variables, column names may not), a slice of
     /// either, or a name every reaching binding of which is a plain assignment of
-    /// either and never filled in place (each path's list is judged on its own).
+    /// either and never filled in place (each path's list is judged on its own), or a
+    /// list filled only with `append` of frames that agree and name the same columns in
+    /// every round of the loop (`parts.append(read(p).select(COLS))`).
     /// `false` otherwise (`[spark.table(t) for t in names]`, `[df.select(c) for c in
-    /// cols]`, an empty literal, a list filled with `append`).
+    /// cols]`, an empty literal).
     pub fn items_agree(&self, items: &Expr) -> bool {
-        self.items_at(items, 0)
+        self.items_at(items, 0) || self.item_columns(items, 0).is_some()
     }
 
     fn items_at(&self, e: &Expr, hops: u32) -> bool {
@@ -155,18 +303,17 @@ impl SemanticModel<'_> {
         Columns::SameAs(Origin::Made { range: made, at })
     }
 
-    /// The value of a plain `name = value` (or `name: T = value`) binding: not tuple
-    /// unpacking, not a chained or augmented assignment.
-    fn plain_value(&self, id: crate::model::BindingId) -> Option<&Expr> {
+    /// The value of a plain `name = value` (or `name: T = value`) binding: not
+    /// an augmented assignment, a loop variable or a later target of the statement.
+    pub(crate) fn plain_value(&self, id: crate::model::BindingId) -> Option<&'a Expr> {
         let b = self.binding(id);
         if !matches!(b.kind, BindingKind::Assign | BindingKind::AnnAssign) {
             return None;
         }
         let v = b.value?;
-        (b.stmt_range.start() == b.range.start()
-            && v.range().end() == b.stmt_range.end()
-            && v.start() > b.range.end())
-        .then_some(v)
+        // The first target of the statement: the name holds this value as it is, also in
+        // parentheses (the statement then ends after the value).
+        (b.stmt_range.start() == b.range.start() && v.start() > b.range.end()).then_some(v)
     }
 
     /// The columns a `select(..)` call picks, when its arguments say: string literals
@@ -359,7 +506,7 @@ fn has_star(parts: &[Part]) -> bool {
 }
 
 /// Every name read in `e`.
-fn collect_names<'e>(e: &'e Expr, out: &mut Vec<&'e ast::ExprName>) {
+pub(crate) fn collect_names<'e>(e: &'e Expr, out: &mut Vec<&'e ast::ExprName>) {
     use ruff_python_ast::visitor::{self, Visitor};
     struct Names<'e, 'o>(&'o mut Vec<&'e ast::ExprName>);
     impl<'e> Visitor<'e> for Names<'e, '_> {
@@ -375,7 +522,7 @@ fn collect_names<'e>(e: &'e Expr, out: &mut Vec<&'e ast::ExprName>) {
 
 /// The first name and the parts of an attribute chain with no calls (`self.df` ->
 /// `self`, `self`, `df`); `None` for anything else (a plain name included).
-fn plain_path(e: &Expr) -> Option<(&ast::ExprName, Vec<&str>)> {
+pub(crate) fn plain_path(e: &Expr) -> Option<(&ast::ExprName, Vec<&str>)> {
     let Expr::Attribute(a) = e else {
         return None;
     };
@@ -473,7 +620,7 @@ a.select(undefined_name).union(b.select("x"))
         let want = [
             true, true, true, true, false, true, true, false, true, false, true, false, false,
             true, false, false, true, false, false, true, true, false, false, false, true, false,
-            true, true, false, true, false, true, false, false, true, true, false, false, false,
+            true, true, false, true, false, true, true, false, true, true, false, false, false,
         ];
         let m = ruff_python_parser::parse_module(src)
             .expect("valid test source")

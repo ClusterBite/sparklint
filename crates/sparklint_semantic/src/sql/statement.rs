@@ -139,14 +139,9 @@ impl SqlText {
         let head = words.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         let mut table = None;
         let (kind, verb) = match w(0) {
-            None if ts.get(h).is_some_and(|t| self.is_punct(t, "(")) => {
-                (StatementKind::Query, "SELECT")
-            }
+            _ if self.query_at(h) => (StatementKind::Query, "SELECT"),
             None => (StatementKind::Other, ""),
             Some(v) => match v {
-                "SELECT" | "WITH" | "VALUES" | "FROM" | "TABLE" | "MAP" | "REDUCE" => {
-                    (StatementKind::Query, "SELECT")
-                }
                 "EXPLAIN" if words.first() == Some(&"EXPLAIN") => {
                     (StatementKind::Explain, "EXPLAIN")
                 }
@@ -343,11 +338,12 @@ impl SqlText {
         Some((replace, h + k))
     }
 
-    /// `.. AS SELECT` / `AS WITH` / `AS (SELECT` anywhere in the statement.
+    /// `.. AS <query>` anywhere in the statement: `AS SELECT`, `AS (SELECT`,
+    /// `AS WITH`, `AS TABLE t`, `AS FROM t SELECT ..`, `AS VALUES ..`
+    /// ([`super::clauses::query_starts_at`]).
     fn has_as_query(&self) -> bool {
-        self.words()
-            .windows(2)
-            .any(|p| p[0] == "AS" && matches!(p[1], "SELECT" | "WITH" | "(SELECT"))
+        (0..self.statement_toks().len())
+            .any(|i| self.word_at(i) == Some("AS") && self.query_at(i + 1))
     }
 
     /// The table an `INSERT` / `MERGE` / `DELETE` / `UPDATE` starting at token `h`
@@ -553,6 +549,33 @@ mod tests {
                 "REPLACE TABLE x AS SELECT 1",
                 ("write", "CREATE TABLE AS", "REPLACE TABLE", Some("x")),
             ),
+            // Every query spelling after AS.
+            (
+                "CREATE TABLE t2 AS TABLE t1",
+                ("write", "CREATE TABLE AS", "CREATE TABLE", Some("t2")),
+            ),
+            (
+                "CREATE TABLE t3 AS FROM t1 SELECT *",
+                ("write", "CREATE TABLE AS", "CREATE TABLE", Some("t3")),
+            ),
+            (
+                "CREATE TABLE t4 AS VALUES (1), (2)",
+                ("write", "CREATE TABLE AS", "CREATE TABLE", Some("t4")),
+            ),
+            (
+                "CREATE TABLE t5 USING delta AS ( SELECT 1 )",
+                ("write", "CREATE TABLE AS", "CREATE TABLE", Some("t5")),
+            ),
+            (
+                "CREATE TABLE t6 AS WITH c AS (SELECT 1) SELECT * FROM c",
+                ("write", "CREATE TABLE AS", "CREATE TABLE", Some("t6")),
+            ),
+            (
+                "CREATE TABLE x (a INT, d DATE GENERATED ALWAYS AS (CAST(a AS DATE)))",
+                ("ddl", "CREATE", "CREATE TABLE", None),
+            ),
+            ("TABLE t1", ("query", "SELECT", "TABLE T1", None)),
+            ("FROM t SELECT a", ("query", "SELECT", "FROM T", None)),
             (
                 "CREATE TABLE x (a INT) USING delta",
                 ("ddl", "CREATE", "CREATE TABLE", None),

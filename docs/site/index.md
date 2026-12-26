@@ -49,7 +49,7 @@ sparklint check .
 from pyspark.sql import SparkSession
 
 spark = SparkSession.builder.getOrCreate()
-orders = spark.read.parquet("/data/orders")
+orders = spark.read.parquet("/data/orders").filter("amount > 1000")
 print(f"rows: {orders.count()}")
 if orders.count() > 0:
     orders.write.mode("overwrite").saveAsTable("analytics.big_orders")
@@ -59,7 +59,7 @@ if orders.count() > 0:
 $ sparklint check etl.py
 etl.py:5:23: ACT007 orders.count() is computed only to be logged — a full job for a log line.
   |
-4 | orders = spark.read.parquet("/data/orders")
+4 | orders = spark.read.parquet("/data/orders").filter("amount > 1000")
 5 | print(f"rows: {orders.count()}")
   |                       ^^^^^^^ ACT007
 6 | if orders.count() > 0:

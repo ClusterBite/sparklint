@@ -21,20 +21,26 @@ pub mod callback;
 pub mod chain;
 pub mod column_bool;
 pub mod columns;
+mod compared;
 pub mod comparison;
+pub mod computed_over;
 pub mod condition;
 pub mod constant;
 pub mod dropped;
 pub mod evidence;
 pub mod facts;
+pub mod fn_body;
 pub mod fold;
 mod frame_columns;
+mod frame_names;
+pub mod grouping;
 pub mod handle;
 pub mod hint;
 pub mod index;
 mod infer;
 pub mod library;
 pub mod literal;
+mod look_alike;
 pub mod loop_character;
 pub mod loop_exit;
 pub mod membership;
@@ -44,6 +50,7 @@ pub mod origin;
 pub mod pandas_api;
 pub mod pipeline;
 pub mod positional;
+pub mod projection;
 pub mod pulled;
 pub mod reader;
 pub mod returns;
@@ -51,6 +58,7 @@ pub mod runs;
 pub mod size;
 mod spark_call;
 pub mod sql;
+pub mod storage_level;
 pub mod template;
 pub mod transform;
 pub mod types;
@@ -952,5 +960,57 @@ mod tests {
         let src = "from pyspark.sql.functions import udf\n@udf('string')\ndef up(s):\n    return s.upper()\nf = udf(lambda x: x)\nup(c)\nf(c)\n";
         assert_eq!(ty_last(src, "up(c)").ty, Ty::Column);
         assert_eq!(ty_last(src, "f(c)").ty, Ty::Column);
+    }
+
+    /// A call without a function makes a factory; the factory makes the UDF; the UDF
+    /// makes a Column.
+    #[test]
+    fn udf_factories() {
+        const HEAD: &str = "from pyspark.sql.functions import udf, pandas_udf, arrow_udf\n\
+            from pyspark.sql.types import LongType\n\
+            def low(s):\n    return s.lower()\n\
+            string_udf = udf(returnType='string')\nmade = string_udf(low)\n\
+            if cond:\n    either = udf('int')\nelse:\n    either = udf('long')\n\
+            if cond:\n    mixed = udf('int')\nelse:\n    mixed = udf(low)\n\
+            @string_udf\ndef dec(s):\n    return s.lower()\n\
+            @arrow_udf('long')\ndef arr(v):\n    return v\n\
+            def wrap(fn, rt: str):\n    direct = udf(fn)\n    typed = udf(rt)\n    \
+            use(direct, typed, udf(rt)(fn))\n";
+        for (e, want) in [
+            ("udf()", Ty::UdfFactory),
+            ("udf('string')", Ty::UdfFactory),
+            ("udf(LongType())", Ty::UdfFactory),
+            ("udf(None, 'long')", Ty::UdfFactory),
+            ("pandas_udf('long')", Ty::UdfFactory),
+            ("arrow_udf('long')", Ty::UdfFactory),
+            ("string_udf", Ty::UdfFactory),
+            ("either", Ty::UdfFactory),
+            ("mixed", Ty::Unknown),
+            ("typed", Ty::UdfFactory),
+            ("udf(low)", Ty::Udf),
+            ("udf(lambda s: s, 'string')", Ty::Udf),
+            ("udf(*args)", Ty::Udf),
+            ("direct", Ty::Udf),
+            ("udf('string')(low)", Ty::Udf),
+            ("udf(rt)(fn)", Ty::Udf),
+            ("string_udf(low)", Ty::Udf),
+            ("either(low)", Ty::Udf),
+            ("made", Ty::Udf),
+            ("dec", Ty::Udf),
+            ("arr", Ty::Udf),
+            ("udf('string')(low).asNondeterministic()", Ty::Udf),
+            ("made(c)", Ty::Column),
+            ("dec(c)", Ty::Column),
+            ("arr(c)", Ty::Column),
+            ("udf('string')(low)(c)", Ty::Column),
+        ] {
+            // The last use of `e` is the one read: the names of `wrap` are in HEAD.
+            let src = if ["direct", "typed", "udf(rt)(fn)"].contains(&e) {
+                HEAD.to_string()
+            } else {
+                format!("{HEAD}{e}\n")
+            };
+            assert_eq!(ty_last(&src, e).ty, want, "{e}");
+        }
     }
 }

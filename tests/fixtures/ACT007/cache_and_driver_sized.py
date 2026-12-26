@@ -31,5 +31,8 @@ print(spark.sql("SELECT * FROM VALUES (1), (2) AS t(a)").count())
 print(spark.sql("SELECT * FROM VALUES (1) AS v(a) JOIN orders o ON v.a = o.id").count())  # expect: ACT007
 
 # A count held in a name and only logged carries the help.
-n = orders.count()  # expect: ACT007 help~"df.observe()"
-print(f"orders: {n}")
+returns = spark.table("returns")
+n = returns.count()  # expect: ACT007[info] ~"file metadata"
+print(f"returns: {n}")
+# The chained `orders.cache().count()` above cached `orders` too.
+print(orders.count())

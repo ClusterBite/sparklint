@@ -50,6 +50,9 @@ pub enum Ty {
     UdfRegistration,
     /// A `UserDefinedFunction` (result of `udf(...)`, `@udf`, `spark.udf.register`).
     Udf,
+    /// What `udf("int")` gives without a function (`functools.partial`): calling it with
+    /// the function, or decorating with it, makes the [`Ty::Udf`].
+    UdfFactory,
     /// `StructType` / any `DataType`.
     DataType,
     /// pandas-on-Spark DataFrame / Series.
@@ -137,6 +140,7 @@ impl Ty {
                 | Ty::RuntimeConfig
                 | Ty::UdfRegistration
                 | Ty::Udf
+                | Ty::UdfFactory
                 | Ty::DataType
                 | Ty::PandasOnSparkFrame
                 | Ty::DeltaTable
@@ -189,6 +193,7 @@ impl Ty {
             Ty::RuntimeConfig => "RuntimeConfig",
             Ty::UdfRegistration => "UDFRegistration",
             Ty::Udf => "UserDefinedFunction",
+            Ty::UdfFactory => "UDF factory",
             Ty::DataType => "DataType",
             Ty::PandasOnSparkFrame => "pyspark.pandas.DataFrame",
             Ty::PandasFrame => "pandas.DataFrame",
@@ -425,9 +430,17 @@ impl TypeInfo {
         crate::Size::of(&self.facts)
     }
 
-    /// Known to fit in driver memory: `self.size().fits_driver()`.
-    pub fn driver_sized(&self) -> bool {
-        self.size().fits_driver()
+    /// This type where another path gives a value nothing is known of: likely still a
+    /// frame, but how many rows it has is what this path says of itself only.
+    fn beside_unknown(self) -> TypeInfo {
+        let mut t = self.with_confidence(Confidence::Likely);
+        if t.is_dataframe() {
+            t.facts = Facts {
+                reduced: t.facts.reduced,
+                ..t.facts.without_row_counts()
+            };
+        }
+        t
     }
 
     /// Join of two branch types (if/else, loop back edges, multiple returns).
@@ -443,8 +456,9 @@ impl TypeInfo {
             // Optional[X]: None joins to X without losing confidence.
             (Ty::NoneTy, _) => other,
             (_, Ty::NoneTy) => self,
-            (Ty::Unknown, _) => other.with_confidence(Confidence::Likely),
-            (_, Ty::Unknown) => self.with_confidence(Confidence::Likely),
+            // Any value on one path: a frame of any size.
+            (Ty::Unknown, _) => other.beside_unknown(),
+            (_, Ty::Unknown) => self.beside_unknown(),
             // A pandas frame on one branch, another local data value on the other.
             (a, b) if a.is_local_data() && b.is_local_data() => TypeInfo::certain(Ty::NonSpark)
                 .with_confidence(self.confidence.min(other.confidence)),
@@ -471,6 +485,13 @@ mod tests {
         let j = df.join(TypeInfo::UNKNOWN);
         assert_eq!(j.ty, Ty::DataFrame);
         assert_eq!(j.confidence, Confidence::Likely);
+        let few = df.with_facts(Facts {
+            bounded: Some(5),
+            ..Facts::default()
+        });
+        assert_eq!(few.join(TypeInfo::UNKNOWN).bounded(), None);
+        assert_eq!(TypeInfo::UNKNOWN.join(few).bounded(), None);
+        assert_eq!(few.join(none).bounded(), Some(5));
         assert!(df.join(TypeInfo::certain(Ty::PandasFrame)).is_unknown());
         let local = TypeInfo::certain(Ty::PandasFrame).join(TypeInfo::certain(Ty::NonSpark));
         assert_eq!(local, TypeInfo::certain(Ty::NonSpark));

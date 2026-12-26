@@ -6,9 +6,11 @@ use ruff_text_size::{Ranged, TextRange};
 use sparklint_semantic::call_run::{self, Recv, Returns, RunKind};
 use sparklint_semantic::dropped::{Lost, result_action};
 use sparklint_semantic::evidence::reports_on;
+use sparklint_semantic::facts::PerKey;
 use sparklint_semantic::handle::Kind;
 use sparklint_semantic::pulled::PathStep;
-use sparklint_semantic::{BindingKind, Const, Ty};
+use sparklint_semantic::transform::{PYTHON_FUNCTION, Rerun};
+use sparklint_semantic::{BindingKind, Confidence, Const, SparkCall, Ty};
 
 use super::CountVar;
 use super::Rule;
@@ -30,7 +32,7 @@ pub const RULES: &[Rule] = &[
     Rule::new("ACT004")
         .stmt(act004_stmt)
         .expr(act004_expr)
-        .msgs(&[ACT004, ACT004_N_PLUS_ONE]),
+        .msgs(&[ACT004, ACT004_N_PLUS_ONE, ACT004_PER_KEY]),
     Rule::new("ACT006")
         .call(act006_call)
         .expr(act006_expr)
@@ -38,7 +40,15 @@ pub const RULES: &[Rule] = &[
     Rule::new("ACT007")
         .stmt(act007_stmt)
         .call(act007_call)
-        .msgs(&[ACT007_LOGGED, ACT007_DISCARDED]),
+        .msgs(&[
+            ACT007_LOGGED,
+            ACT007_LOGGED_METADATA,
+            ACT007_LOGGED_FEW,
+            ACT007_DISCARDED,
+            ACT007_DISCARDED_FEW,
+            ACT007_TIMED,
+            ACT007_STATEMENT,
+        ]),
     Rule::new("ACT010")
         .call(debug_action_expr)
         .msgs(&[ACT010, ACT010_PLAN, ACT010_SINK]),
@@ -133,14 +143,26 @@ const ACT002_REDUCED: Msg = Msg::new(
 )
 .help(ACT002_HELP);
 
+/// `df.collect()` as a statement that ACT007 only mentions: a statement whose text is not
+/// in sight, or an action run to be timed. The rows are not what it is for. Where the
+/// notebook displays them (the last value of a cell), they are.
+fn runs_for_itself(ch: &Checker, expr: &Expr) -> bool {
+    matches!(ch.parent(), Some(Node::Stmt(s @ Stmt::Expr(_))) if !ch.is_cell_final(s))
+        && (matches!(expr, Expr::Call(c) if matches!(&*c.func, Expr::Attribute(a)
+            if ch.model.unread_statement(&a.value)))
+            || ch.experiment().only_timed(ch, expr))
+}
+
 pub fn collect_unbounded(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let Some(sc) = ch.model.spark_call_named(expr, &["collect"]) else {
         return;
     };
     if !sc.has_no_args()
         || !sc.is_dataframe()
-        || sc.driver_sized()
+        || ch.model.frame_size(sc.receiver).fits_driver()
         || call_run::rejected_on_stream(&sc)
+        || ch.model.makes_expectations(expr.start())
+        || runs_for_itself(ch, expr)
     {
         return;
     }
@@ -176,6 +198,13 @@ const ACT004_N_PLUS_ONE: Msg = Msg::new(
     "ACT004",
     "rows-n-plus-one",
     "Iterating rows on the driver ({source}) — express this as a DataFrame transformation. The loop body also runs a Spark action per row (N+1 jobs).",
+)
+.help(ACT004_HELP);
+
+const ACT004_PER_KEY: Msg = Msg::new(
+    "ACT004",
+    "rows-per-key",
+    "Iterating rows on the driver ({source}): one row per group or distinct value. Fine while there are few of them; the number grows with the data.",
 )
 .help(ACT004_HELP);
 
@@ -219,14 +248,11 @@ fn body_has_action(ch: &Checker, body: &[Stmt]) -> bool {
 }
 
 /// Describe a driver-side row iteration source, if `iter` is one, with its overlap
-/// site: the name holding the rows when they come through one (the rows may serve
+/// site and what one row stands for: the name holding the rows when they come through one (the rows may serve
 /// other uses too), the `.collect()` / `.toPandas()` call that pulls them otherwise.
-fn row_iteration_source(ch: &Checker, iter: &Expr) -> Option<(String, TextRange)> {
-    let hit = ch
-        .model
-        .pulled_rows(iter)
-        .into_iter()
-        .find(|p| p.holds.rows() && !p.fits_driver())?;
+fn row_iteration_source(ch: &Checker, iter: &Expr) -> Option<(String, TextRange, PerKey)> {
+    let hit =
+        (ch.model.pulled_rows(iter).into_iter()).find(|p| p.holds.rows() && !p.fits_driver())?;
     // `enumerate(x)` / `zip(x, ..)` / `list(x)` / `sorted(x)` iterate `x`.
     let i = hit.path.iter().position(|(s, _)| *s != PathStep::Wrap);
     let iterated = i.map_or(hit.at, |i| hit.path[i].1);
@@ -247,7 +273,7 @@ fn row_iteration_source(ch: &Checker, iter: &Expr) -> Option<(String, TextRange)
         _ if hit.pull.is_some() => format!("for row in {}", describe::call(ch, iterated)),
         _ => name_source(ch, iterated),
     };
-    Some((desc, site))
+    Some((desc, site, hit.size.per_key()))
 }
 
 /// How the rows behind a name were pulled: `rows from df.collect()` when every binding
@@ -279,15 +305,25 @@ fn name_source(ch: &Checker, name: &Expr) -> String {
 }
 
 fn report_row_iteration(ch: &mut Checker, iter: &Expr, body: Option<&[Stmt]>) {
-    let Some((desc, site)) = row_iteration_source(ch, iter) else {
+    let Some((desc, site, per_key)) = row_iteration_source(ch, iter) else {
         return;
     };
-    let m = if body.is_some_and(|b| body_has_action(ch, b)) {
-        &ACT004_N_PLUS_ONE
+    // The rules of a pipeline's expectations are a Python dict by definition.
+    if ch.model.makes_expectations(iter.start()) {
+        return;
+    }
+    let (m, sev) = if body.is_some_and(|b| body_has_action(ch, b)) {
+        (&ACT004_N_PLUS_ONE, Severity::Warning)
+    } else if per_key != PerKey::No {
+        (&ACT004_PER_KEY, Severity::Info)
     } else {
-        &ACT004
+        (&ACT004, Severity::Warning)
     };
-    ch.report(msg!(m, iter.range(), source = desc).with_site(site));
+    ch.report(
+        msg!(m, iter.range(), source = desc)
+            .with_site(site)
+            .with_severity(sev),
+    );
 }
 
 pub fn driver_row_iteration_for(ch: &mut Checker, f: &ast::StmtFor) {
@@ -478,7 +514,7 @@ pub fn rdd_is_empty(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     let Some(under) = ch.model.handle(recv, &[Kind::Rdd]) else {
         return;
     };
-    if under.any_fits_driver() {
+    if under.any_fits_driver(ch.model) {
         return;
     }
     let frame = under.first().frame;
@@ -501,6 +537,8 @@ pub fn init_count_vars(ch: &mut Checker) {
             continue;
         };
         let cv = CountVar {
+            fills_cache: fills_cache(ch, recv),
+            from_metadata: ch.model.counted_from_metadata(recv),
             call_range: method_range(v),
             recv: describe::receiver(ch, recv),
             call: describe::method(ch, recv, "count", None),
@@ -510,23 +548,6 @@ pub fn init_count_vars(ch: &mut Checker) {
         };
         ch.state.count_vars.insert(i as u32, cv);
     }
-}
-
-fn inside_logging_sink(ch: &Checker, e: &Expr) -> bool {
-    let mut i = 0;
-    while let Some(Node::Expr(anc)) = ch.ancestor(i) {
-        if let Expr::Call(c) = anc
-            && c.arguments.range.contains_range(e.range())
-            && is_logging_sink(ch, c)
-        {
-            return true;
-        }
-        if matches!(anc, Expr::Lambda(_)) {
-            return false;
-        }
-        i += 1;
-    }
-    false
 }
 
 pub fn count_var_use(ch: &mut Checker, n: &ast::ExprName, expr: &Expr) {
@@ -576,8 +597,8 @@ pub fn finish_count_vars(ch: &mut Checker) {
                 call = v.call,
                 receiver = v.recv
             ));
-        } else if v.logging_uses == v.uses {
-            ch.report(msg!(ACT007_LOGGED, v.call_range, call = v.call));
+        } else if v.logging_uses == v.uses && !v.fills_cache {
+            ch.report(logged(v.call_range, v.call, v.from_metadata));
         }
     }
 }
@@ -590,12 +611,107 @@ const ACT007_LOGGED: Msg = Msg::new(
     "{call} is computed only to be logged — a full job for a log line.",
 )
 .help("Drop it, read numOutputRows from the Delta commit, or use df.observe() to compute the metric in the same job.");
+const ACT007_LOGGED_METADATA: Msg = Msg::new(
+    "ACT007",
+    "logged-metadata",
+    "{call} is computed only to be logged: a job for a log line, a short one while the count comes from the table's file metadata.",
+)
+.help("Fine to keep; it reads every row once a filter or a join is added before it.");
+const ACT007_LOGGED_FEW: Msg = Msg::new(
+    "ACT007",
+    "logged-few-rows",
+    "{call} is computed only to be logged: an extra job for a log line, though it stops after a few rows.",
+)
+.help("Remove it where nobody reads the output.");
+const ACT007_DISCARDED_FEW: Msg = Msg::new(
+    "ACT007",
+    "discarded-few-rows",
+    "{call} result is discarded: an extra job for nothing, though it stops after a few rows.",
+)
+.help("Remove the call.");
+const ACT007_TIMED: Msg = Msg::new(
+    "ACT007",
+    "timed",
+    "{call} runs only to be timed: its result is discarded and the code around it reads the clock.",
+)
+.help("Fine in a benchmark. Remove it from a job: it is a full Spark job for one timing.");
+const ACT007_STATEMENT: Msg = Msg::new(
+    "ACT007",
+    "discarded-statement",
+    "{call} result is discarded: a full Spark job for nothing if the SQL text, which is not in sight here, is a query.",
+)
+.help("Fine for a command (REFRESH, CALL ..) or where running the query is the point, as in a benchmark. Otherwise remove the call.");
 const ACT007_DISCARDED: Msg = Msg::new(
     "ACT007",
     "discarded",
     "{call} result is discarded — a full Spark job whose result is never used.",
 )
 .help("Remove the call; use df.observe() or the write's Delta history for row counts.");
+
+/// The call stops after a few rows of a plan with nothing to finish first (`take(3)` on
+/// projections and filters).
+fn few_rows(ch: &Checker, sc: &SparkCall) -> bool {
+    call_run::run_of_ty(sc.class(), sc.method).is_some_and(|r| r.probe)
+        && !matches!(ch.model.rerun(sc.receiver), Some(Rerun::Work(steps))
+            if steps.iter().any(|s| *s != PYTHON_FUNCTION))
+}
+
+/// A count of the frame `e` fills a cache other code reads (or reads one). Not
+/// `df.cache().count()` when `df` is not used after it: nothing reads that cache.
+fn fills_cache(ch: &Checker, e: &Expr) -> bool {
+    let model = ch.model;
+    if !model.ty_of(e).facts.cached {
+        return false;
+    }
+    let Some(site) = model.cache_site(e) else {
+        return true; // held in a name: PRF008 knows its readers
+    };
+    let frame = site.receiver();
+    match frame {
+        Expr::Name(n) => {
+            let bindings = model.bindings();
+            // A parameter or a name of another scope: its other readers are out of sight.
+            let held = !model.reaching(n).is_empty()
+                && model.reaching(n).iter().all(|b| {
+                    let b = model.binding(*b);
+                    b.kind != BindingKind::Param
+                        && model.function_scope_of(b.scope)
+                            == model.function_scope_at(n.range.start())
+                });
+            // SQL over a view of the same plan reads the cache.
+            let mut viewed = false;
+            for stmt in &ch.module.body {
+                super::platform::walk_stmt_exprs(stmt, &mut |e| {
+                    viewed |= matches!(e, Expr::Call(c)
+                        if matches!(&*c.func, Expr::Attribute(a)
+                            if matches!(&*a.value, Expr::Name(v) if v.id == n.id
+                                && model.reaching(v).iter().any(|b| model.reaching(n).contains(b))))
+                            && model.registered_view(c).is_some());
+                });
+            }
+            !held
+                || viewed
+                || (bindings.iter().enumerate()).any(|(i, b)| {
+                    b.kind == BindingKind::CacheMarker
+                        && b.value.is_some_and(|v| v.range() == e.range())
+                        && model.binding_uses(i as u32).next().is_some()
+                })
+        }
+        // `spark.table("t").cache().count()`: nothing holds the cached frame.
+        Expr::Call(_) => false,
+        _ => true,
+    }
+}
+
+/// A result only written to a log; `from_metadata`: a count that reads no rows
+/// ([`sparklint_semantic::SemanticModel::counted_from_metadata`]).
+fn logged(at: TextRange, call: String, from_metadata: bool) -> crate::Diagnostic {
+    if from_metadata {
+        msg!(ACT007_LOGGED_METADATA, at, call).with_severity(Severity::Info)
+    } else {
+        msg!(ACT007_LOGGED, at, call)
+    }
+}
 
 /// A value thrown away by a statement ([`Checker::discarded`]): reported when it is a
 /// lost job ([`Lost::Job`]) that fills no `Observation`.
@@ -606,13 +722,26 @@ pub fn discarded_action(ch: &mut Checker, value: &Expr) {
     let Some(sc) = ch.model.spark_call(value) else {
         return;
     };
+    // `df.head()` ends many pandas notebook cells: a name like `df` alone does not make
+    // it a Spark frame.
+    if sc.method == "head" && sc.has_no_args() && sc.confidence() != Confidence::Certain {
+        return;
+    }
     // The action that fills a `df.observe(obs, ..)` Observation is the point of the
     // observe pattern (the rule's own advice), not discarded work.
     if fills_observation(ch, value, sc.receiver) {
         return;
     }
     let call = describe::call(ch, value);
-    ch.report(msg!(ACT007_DISCARDED, method_range(value), call));
+    ch.report(if few_rows(ch, &sc) {
+        msg!(ACT007_DISCARDED_FEW, method_range(value), call).with_severity(Severity::Info)
+    } else if ch.experiment().only_timed(ch, value) {
+        msg!(ACT007_TIMED, method_range(value), call).with_severity(Severity::Info)
+    } else if ch.model.unread_statement(sc.receiver) {
+        msg!(ACT007_STATEMENT, method_range(value), call).with_severity(Severity::Info)
+    } else {
+        msg!(ACT007_DISCARDED, method_range(value), call)
+    });
 }
 
 /// A discarded action runs to fill a Spark `Observation` when its function (or the
@@ -661,7 +790,7 @@ pub fn action_in_logging(ch: &mut Checker, c: &ast::ExprCall) {
     if !is_logging_sink(ch, c) {
         return;
     }
-    let mut found: Vec<(TextRange, String)> = Vec::new();
+    let mut found: Vec<(TextRange, crate::Diagnostic)> = Vec::new();
     let args: Vec<&Expr> = c
         .arguments
         .args
@@ -675,22 +804,33 @@ pub fn action_in_logging(ch: &mut Checker, c: &ast::ExprCall) {
             };
             let m = sc.method;
             let hit = if m == "getNumPartitions" {
-                sc.class() == Ty::Rdd
+                // Planning only, except that adaptive execution runs the shuffles first.
+                sc.class() == Ty::Rdd && matches!(ch.model.rerun(sc.receiver), Some(Rerun::Work(_)))
             } else {
                 result_action(&sc)
                     && !(m == "count" && !sc.has_no_args())
                     && sc.is_dataframe()
                     && !sc.size().cheap_action()
+                    // The count of a cached frame fills the cache its other readers use
+                    // (or reads it): what [`Lost::Job`] says of a dropped one.
+                    && !(m == "count" && fills_cache(ch, sc.receiver))
             };
             if hit {
-                found.push((method_range(e), describe::call(ch, e)));
+                let (at, call) = (method_range(e), describe::call(ch, e));
+                let d = if m != "getNumPartitions" && few_rows(ch, &sc) {
+                    msg!(ACT007_LOGGED_FEW, at, call).with_severity(Severity::Info)
+                } else {
+                    let metadata = m == "count" && ch.model.counted_from_metadata(sc.receiver);
+                    logged(at, call, metadata)
+                };
+                found.push((at, d));
             }
         });
     }
-    found.sort_by_key(|(r, _)| r.start());
-    found.dedup_by_key(|(r, _)| *r);
-    for (range, what) in found {
-        ch.report(msg!(ACT007_LOGGED, range, call = what));
+    found.sort_by_key(|(r, ..)| r.start());
+    found.dedup_by_key(|(r, ..)| *r);
+    for (_, d) in found {
+        ch.report(d);
     }
 }
 

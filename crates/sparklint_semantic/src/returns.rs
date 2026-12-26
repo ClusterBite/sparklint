@@ -14,17 +14,19 @@
 //! - [`Kinds`]: the set of [`Kind`]s a value or a function may produce, `None`
 //!   included (`-> Optional[int]` = {None, non-str}).
 //! - [`SemanticModel::value_kinds`] (one expression: literals, operators, calls through
-//!   the table, then the oracle type), [`SemanticModel::def_return_kinds`] (the
+//!   the table, items and slices of strings, then the oracle type, then the values a
+//!   name holds or what a same-file function returns), [`SemanticModel::def_return_kinds`] (the
 //!   annotation when it decides — read by [`crate::annotation`], the one annotation reader — else
-//!   every `return` of the body, a body without one returns None) and
+//!   every `return` of the body ([`crate::fn_body`]), a body without one returns None) and
 //!   [`SemanticModel::lambda_return_kinds`].
 
-use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{self as ast, Expr, Operator, Stmt};
+use ruff_python_ast::{self as ast, Expr, Operator};
 
 use crate::annotation::Annotation;
+use crate::fn_body::{Func, Value};
 use crate::model::SemanticModel;
 use crate::types::{Confidence, Elem, Ty};
+use crate::values::Hops;
 use ruff_text_size::Ranged;
 
 /// What a Python value is, as far as return-type questions go.
@@ -221,6 +223,8 @@ pub const CALLS: &[CallResult] = &[
     call("builtins.max", None, U).items(Reduce).driver(),
     call("collections.Counter", None, U).items(Reduce).driver(),
     call("json.loads", None, NonStr),
+    call("re.sub", None, S),
+    call("html.unescape", None, S),
     call("math.*", None, NonStr),
 ];
 
@@ -355,14 +359,21 @@ fn python_value(t: Ty) -> bool {
 impl SemanticModel<'_> {
     /// The kinds `e` may evaluate to.
     pub fn value_kinds(&self, e: &Expr) -> Kinds {
+        self.kinds_within(e, Hops::DEFAULT)
+    }
+
+    /// [`Self::value_kinds`] with `h` names and same-file functions left to go through.
+    fn kinds_within(&self, e: &Expr, h: Hops) -> Kinds {
         match e {
-            Expr::If(i) => self.value_kinds(&i.body).union(self.value_kinds(&i.orelse)),
-            _ => Kinds::of(self.value_kind(e)),
+            Expr::If(i) => self
+                .kinds_within(&i.body, h)
+                .union(self.kinds_within(&i.orelse, h)),
+            _ => Kinds::of(self.value_kind(e, h)),
         }
     }
 
     /// One kind for `e` (an if-expression: the deciding kind of both branches).
-    fn value_kind(&self, e: &Expr) -> Kind {
+    fn value_kind(&self, e: &Expr, h: Hops) -> Kind {
         match e {
             Expr::StringLiteral(_) | Expr::FString(_) => Kind::Str,
             Expr::NoneLiteral(_) => Kind::None,
@@ -381,7 +392,7 @@ impl SemanticModel<'_> {
                 _ => self.typed_kind(e),
             },
             Expr::BinOp(b) => {
-                let (l, r) = (self.value_kind(&b.left), self.value_kind(&b.right));
+                let (l, r) = (self.value_kind(&b.left, h), self.value_kind(&b.right, h));
                 if l == Kind::Str || r == Kind::Str {
                     return Kind::Str;
                 }
@@ -402,38 +413,107 @@ impl SemanticModel<'_> {
                     _ => self.typed_kind(e),
                 }
             }
-            Expr::If(_) => self.value_kinds(e).top(),
-            Expr::Call(c) => self.call_kind(e, c),
+            Expr::If(_) => self.kinds_within(e, h).top(),
+            Expr::Call(c) => self.call_kind(e, c, h),
+            // An item of a list of strings; an item or a slice of a string.
+            Expr::Subscript(s)
+                if (!s.slice.is_slice_expr() && self.is_strings(&s.value, h))
+                    || self.value_kind(&s.value, h) == Kind::Str =>
+            {
+                Kind::Str
+            }
+            Expr::Name(_) => match self.typed_kind(e) {
+                Kind::Unknown => self.held_kind(e, h),
+                k => k,
+            },
             _ => self.typed_kind(e),
         }
     }
 
-    fn call_kind(&self, e: &Expr, c: &ast::ExprCall) -> Kind {
+    /// What a name holds, over every binding that reaches it.
+    fn held_kind(&self, e: &Expr, h: Hops) -> Kind {
+        let Some((reached, h)) = self.hop(e, h) else {
+            return Kind::Unknown;
+        };
+        // Many values that each name many values: one more name at most.
+        let h = match reached.len() {
+            1 => h,
+            _ if h.left() > 1 => Hops::ONE,
+            _ => h,
+        };
+        reached
+            .iter()
+            .fold(Kinds::EMPTY, |acc, r| {
+                acc.union(match r.value {
+                    Some(v) => self.kinds_within(v, h),
+                    None => Kinds::of(Kind::Unknown),
+                })
+            })
+            .top()
+    }
+
+    /// Whether `e` is a list of strings a string method made (`x.split(",")`, a name
+    /// holding one, a slice of one).
+    fn is_strings(&self, e: &Expr, h: Hops) -> bool {
+        match e {
+            Expr::Call(c) => self.method_row(c).is_some_and(|r| r.ty == STRS),
+            Expr::Subscript(s) => s.slice.is_slice_expr() && self.is_strings(&s.value, h),
+            Expr::Name(_) => self
+                .hop_one(e, h)
+                .is_some_and(|(v, h)| self.is_strings(v, h)),
+            _ => false,
+        }
+    }
+
+    /// The row for a method call: for the receiver's type; by name on a receiver the
+    /// oracle cannot type (a UDF parameter); never on a Spark or pandas object.
+    fn method_row(&self, c: &ast::ExprCall) -> Option<&'static MethodResult> {
+        let Expr::Attribute(a) = &*c.func else {
+            return None;
+        };
+        let t = self.ty_of(&a.value).ty;
+        METHODS.iter().find(|r| {
+            r.method == a.attr.as_str()
+                && if t.is_spark() || t.is_local_data() {
+                    false
+                } else if python_value(t) {
+                    r.on.accepts(t)
+                } else {
+                    r.by_name
+                }
+        })
+    }
+
+    fn call_kind(&self, e: &Expr, c: &ast::ExprCall, h: Hops) -> Kind {
         if let Some(q) = self.qualified_name(&c.func)
             && let Some(r) = call_row(&q)
         {
             return r.kind;
         }
-        if let Expr::Attribute(a) = &*c.func {
-            let m = a.attr.as_str();
-            // A row for the receiver's type; by name on a receiver the oracle cannot
-            // type (a UDF parameter); never on a Spark or pandas object.
-            let t = self.ty_of(&a.value).ty;
-            let row = METHODS.iter().find(|r| {
-                r.method == m
-                    && if t.is_spark() || t.is_local_data() {
-                        false
-                    } else if python_value(t) {
-                        r.on.accepts(t)
-                    } else {
-                        r.by_name
-                    }
-            });
-            if let Some(r) = row {
-                return r.kind;
-            }
+        if let Some(r) = self.method_row(c) {
+            return r.kind;
         }
-        self.typed_kind(e)
+        match self.typed_kind(e) {
+            Kind::Unknown => self.helper_kind(c, h),
+            k => k,
+        }
+    }
+
+    /// What a direct call of a same-file function returns (`clean(x)`). A decorator may
+    /// change it; one that returns nothing may be a generator.
+    fn helper_kind(&self, c: &ast::ExprCall, h: Hops) -> Kind {
+        let Some((reached, h)) = self.hop(&c.func, h) else {
+            return Kind::Unknown;
+        };
+        let [r] = reached.as_slice() else {
+            return Kind::Unknown;
+        };
+        self.defs
+            .get(&self.binding(r.binding).stmt_range)
+            .filter(|f| f.decorator_list.is_empty() && !f.is_async)
+            .map(|f| self.def_kinds_within(f, h).top())
+            .filter(|k| *k != Kind::None)
+            .unwrap_or(Kind::Unknown)
     }
 
     /// The oracle's answer: a certain Python value type.
@@ -457,43 +537,30 @@ impl SemanticModel<'_> {
     /// else every `return` of its body (not of nested defs / classes); a body without
     /// any returns None.
     pub fn def_return_kinds(&self, f: &ast::StmtFunctionDef) -> Kinds {
+        self.def_kinds_within(f, Hops::DEFAULT)
+    }
+
+    fn def_kinds_within(&self, f: &ast::StmtFunctionDef, h: Hops) -> Kinds {
         if let Some(r) = &f.returns {
             let k = self.annotation_kinds(r);
             if k.top() != Kind::Unknown {
                 return k;
             }
         }
-        struct V<'m, 'a> {
-            model: &'m SemanticModel<'a>,
-            acc: Kinds,
-        }
-        impl<'b> Visitor<'b> for V<'_, '_> {
-            fn visit_stmt(&mut self, s: &'b Stmt) {
-                match s {
-                    Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
-                    Stmt::Return(r) => {
-                        let k = match r.value.as_deref() {
-                            Some(v) => self.model.value_kinds(v),
-                            None => Kinds::of(Kind::None),
-                        };
-                        self.acc = self.acc.union(k);
-                    }
-                    _ => visitor::walk_stmt(self, s),
-                }
-            }
-            fn visit_expr(&mut self, _: &'b Expr) {}
-        }
-        let mut v = V {
-            model: self,
-            acc: Kinds::EMPTY,
-        };
-        for s in &f.body {
-            v.visit_stmt(s);
-        }
-        if v.acc.is_empty() {
+        // The implicit None at the end counts only when the body returns nothing itself.
+        let kinds = self
+            .fn_body(Func::Def(f))
+            .returns
+            .iter()
+            .fold(Kinds::EMPTY, |acc, r| match r.value {
+                Value::Expr(e) => acc.union(self.kinds_within(e, h)),
+                Value::Bare => acc.union(Kinds::of(Kind::None)),
+                Value::End => acc,
+            });
+        if kinds.is_empty() {
             Kinds::of(Kind::None)
         } else {
-            v.acc
+            kinds
         }
     }
 
@@ -507,6 +574,7 @@ impl SemanticModel<'_> {
 mod tests {
     use super::*;
     use crate::{NoSummaries, SemanticOptions, build_model};
+    use ruff_python_ast::Stmt;
     use ruff_text_size::TextSize;
 
     /// The deciding kind the last def / lambda-assignment of `src` returns.
@@ -593,6 +661,22 @@ mod tests {
                 "def f(x):\n    if x:\n        return 1\n    return 'a'\n",
                 NonStr,
             ),
+            // every return counts, in loops, handlers and dead code too; the implicit
+            // None at the end does not
+            (
+                "def f(x):\n    for c in x:\n        return 1\n    return 'a'\n",
+                NonStr,
+            ),
+            (
+                "def f(x):\n    try:\n        return 'a'\n    except E:\n        return 1\n",
+                NonStr,
+            ),
+            ("def f(x):\n    return 'a'\n    return 1\n", NonStr),
+            ("def f(x):\n    if x:\n        return 'a'\n", Str),
+            (
+                "def f(x):\n    def g():\n        return 1\n    return 'a'\n",
+                Str,
+            ),
             ("def f(x) -> Optional[int]:\n    return g(x)\n", NonStr),
             ("def f(x) -> int | None:\n    return g(x)\n", NonStr),
             ("def f(x) -> Union[str, None]:\n    return g(x)\n", Str),
@@ -614,6 +698,47 @@ mod tests {
             ("def f(xs: list):\n    return xs.upper()\n", Unknown),
             ("def f(x):\n    return {1}.union(x)\n", NonStr),
             ("def f(x):\n    return x.union(y)\n", Unknown),
+            // Items and slices of strings.
+            ("f = lambda x: x.split(',')[0]", Str),
+            ("f = lambda x: x.split(',')[1].split('-')[0]", Str),
+            ("f = lambda x: x.split(',')[1:][0]", Str),
+            ("f = lambda x: x.split(',')[1:]", Unknown),
+            ("f = lambda x: x.strip()[:3]", Str),
+            ("f = lambda x: x[0]", Unknown),
+            (
+                "def f(x):\n    parts = x.split('-')\n    return parts[2]\n",
+                Str,
+            ),
+            ("f = lambda x: x.items()[0]", Unknown),
+            // The values a name holds.
+            ("def f(x):\n    y = x.upper()\n    return y\n", Str),
+            ("def f(x):\n    x = x.strip()\n    return x\n", Str),
+            (
+                "def f(x):\n    y = x.upper()\n    if x:\n        y = x\n    return y\n",
+                Unknown,
+            ),
+            (
+                "def f(x):\n    y = ''\n    for c in x:\n        y = y + c.upper() + ' '\n    return y\n",
+                Str,
+            ),
+            (
+                "def f(x):\n    y = ''\n    for c in x:\n        y += c\n    return y\n",
+                Str,
+            ),
+            (
+                "def f(x):\n    y = 'a'\n    if x:\n        y = g(x)\n    return y\n",
+                Unknown,
+            ),
+            // Same-file functions.
+            ("def g(x):\n    return x.upper()\nf = lambda x: g(x)\n", Str),
+            ("def g(x):\n    return x\nf = lambda x: g(x)\n", Unknown),
+            ("def g(x):\n    yield x\nf = lambda x: g(x)\n", Unknown),
+            (
+                "@d\ndef g(x):\n    return x.upper()\nf = lambda x: g(x)\n",
+                Unknown,
+            ),
+            ("def f(x):\n    return f(x)\n", Unknown),
+            ("import re\nf = lambda x: re.sub('a', 'b', x)", Str),
         ];
         for (src, want) in cases {
             assert_eq!(kinds(src), *want, "{src}");

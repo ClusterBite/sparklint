@@ -1,6 +1,7 @@
 //! Plan-shape rules: PRF004 non-equi-join, PRF012 explode-before-filter,
 //! PRF015 collect-dedup-redundant, PRF023 pivot-without-values, PRF024 cube-many-columns,
-//! PRF025 not-in-subquery, PRF026 many-distinct-aggregates, PRF027 order-by-rand,
+//! PRF025 not-in-subquery, PRF026 many-distinct-aggregates, PRF027 order-by-rand (a row cap
+//! on the sort is followed through [`super::flow`]),
 //! PRF032 or-join-condition, PRF035 keyless-grouped-pandas,
 //! PRF036 forced-nested-loop-join-hint, PRF022 sql-select-star (`SELECT *` flowing into
 //! a write / collect / cache, followed through [`super::flow`]).
@@ -11,9 +12,10 @@ use rustc_hash::FxHashSet;
 use sparklint_semantic::aggregates::{self, ColumnTree, Distinct, Generator};
 use sparklint_semantic::chain::{Walk, agreed};
 use sparklint_semantic::columns::{self, ColumnRefs, column_args, mentions_name};
-use sparklint_semantic::handle::Kind;
+use sparklint_semantic::grouping::OneGroup;
 use sparklint_semantic::hint;
-use sparklint_semantic::transform::{self, OneGroup};
+use sparklint_semantic::projection::Value;
+use sparklint_semantic::transform::{self, PushdownStop};
 use sparklint_semantic::{
     BindingId, Hops, SparkCall, SqlSite, SqlSiteKind, Ty, condition::Conjunct, condition::JoinCond,
     str_literal,
@@ -21,7 +23,7 @@ use sparklint_semantic::{
 
 use super::Rule;
 use super::describe::short;
-use super::flow::{self, EveryColumn};
+use super::flow::{self, EveryColumn, RowCap};
 use super::helpers::*;
 use super::msg::Msg;
 use super::plan_facts::small_side;
@@ -35,7 +37,7 @@ pub const RULES: &[Rule] = &[
     Rule::new("PRF004").call(non_equi_join).msgs(&[PRF004]),
     Rule::new("PRF012")
         .call(explode_before_filter)
-        .msgs(&[PRF012]),
+        .msgs(&[PRF012, PRF012_NONDET]),
     Rule::new("PRF015")
         .call(collect_dedup_redundant)
         .msgs(&[PRF015_LIST, PRF015_SET]),
@@ -56,12 +58,10 @@ pub const RULES: &[Rule] = &[
     Rule::new("PRF026")
         .call(many_distinct_aggregates)
         .msgs(&[PRF026, PRF026_LOOP]),
-    Rule::new("PRF027").call(order_by_rand).msgs(&[
-        PRF027,
-        PRF027_LOOP,
-        PRF027_SQL,
-        PRF027_SQL_LOOP,
-    ]),
+    Rule::new("PRF027")
+        .call(order_by_rand)
+        .finish(finish_random_sorts)
+        .msgs(&[PRF027, PRF027_LOOP, PRF027_SQL, PRF027_SQL_LOOP]),
     Rule::new("PRF032").call(or_join_condition).msgs(&[PRF032]),
     Rule::new("PRF035").call(keyless_grouped_pandas).msgs(&[
         PRF035,
@@ -96,6 +96,12 @@ const PRF012: Msg = Msg::new(
     "explode() rows are cached before a filter that does not use the exploded values — filter first.",
 )
 .help("Spark moves such a filter below the explode by itself, but not past cache(), persist() or a checkpoint: they store every exploded row. Filter before the explode: df.filter(cond).withColumn(\"x\", F.explode(...)).cache().");
+const PRF012_NONDET: Msg = Msg::new(
+    "PRF012",
+    "nondeterministic-column",
+    "A column made with a random / nondeterministic function between explode() and the filter stops Spark pushing the filter down — every exploded row is made before the filter.",
+)
+.help("Spark moves a filter that does not use the exploded values below the explode by itself, but not through a column built with rand(), uuid(), monotonically_increasing_id() or another nondeterministic function. Filter before the explode (df.filter(cond).withColumn(\"x\", F.explode(...))), or add the column after the filter.");
 const PRF015_LIST: Msg = Msg::new(
     "PRF015",
     "collect-list",
@@ -183,7 +189,7 @@ const PRF026_LOOP: Msg = Msg::new(
     "{n} exact distinct aggregates over different columns in one {what}: Spark copies every input row about {n} times (one copy per distinct column set) before the shuffle. Inside a loop that repeats on every iteration.",
 )
 .help(PRF026_HELP);
-const PRF027_HELP: &str = "To pick random rows use df.sample(fraction=p) (then .limit(n) for at most n rows) or df.where(F.rand() < p); for per-group samples use sampleBy, or row_number() over Window.partitionBy(k).orderBy(F.rand()).";
+const PRF027_HELP: &str = "To pick n random rows put .limit(n) right after the sort (Spark then keeps n rows per task instead of sorting everything), or use df.sample(fraction=p) or df.where(F.rand() < p); for per-group samples use sampleBy, or row_number() over Window.partitionBy(k).orderBy(F.rand()).";
 const PRF027: Msg = Msg::new(
     "PRF027",
     "order-by-rand",
@@ -196,7 +202,7 @@ const PRF027_LOOP: Msg = Msg::new(
     "{method}(rand()) sorts the whole dataset (a sampling job plus a full shuffle) just to randomise the row order. Inside a loop it runs on every iteration.",
 )
 .help(PRF027_HELP);
-const PRF027_SQL_HELP: &str = "Use TABLESAMPLE (p PERCENT) or WHERE rand() < p (then LIMIT n) instead of sorting by a random key.";
+const PRF027_SQL_HELP: &str = "To pick n random rows put LIMIT n in the same query as the ORDER BY (Spark then keeps n rows per task instead of sorting everything), or use TABLESAMPLE (p PERCENT) or WHERE rand() < p.";
 const PRF027_SQL: Msg = Msg::new(
     "PRF027",
     "sql-order-by-rand",
@@ -265,14 +271,13 @@ fn loop_variant(ch: &Checker, expr: &Expr, a: &'static Msg, b: &'static Msg) -> 
 
 // ------------------------------------------------------------------ PRF004
 
-pub fn non_equi_join(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
+pub fn non_equi_join(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let Some(sc) = ch.model.spark_call_named(expr, &["join"]) else {
         return;
     };
     if !sc.is_dataframe() {
         return;
     }
-    let rt = sc.receiver_ty;
     let Some(on) = sc.arg(1, "on") else {
         return;
     };
@@ -281,7 +286,7 @@ pub fn non_equi_join(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     if ch.model.condition(on).join_cond() != JoinCond::NonEqui {
         return;
     }
-    let small = small_side(ch, c, rt);
+    let small = small_side(ch, &sc);
     let mut d = msg!(PRF004, method_range(expr));
     if small {
         d = d.with_severity(Severity::Info);
@@ -291,14 +296,13 @@ pub fn non_equi_join(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
 
 // ------------------------------------------------------------------ PRF032
 
-pub fn or_join_condition(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
+pub fn or_join_condition(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     let Some(sc) = ch.model.spark_call_named(expr, &["join"]) else {
         return;
     };
     if !sc.is_dataframe() {
         return;
     }
-    let rt = sc.receiver_ty;
     let Some(on) = sc.arg(1, "on") else {
         return;
     };
@@ -310,7 +314,7 @@ pub fn or_join_condition(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     {
         return;
     }
-    let small = small_side(ch, c, rt);
+    let small = small_side(ch, &sc);
     let mut d = msg!(PRF032, method_range(expr));
     if small {
         d = d.with_severity(Severity::Info);
@@ -319,13 +323,6 @@ pub fn or_join_condition(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
 }
 
 // ------------------------------------------------------------------ PRF012
-
-/// The generators in `e` that multiply rows (`explode`, `stack`; not `json_tuple`).
-fn row_generators(ch: &Checker, e: &Expr) -> Vec<Generator> {
-    let mut gens = aggregates::generators(&ColumnTree::new(ch.model, e));
-    gens.retain(|g| g.kind.multiplies);
-    gens
-}
 
 /// Column names referenced by a filter predicate; `None` when it references
 /// something we cannot name (a Column variable).
@@ -374,9 +371,7 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
         .model
         .chain(recv, walk, &mut |e| {
             let sc = ch.model.spark_call(e).filter(|sc| sc.is_dataframe())?;
-            explode_outputs(ch, e, &sc)
-                .is_empty()
-                .then_some(sc.receiver)
+            explode_outputs(ch, &sc).is_empty().then_some(sc.receiver)
         })
         .paths();
     // Past a name with several bindings the walk stops (the steps every path shares).
@@ -387,15 +382,17 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
     };
     let mut later: Vec<(String, &Expr)> = Vec::new();
     // Spark's optimizer pushes a deterministic filter below Generate itself; it cannot
-    // move it past a cache or checkpoint (the row's `stops_pushdown`). Only one in the
-    // filter's own expression (no name in between that other code could read) is
-    // reported.
+    // move it past a cache or checkpoint, nor through a projection holding a random /
+    // nondeterministic value (`transform::pushdown_stop`). Only one in the filter's own
+    // expression (no name in between that other code could read) is reported.
     let mut cached = false;
+    let mut nondet: Vec<String> = Vec::new();
     for step in &path.steps[..usable] {
         let Some(sc) = ch.model.spark_call(step.expr) else {
             return;
         };
-        cached |= transform::of_call(&sc).is_some_and(|r| r.stops_pushdown()) && !step.crossed;
+        let stop = transform::pushdown_stop(ch.model, &sc).filter(|_| !step.crossed);
+        cached |= stop == Some(PushdownStop::Cache);
         match sc.method {
             "withColumn" => {
                 let name = sc
@@ -407,6 +404,9 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
                 let (Some(n), Some(v)) = (name, sc.call.arguments.args.get(1)) else {
                     return; // a column we cannot name could be the filter's
                 };
+                if stop == Some(PushdownStop::Nondeterministic) {
+                    nondet.push(n.clone());
+                }
                 later.push((n, v));
             }
             // A select drops/renames columns: stop (refs may be new names).
@@ -415,7 +415,9 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
             _ => return,
         }
     }
-    if paths.len() != 1 || !cached {
+    // A filter reading the nondeterministic column cannot move below it anyway.
+    let nondet = !nondet.is_empty() && !refs.iter().any(|r| nondet.contains(r));
+    if paths.len() != 1 || !(cached || nondet) {
         return;
     }
     let Some(root) = path.root else { return };
@@ -423,7 +425,7 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
         .model
         .spark_call(root)
         .filter(|sc| sc.is_dataframe())
-        .map(|sc| explode_outputs(ch, root, &sc))
+        .map(|sc| explode_outputs(ch, &sc))
         .unwrap_or_default();
     if outputs.is_empty() {
         return;
@@ -453,42 +455,22 @@ pub fn explode_before_filter(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) 
     if !ch.state.prf012_seen.insert(range) {
         return;
     }
-    ch.report(msg!(PRF012, range));
+    ch.report(if cached {
+        msg!(PRF012, range)
+    } else {
+        msg!(PRF012_NONDET, range)
+    });
 }
 
-/// What an explode step `e` creates: `withColumn(name, explode(..))` with a readable
-/// name (the generator renamed to `name`), or the row-multiplying generators among a
-/// `select`'s items (`F.expr` text included) or a `selectExpr`'s SQL items. Empty: not
-/// an explode step.
-fn explode_outputs(ch: &Checker, e: &Expr, sc: &SparkCall) -> Vec<Generator> {
-    let args = &sc.call.arguments.args;
-    match sc.method {
-        "withColumn" => {
-            let (Some(n), Some(v)) = (
-                args.first().and_then(|a| ch.model.exact_text(a)),
-                args.get(1),
-            ) else {
-                return Vec::new();
-            };
-            let mut gens = row_generators(ch, v);
-            gens.truncate(1);
-            for g in &mut gens {
-                g.aliases = Some(vec![n.clone()]);
-            }
-            gens
-        }
-        "select" => args.iter().flat_map(|a| row_generators(ch, a)).collect(),
-        "selectExpr" => ch
-            .model
-            .sql_sites(e)
-            .into_iter()
-            .filter(|s| s.kind == SqlSiteKind::SelectExpr)
-            .filter_map(|s| s.text)
-            .flat_map(|t| t.select_list_generators())
-            .filter(|g| g.kind.multiplies)
-            .collect(),
-        _ => Vec::new(),
+/// What an explode step creates: the row-multiplying generators among the items of a
+/// projection, each under its column's name. Empty: not an explode step.
+fn explode_outputs(ch: &Checker, sc: &SparkCall) -> Vec<Generator> {
+    if sc.method == "agg" {
+        return Vec::new();
     }
+    ch.model
+        .projection(sc.method, sc.call)
+        .map_or_else(Vec::new, |p| p.outputs(ch.model))
 }
 
 // ------------------------------------------------------------------ PRF015
@@ -585,10 +567,17 @@ pub fn pivot_without_values(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     let Some(col) = sc.arg(0, "pivot_col") else {
         return;
     };
-    match sc.arg(1, "values") {
-        None => {}
-        Some(v) if v.is_none_literal_expr() => {}
-        Some(_) => return,
+    // Missing, or `None` on every path (a name bound to `None` too): no values.
+    if sc.given(ch.model, 1, "values").is_some() {
+        return;
+    }
+    // Rows written in the code or a `limit(n)`: the extra job is over nothing.
+    let small = ch.model.groupings(sc.receiver).is_some_and(|gs| {
+        gs.iter()
+            .all(|g| ch.model.frame_size(g.frame).fits_driver())
+    });
+    if small {
+        return;
     }
     let v = loop_variant(ch, expr, &PRF023, &PRF023_LOOP);
     let column = short(ch, col);
@@ -608,7 +597,11 @@ pub fn cube_many_columns(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     };
     let m = sc.method;
     let msg = match m {
-        "cube" | "rollup" if sc.is_dataframe() => {
+        // A frame known to fit in driver memory (a few literal rows): its copies cost
+        // nothing, as for PRF027.
+        "cube" | "rollup"
+            if sc.is_dataframe() && !ch.model.frame_size(sc.receiver).fits_driver() =>
+        {
             let args = &c.arguments;
             // `df.cube(["a", "b"])` passes the columns as one list.
             let cols = column_args(args.args.iter());
@@ -756,20 +749,16 @@ pub fn many_distinct_aggregates(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr
     };
     let (n, what) = match sc.method {
         "agg" if sc.class() == Ty::GroupedData || sc.is_dataframe() => {
-            (distinct_sets(ch, c), "agg()")
+            (distinct_sets(ch, &sc), "agg()")
         }
-        "select" if sc.is_dataframe() => (distinct_sets(ch, c), "select()"),
-        "selectExpr" if sc.is_dataframe() => (sql_distinct_sets(ch, expr), "selectExpr()"),
+        "select" if sc.is_dataframe() => (distinct_sets(ch, &sc), "select()"),
+        "selectExpr" if sc.is_dataframe() => (distinct_sets(ch, &sc), "selectExpr()"),
         "sql" if sc.class().is_session() => {
             let Some(q) = ch.model.sql_query(c) else {
                 return;
             };
-            let n = q
-                .distinct_aggregates()
-                .into_iter()
-                .map(|keys| keys.into_iter().collect::<FxHashSet<_>>().len())
-                .max()
-                .unwrap_or(0);
+            // Keys are unique per query block.
+            let n = q.distinct_sets().iter().map(Vec::len).max().unwrap_or(0);
             (n, "SQL SELECT")
         }
         _ => return,
@@ -781,34 +770,35 @@ pub fn many_distinct_aggregates(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr
     ch.report(msg!(v, method_range(expr), n, what));
 }
 
-/// Number of different argument sets among the distinct aggregates in the SQL items of
-/// `selectExpr` (its SQL sites).
-fn sql_distinct_sets(ch: &Checker, expr: &Expr) -> usize {
-    let mut keys: FxHashSet<String> = FxHashSet::default();
-    for s in ch.model.sql_sites(expr) {
-        if let Some(t) = s.text {
-            keys.extend(t.distinct_aggregates().into_iter().flatten());
-        }
-    }
-    keys.len()
-}
-
-/// Number of different argument sets among the distinct aggregates in the call's
-/// arguments.
-fn distinct_sets(ch: &Checker, c: &ast::ExprCall) -> usize {
-    let mut keys: FxHashSet<String> = FxHashSet::default();
-    for a in c.arguments.args.iter() {
-        if let Expr::Starred(s) = a
-            && let Some((elt, var, values)) = literal_comprehension(ch, &s.value)
-        {
-            for v in &values {
-                add_distinct_calls(ch, elt, Some((var, v)), &mut keys);
+/// Number of different argument sets among the distinct aggregates in the items of the
+/// call `sc`: the fewest on any way through the names it uses.
+fn distinct_sets(ch: &Checker, sc: &SparkCall) -> usize {
+    let Some(p) = ch.model.projection(sc.method, sc.call) else {
+        return 0;
+    };
+    let sets = p.paths.iter().map(|path| {
+        let mut keys: FxHashSet<String> = FxHashSet::default();
+        for item in &path.items {
+            match (item.value, item.each) {
+                (Value::Column(e), None) => add_distinct_calls(ch, e, None, &mut keys),
+                (Value::Column(e), Some(each)) => {
+                    let Some((var, values)) = literal_loop(ch, each) else {
+                        continue;
+                    };
+                    for v in &values {
+                        add_distinct_calls(ch, e, Some((var, v)), &mut keys);
+                    }
+                }
+                (Value::Sql(_), _) => {
+                    let sets = item.text(ch.model).map(|t| t.distinct_sets());
+                    keys.extend(sets.into_iter().flatten().flatten());
+                }
+                (Value::Names(_), _) => {}
             }
-            continue;
         }
-        add_distinct_calls(ch, a, None, &mut keys);
-    }
-    keys.len()
+        keys.len()
+    });
+    sets.min().unwrap_or(0)
 }
 
 /// Adds the argument set of every distinct aggregate below `e` to `keys`. `var` is a
@@ -838,9 +828,9 @@ fn add_distinct_calls(
                         value.to_string()
                     }
                     (x, Some((name, value))) if mentions_name(x, name) => {
-                        format!("{}@{value}", distinct_arg_key(ch, x))
+                        format!("{}@{value}", column_key(ch, x))
                     }
-                    (x, _) => distinct_arg_key(ch, x),
+                    (x, _) => column_key(ch, x),
                 })
                 .collect();
             if cols.is_empty() {
@@ -852,21 +842,15 @@ fn add_distinct_calls(
     }
 }
 
-/// `[<elt> for v in <literal list>]` (or a generator), inline or a name bound once to
-/// one: the element, the loop variable and the source text of each literal value.
-/// `None` for several `for` clauses, `if` filters, unpacking targets, or an iterable
-/// that is not a literal list / tuple (a name bound once to one is followed).
-fn literal_comprehension<'e>(
-    ch: &Checker<'e>,
-    e: &'e Expr,
-) -> Option<(&'e Expr, &'e str, Vec<String>)> {
-    let e = ch.model.value_of(e, Hops::DEFAULT);
-    let (elt, generators) = match e {
-        Expr::ListComp(l) => (&*l.elt, &l.generators),
-        Expr::Generator(g) => (&*g.elt, &g.generators),
-        _ => return None,
-    };
-    let [g] = generators.as_slice() else {
+/// The clauses of `[.. for v in <literal list>]`: the loop variable and the source text of
+/// each literal value. `None` for several `for` clauses, `if` filters, unpacking targets,
+/// or an iterable that is not a literal list / tuple (a name bound once to one is
+/// followed).
+fn literal_loop<'e>(
+    ch: &Checker,
+    each: &'e [ast::Comprehension],
+) -> Option<(&'e str, Vec<String>)> {
+    let [g] = each else {
         return None;
     };
     let Expr::Name(var) = &g.target else {
@@ -889,11 +873,11 @@ fn literal_comprehension<'e>(
             str_literal(x).map_or_else(|| ch.slice(x.range()).to_string(), |s| s.to_lowercase())
         })
         .collect();
-    Some((elt, var.id.as_str(), values))
+    Some((var.id.as_str(), values))
 }
 
 /// `"a"`, `F.col("a")`, `df.a`, `df["a"]` -> `a`; anything else -> its source text.
-fn distinct_arg_key(ch: &Checker, e: &Expr) -> String {
+pub(super) fn column_key(ch: &Checker, e: &Expr) -> String {
     if let Some(n) = columns::column_name(ch.model, e) {
         return n.replace('`', "").to_lowercase();
     }
@@ -915,13 +899,15 @@ pub fn order_by_rand(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
         return;
     };
     let (sql, method) = match sc.method {
-        "orderBy" | "sort" if sc.is_dataframe() && !sc.driver_sized() => {
+        "orderBy" | "sort"
+            if sc.is_dataframe() && !ch.model.frame_size(sc.receiver).fits_driver() =>
+        {
             let first = match c.arguments.args.first() {
                 Some(Expr::List(l)) => l.elts.first(),
                 Some(Expr::Tuple(t)) => t.elts.first(),
                 a => a,
             };
-            if !first.is_some_and(|k| is_random_key(ch, k)) {
+            if !first.is_some_and(|k| random_key(ch, k)) {
                 return;
             }
             (false, sc.method)
@@ -939,46 +925,58 @@ pub fn order_by_rand(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     } else {
         loop_variant(ch, expr, &PRF027, &PRF027_LOOP)
     };
-    ch.report(msg!(v, method_range(expr), method));
+    let d = msg!(v, method_range(expr), method);
+    match flow::classify_current(ch).map_or(RowCap::Full, |c| c.cap) {
+        RowCap::Capped | RowCap::NotRun => {}
+        cap @ RowCap::Via { .. } => ch.state.random_sorts.push((cap, d)),
+        RowCap::Full => ch.report(d),
+    }
 }
 
-/// `F.rand()`, `F.randn(seed)`, `F.rand().desc()`, `F.desc(F.rand())`, `F.expr("rand()")`.
-fn is_random_key(ch: &Checker, e: &Expr) -> bool {
-    let Expr::Call(c) = e else {
-        return false;
+/// Whether a cap reaches every run of a frame that goes to `cap`, names followed. `None`
+/// when one run makes every row or is not known: a use standing before the binding (the
+/// next round of a loop), a name the flow does not track, more than `depth` names.
+fn always_capped(ch: &Checker, cap: RowCap, depth: u32) -> Option<bool> {
+    let (binding, capped) = match cap {
+        RowCap::Capped => return Some(true),
+        RowCap::NotRun => return Some(false),
+        RowCap::Full => return None,
+        RowCap::Via { binding, capped } => (binding, capped),
     };
-    if let Expr::Attribute(a) = &*c.func {
-        let m = a.attr.as_str();
-        if (m.starts_with("asc") || m.starts_with("desc")) && c.arguments.args.is_empty() {
-            return is_random_key(ch, &a.value);
+    let uses = ch.state.flow.uses.get(&binding);
+    let uses = uses.map(Vec::as_slice).unwrap_or(&[]);
+    if depth == 0 || uses.len() != ch.model.binding_uses(binding).count() {
+        return None;
+    }
+    let made = ch.model.binding(binding).range.start();
+    let mut any = capped;
+    for u in uses {
+        if u.range.start() < made {
+            return None;
+        }
+        any |= always_capped(ch, u.cap, depth - 1)?;
+    }
+    Some(any)
+}
+
+pub fn finish_random_sorts(ch: &mut Checker) {
+    for (cap, d) in std::mem::take(&mut ch.state.random_sorts) {
+        if always_capped(ch, cap, 8) != Some(true) {
+            ch.report(d);
         }
     }
-    let model = &ch.model;
-    if ["rand", "randn"]
-        .iter()
-        .any(|f| model.is_spark_function(&c.func, f))
-    {
-        return true;
-    }
-    let ordering = [
-        "asc",
-        "desc",
-        "asc_nulls_first",
-        "asc_nulls_last",
-        "desc_nulls_first",
-        "desc_nulls_last",
-    ];
-    if ordering.iter().any(|f| model.is_spark_function(&c.func, f)) {
-        return c
-            .arguments
-            .args
-            .first()
-            .is_some_and(|a| is_random_key(ch, a));
-    }
-    if let Some(site) = f_expr_site(ch, e) {
-        return site.text.is_some_and(|t| t.is_random_call());
-    }
-    false
+}
+
+/// Whether sort key `e` is a random order ([`aggregates::random_order`]: `F.rand()`,
+/// `F.rand() * 100`, `F.uuid()`, `F.rand().desc()`, `F.expr("rand()")`), followed
+/// through names: every value reaching a held key must be one.
+fn random_key(ch: &Checker, e: &Expr) -> bool {
+    ch.model.values_of(e, Hops::DEFAULT).is_some_and(|vs| {
+        !vs.is_empty()
+            && vs
+                .iter()
+                .all(|v| aggregates::random_order(&ColumnTree::new(ch.model, v)))
+    })
 }
 
 // ------------------------------------------------------------------ PRF035
@@ -993,9 +991,6 @@ const GROUP_MAP_FNS: &[&str] = &[
     "transformWithStateInPandas",
     "transformWithState",
 ];
-
-/// The groupings PRF035 reads under a GroupedData handle.
-const PRF035_GROUPINGS: &[Kind] = Kind::GROUPINGS;
 
 /// Streaming stateful grouped functions: one group = one state and one task per batch.
 const STATEFUL_FNS: &[&str] = &[
@@ -1016,36 +1011,27 @@ pub fn keyless_grouped_pandas(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr)
     if sc.class() != Ty::GroupedData {
         return;
     }
-    // The grouping under the GroupedData handle: chained, or held in a name (every
-    // reaching binding and if-expression arm must be a grouping of a frame that does
-    // not fit the driver).
-    let Some(under) = ch.model.handle(sc.receiver, PRF035_GROUPINGS) else {
+    // Chained, or held in a name: on every path one group of a frame that does not fit
+    // the driver. (Spark has no grouped map after a pivot.)
+    let Some(groupings) = ch.model.groupings(sc.receiver) else {
         return;
     };
-    if under.any_fits_driver() {
+    if groupings.iter().any(|g| {
+        g.pivot
+            || g.one_group.is_none()
+            || !ch.model.is_dataframe(g.frame)
+            || ch.model.frame_size(g.frame).fits_driver()
+    }) {
         return;
     }
-    let Some(groups) = under
-        .handles
-        .iter()
-        .map(|h| ch.model.spark_call(h.step))
-        .collect::<Option<Vec<_>>>()
-    else {
+    let g = &groupings[0];
+    let (Some(keys), Expr::Attribute(by)) = (g.one_group, &*g.call.func) else {
         return;
     };
-    let g = &groups[0];
-    if groups
-        .iter()
-        .any(|g| ch.model.one_group(&g.call.arguments).is_none())
-    {
-        return;
-    }
-    let Some(keys) = ch.model.one_group(&g.call.arguments) else {
-        return;
-    };
+    let method = by.attr.as_str();
     let grouping = match keys {
-        OneGroup::NoKeys => format!("{}() with no columns", g.method),
-        OneGroup::Constant => format!("{}() on only a constant F.lit() key", g.method),
+        OneGroup::NoKeys => format!("{method}() with no columns"),
+        OneGroup::Constant => format!("{method}() on only a constant F.lit() key"),
     };
     let v = if STATEFUL_FNS.contains(&sc.method) {
         loop_variant(ch, expr, &PRF035_STATEFUL, &PRF035_STATEFUL_LOOP)
@@ -1096,11 +1082,13 @@ pub fn sql_select_star(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     if !ch.model.spark_sql(expr).is_some_and(|q| q.select_star()) {
         return;
     }
-    if ch.model.ty_of(expr).size().fits_driver() {
-        return; // `SELECT * FROM t LIMIT 10`: a few rows, the column count hardly matters
+    // `SELECT * FROM t LIMIT 10`: a few rows, the column count hardly matters. The few
+    // rows `INSERT INTO a SELECT * FROM b` answers with say nothing of what it reads.
+    if ch.model.ty_of(expr).size().cheap_action() {
+        return;
     }
     let range = method_range(expr);
-    match flow::classify_current(ch).every_column() {
+    match flow::classify_current(ch).map_or(EveryColumn::No, |c| c.sink.every_column()) {
         EveryColumn::Read => report_select_star(ch, range),
         EveryColumn::Via(b) => ch.state.select_star.push((b, range)),
         EveryColumn::No => {}

@@ -11,12 +11,14 @@
 //!
 //! Conditions are part of the parse: every `WHERE` / `HAVING` / `QUALIFY` / `ON` /
 //! `WHEN` body and the whole text (a condition fragment) become a [`Pred`] tree of
-//! AND / OR / NOT over atoms with their comparison ([`Cmp`]: left, operator, right,
-//! literal sides; `BETWEEN .. AND ..` kept whole), and every comparison-operator run is
-//! marked when it assigns ([`OpRun::assignment`]: `SET` clauses, property lists).
+//! AND / OR / NOT (`NOT` or a `!` prefix) over atoms with their comparison ([`Cmp`]:
+//! left, operator, right, literal sides; `BETWEEN .. AND ..` kept whole), and every
+//! comparison-operator run is marked when it assigns ([`OpRun::assignment`]: `SET`
+//! clauses, property lists).
 //!
 //! A *scope* is the top level or a group that holds a query (a `SELECT` at its own
-//! level, or it starts with `WITH` / `FROM` / a query group). Clause keywords count
+//! level, or a query starts at its first token: [`QUERY_HEADS`], [`query_starts_at`],
+//! or a query group). Clause keywords count
 //! only at a scope's own paren level: `EXTRACT(year FROM d)` and the `ORDER BY` of a
 //! window specification belong to no query. A scope splits into blocks at each
 //! further `SELECT` and at set operators (`UNION`, `EXCEPT`, ...) and `;`.
@@ -249,6 +251,8 @@ const PROPERTY_LISTS: &[&str] = &[
     "SERDEPROPERTIES",
     "DBPROPERTIES",
     "TAGS",
+    // A static partition spec: `INSERT OVERWRITE t PARTITION (p = NULL)`.
+    "PARTITION",
 ];
 
 /// Words that end an assignment list (the expression is a condition again).
@@ -261,6 +265,17 @@ const CONDITION_WORDS: &[&str] = &[
 const JOIN_WORDS: &[&str] = &[
     "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "ANTI", "SEMI", "LATERAL",
 ];
+
+/// Words that start a query: `SELECT ..`, `WITH ..`, `FROM t SELECT ..`, `VALUES ..`,
+/// `TABLE t`, `MAP ..` / `REDUCE ..` (script transforms).
+pub(super) const QUERY_HEADS: &[&str] =
+    &["SELECT", "WITH", "FROM", "VALUES", "TABLE", "MAP", "REDUCE"];
+
+/// A query starts at token `i` of `toks` (spans into the upper-cased `code`), leading
+/// `(`s skipped: the one answer every reader of the SQL text asks.
+pub(super) fn query_starts_at(toks: &[Tok], code: &str, i: usize) -> bool {
+    View { toks, code }.query_at(i)
+}
 
 fn is_op_char(v: &View, i: usize) -> bool {
     ["=", "!", "<", ">"].iter().any(|p| v.is_punct(i, p))
@@ -316,6 +331,12 @@ fn split_word(v: &View, r: Range<usize>, w: &str) -> Vec<Range<usize>> {
     out
 }
 
+/// Token `i` is a `!` that negates the operand after it (`!(x IN (..))`), not the
+/// start of `!=`.
+fn bang(v: &View, i: usize) -> bool {
+    v.is_punct(i, "!") && !v.is_punct(i + 1, "=")
+}
+
 /// Parse the condition in tokens `r`.
 fn pred(v: &View, r: Range<usize>) -> Pred {
     let r = strip(v, r);
@@ -333,7 +354,7 @@ fn pred(v: &View, r: Range<usize>) -> Pred {
             };
         }
     }
-    if r.len() > 1 && v.is_word(r.start, "NOT") {
+    if r.len() > 1 && (v.is_word(r.start, "NOT") || bang(v, r.start)) {
         return Pred {
             kind: PredKind::Not(Box::new(pred(v, r.start + 1..r.end))),
             range: r,
@@ -501,6 +522,37 @@ impl View<'_> {
             .is_some_and(|t| t.kind == Kind::Punct && &self.code[t.start..t.end] == p)
     }
 
+    /// See [`query_starts_at`]. `SELECT`, `WITH` and `FROM` always start one; the
+    /// other heads double as names (a column `table`, an option `values`) and
+    /// functions (`map(k, v)`, `reduce(xs, 0, f)`), so they start a query only before
+    /// what they read: `TABLE` a name, `VALUES` a row, `MAP` / `REDUCE` an expression.
+    fn query_at(&self, mut i: usize) -> bool {
+        while self.is_punct(i, "(") {
+            i += 1;
+        }
+        let Some(w) = self.word(i).filter(|w| QUERY_HEADS.contains(w)) else {
+            return false;
+        };
+        let next = self.toks.get(i + 1).map(|t| t.kind);
+        let hole = self.is_punct(i + 1, "{");
+        match w {
+            "TABLE" => matches!(next, Some(Kind::Word | Kind::Ident)) || hole,
+            "VALUES" => {
+                matches!(
+                    next,
+                    Some(Kind::Word | Kind::Ident | Kind::Number | Kind::Str)
+                ) || ["(", "{", "-", "+"].iter().any(|p| self.is_punct(i + 1, p))
+            }
+            "MAP" | "REDUCE" => {
+                matches!(
+                    next,
+                    Some(Kind::Word | Kind::Ident | Kind::Number | Kind::Str)
+                ) || hole
+            }
+            _ => true,
+        }
+    }
+
     /// The clause keyword starting at token `i` and how many tokens it spans.
     fn clause_at(&self, i: usize) -> Option<(ClauseKind, usize)> {
         let by = |k| self.is_word(i + 1, "BY").then_some((k, 2));
@@ -596,9 +648,7 @@ impl Clauses {
         for g in (0..c.groups.len()).rev() {
             let first = c.groups[g].open + 1;
             let starts_query = c.level.get(first) == Some(&Some(g))
-                && (v.is_word(first, "WITH")
-                    || v.is_word(first, "FROM")
-                    || c.opens[first].is_some_and(|h| c.groups[h].query));
+                && (v.query_at(first) || c.opens[first].is_some_and(|h| c.groups[h].query));
             c.groups[g].query = own_select[g] || starts_query;
         }
         for g in 0..c.groups.len() {
@@ -1136,6 +1186,10 @@ mod tests {
         );
         assert_eq!(runs("ALTER TABLE t SET TBLPROPERTIES ('k' = 1)"), ["set="]);
         assert_eq!(
+            runs("INSERT OVERWRITE t PARTITION (p = NULL) SELECT a = b FROM s"),
+            ["set=", "="]
+        );
+        assert_eq!(
             runs("CREATE TABLE t USING delta OPTIONS (path = 'x') AS SELECT a == b FROM s"),
             ["set=", "=="]
         );
@@ -1269,5 +1323,53 @@ mod tests {
             render("SELECT window(ts, '5 minutes') FROM t GROUP BY window(ts, '5 minutes')"),
             ["0: Select WINDOW(TS, '         ') | From T | GroupBy WINDOW(TS, '         ')"]
         );
+    }
+
+    /// Where a query starts: every head word, after parentheses, nested; names and
+    /// functions spelled like a head, and parentheses holding no query, do not.
+    #[test]
+    fn query_heads() {
+        // (text, token index asked, a query starts there; the group opened there agrees)
+        let cases: &[(&str, usize, bool)] = &[
+            ("SELECT 1", 0, true),
+            ("WITH c AS (SELECT 1) SELECT * FROM c", 0, true),
+            ("FROM t SELECT a", 0, true),
+            ("VALUES (1), (2)", 0, true),
+            ("VALUES 1, 2", 0, true),
+            ("TABLE t", 0, true),
+            ("TABLE `db`.`t`", 0, true),
+            ("TABLE {}", 0, true),
+            ("MAP a, b USING 'cat' AS (x, y) FROM t", 0, true),
+            ("REDUCE a USING 'cat' AS (x) FROM t", 0, true),
+            ("(SELECT 1)", 0, true),
+            ("((SELECT 1)) UNION (SELECT 2)", 0, true),
+            ("x IN (FROM b SELECT k)", 2, true),
+            ("x IN (( TABLE b ))", 2, true),
+            ("x IN (VALUES 1, 2)", 2, true),
+            ("select * from t", 0, true),
+            // Not a query.
+            ("x IN (1, 2)", 2, false),
+            ("(a + b) * 2", 0, false),
+            ("((a))", 0, false),
+            ("SELECT map(1, 2)", 1, false),
+            ("SELECT (map(1, 2))", 1, false),
+            ("SELECT reduce(xs, 0, (a, x) -> a + x)", 1, false),
+            ("SELECT (table) FROM t", 1, false),
+            ("SELECT (values) FROM t", 1, false),
+            ("OPTIONS (table 'x')", 1, false),
+            ("INSERT INTO t VALUES (1)", 0, false),
+            ("", 0, false),
+        ];
+        for (text, at, want) in cases {
+            let t = SqlText::new(text);
+            assert_eq!(
+                query_starts_at(&t.toks, &t.code, *at),
+                *want,
+                "{text:?} at {at}"
+            );
+            if let Some(g) = t.clauses().group_at(*at) {
+                assert_eq!(g.query, *want, "group of {text:?} at {at}");
+            }
+        }
     }
 }
