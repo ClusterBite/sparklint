@@ -7,6 +7,8 @@ output).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-26
+
 - UDF006 knows more functions that return a string and leaves them alone: `x.split(",")[0]`, `x.strip()[:3]`, `re.sub(..)`, `html.unescape(..)`, a string held in a name, and a call of a function in the same file that returns one. A number found the same way is now a warning instead of a note. A decorated function passed to `spark.udf.register` by name is no longer taken for the plain function (it may be a pandas UDF whose import is in another notebook).
 - Libraries that copy Spark's API and run on another engine (Snowpark, Polars, polarspark, sqlframe, DuckDB's Spark API) are not Spark to any rule. A file that imports one with a `SparkSession` of its own and no pyspark, or that defines its own `DataFrame` class, no longer has frames guessed from names such as `df`.
 - CFG003 is info for a builder or `SparkConf` in a file that brings its own Spark (`import findspark`, `!pip install pyspark`) or has its driver on `localhost` only, whichever way it runs: where it was written, that call starts the session. A file that uses `dbutils` runs on Databricks, whatever it installs. A notebook with nothing of the kind is reported as before.
