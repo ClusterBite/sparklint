@@ -7,6 +7,8 @@ output).
 
 ## [Unreleased]
 
+## [0.9.0] - 2027-01-02
+
 - `serde_json` is updated to 1.0.157, because three security advisories were published for the older version.
 - ACT006 is info where `isEmpty()` saves nothing. A check that expects no rows (`assert bad.count() == 0`, `if bad.count() > 0: raise ..`) has to read all the input either way; it no longer gets a fix, and the help says how to put several such checks in one aggregate. A count of a plain table, Delta, Iceberg, Parquet or ORC read comes from file metadata. A count that fills a cache (`batch.persist()`, then `if batch.count() == 0`) is not reported. In public code this is half of the ACT006 warnings.
 - ACT007 no longer says that the count of a Delta change feed (`readChangeFeed`) comes from file metadata.
