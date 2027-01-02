@@ -6,18 +6,6 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, CmpOp, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-/// Steps that give a frame other columns than it had.
-pub(crate) const RESHAPES: &[&str] = &[
-    "select",
-    "selectExpr",
-    "drop",
-    "withColumnRenamed",
-    "withColumnsRenamed",
-    "toDF",
-    "agg",
-    "join",
-];
-
 pub(crate) struct Compared<'e> {
     pub expr: &'e ast::ExprCompare,
     /// The `if` whose test it is.

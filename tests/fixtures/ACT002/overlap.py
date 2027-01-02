@@ -23,3 +23,19 @@ if df.columns:
 else:
     picked = df.where("x > 1").collect()  # expect: ACT002
 print(len(picked))
+
+# ACT004 at a loop over the name that holds the rows.
+held = df.collect()  # expect: ACT002
+for row in held:
+    print(row)
+used = df.collect()  # expect: ACT002
+ids = [r.id for r in used]
+print(used, ids)
+if df.columns:
+    either = df.collect()  # expect: ACT002
+else:
+    either = df.where("x > 1").collect()  # expect: ACT002
+for row in either:
+    print(row)
+for pair in zip(df.collect(), df.where("x > 2").collect()):  # expect: ACT002, ACT002
+    print(pair)

@@ -459,13 +459,7 @@ impl<'b> Visitor<'b> for Reader<'_, '_> {
     fn visit_expr(&mut self, e: &'b Expr) {
         match e {
             // A load of a name no binding reaches (assignment targets have no use site).
-            Expr::Name(n)
-                if self
-                    .ch
-                    .model
-                    .use_site(n)
-                    .is_some_and(|u| u.reaching.is_empty()) =>
-            {
+            Expr::Name(n) if self.ch.model.is_undefined(n) => {
                 match notebook_global(n.id.as_str()) {
                     // Only Databricks defines these two.
                     Some(g) if matches!(g.name, "dbutils" | "displayHTML") => {

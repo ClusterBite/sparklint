@@ -13,6 +13,7 @@
 
 use ruff_python_ast::{self as ast, Expr};
 
+use crate::returns::{Kind, kind_of_ty};
 use crate::types::{Ty, TypeInfo};
 
 /// What one use of a value says about it.
@@ -50,6 +51,71 @@ fn of_access(attr: &str, called: bool) -> Option<Use> {
     } else {
         None
     }
+}
+
+/// Members of a Spark DataFrame that other libraries have too, but no pandas frame,
+/// container, text or number.
+const NOT_LOCAL_METHODS: &[&str] = &[
+    "cache",
+    "coalesce",
+    "collect",
+    "distinct",
+    "limit",
+    "orderBy",
+    "persist",
+    "repartition",
+    "select",
+    "show",
+    "unpersist",
+];
+const NOT_LOCAL_PROPERTIES: &[&str] = &["rdd", "write"];
+
+/// Whether the use `x.<attr>` says that `x` is no local value: `x.show()`, `x.write`.
+fn not_local(attr: &str, called: bool) -> bool {
+    let shared = if called {
+        NOT_LOCAL_METHODS
+    } else {
+        NOT_LOCAL_PROPERTIES
+    };
+    shared.contains(&attr) || of_access(attr, called) == Some(Use::DataFrame)
+}
+
+/// Whether `t` is a local value on some paths only ([`crate::facts::OnePath`]). Not a
+/// [`Ty::NonSpark`]: that may be a polars frame, which has `select` too.
+fn may_be_a_frame(t: &TypeInfo) -> bool {
+    let python = kind_of_ty(t.ty) != Kind::Unknown && t.ty != Ty::NoneTy;
+    t.facts.one_path && (python || t.ty == Ty::PandasFrame)
+}
+
+/// The type `t` of a value after its use `x.<attr>(..)`.
+pub(crate) fn after_call(t: TypeInfo, attr: &str) -> TypeInfo {
+    if may_be_a_frame(&t) && not_local(attr, true) {
+        TypeInfo::UNKNOWN
+    } else {
+        t
+    }
+}
+
+/// The type `t` of a value; `as_frame`: its uses are [`used_as_frame`].
+pub(crate) fn after_uses(t: TypeInfo, as_frame: impl FnOnce() -> bool) -> TypeInfo {
+    if may_be_a_frame(&t) && as_frame() {
+        TypeInfo::UNKNOWN
+    } else {
+        t
+    }
+}
+
+/// Whether the uses (attribute, called) say that a value is no local one: some use only a
+/// Spark frame has, and none that only a pandas frame has.
+pub(crate) fn used_as_frame<'a>(uses: impl IntoIterator<Item = (&'a str, bool)>) -> bool {
+    let mut found = false;
+    for (attr, called) in uses {
+        if of_access(attr, called) == Some(Use::Pandas) {
+            return false;
+        }
+        found |= not_local(attr, called);
+    }
+    found
 }
 
 /// Whether `m` exists only on Spark DataFrames (whatever the call looks like).
@@ -271,6 +337,39 @@ mod tests {
         assert_eq!(of_use("read", None), Some(Use::Session));
         assert_eq!(of_use("columns", None), None);
         assert!(is_dataframe_only("selectExpr") && !is_dataframe_only("drop"));
+    }
+
+    #[test]
+    fn a_likely_local_value_used_as_a_frame() {
+        let one_path = |ty| TypeInfo::certain(ty).join(TypeInfo::UNKNOWN);
+        let pandas = one_path(Ty::PandasFrame);
+        type Uses = &'static [(&'static str, bool)];
+        let cases: &[(TypeInfo, Uses, bool)] = &[
+            (pandas, &[("show", true)], true),
+            (pandas, &[("count", true), ("write", false)], true),
+            (one_path(Ty::Tuple), &[("select", true)], true),
+            (one_path(Ty::Str), &[("withColumn", true)], true),
+            // pandas has these too, or the use is another one
+            (pandas, &[("head", true), ("count", true)], false),
+            (pandas, &[("select", false), ("write", true)], false),
+            (pandas, &[("show", true), ("iloc", false)], false),
+            (pandas, &[], false),
+            // every path gives one, or nothing
+            (TypeInfo::certain(Ty::PandasFrame), &[("show", true)], false),
+            (TypeInfo::likely(Ty::PandasFrame), &[("show", true)], false),
+            (TypeInfo::certain(Ty::NoneTy), &[("show", true)], false),
+            // polars
+            (one_path(Ty::NonSpark), &[("select", true)], false),
+        ];
+        for (t, uses, gives_way) in cases {
+            let after = after_uses(*t, || used_as_frame(uses.iter().copied()));
+            assert_eq!(after.is_unknown(), *gives_way, "{t:?} {uses:?}");
+        }
+        assert!(after_call(pandas, "select").is_unknown());
+        assert_eq!(after_call(pandas, "head"), pandas);
+        for m in NOT_LOCAL_METHODS.iter().chain(NOT_LOCAL_PROPERTIES) {
+            assert_eq!(crate::pandas_api::on_pandas(m), None, "{m}");
+        }
     }
 
     #[test]

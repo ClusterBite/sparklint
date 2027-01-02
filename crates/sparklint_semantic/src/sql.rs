@@ -49,7 +49,7 @@ pub use sites::{SqlSite, SqlSiteKind};
 pub use statement::{
     CatalogRead, SqlInsertScope, SqlWrite, SqlWriteKind, Statement, StatementKind,
 };
-pub use steps::QueryRows;
+pub use steps::{QueryRows, StoredRelation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {

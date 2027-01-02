@@ -3,7 +3,7 @@ from pyspark.sql import functions as F
 import pyspark.pandas as ps
 
 spark = SparkSession.builder.getOrCreate()
-df = spark.read.parquet("/data")
+df = spark.read.parquet("/data").filter("id > 0")
 other = spark.table("other")
 n = 5
 

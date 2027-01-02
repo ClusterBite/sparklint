@@ -7,6 +7,9 @@
 //! - [`Counter`]: binding → the use sites ending its chains, through every derived
 //!   frame, deduplicated by site, and the most of them on one execution path.
 //! - [`cache_fate`]: whether a cache is unpersisted / escapes (PRF008, PRF009).
+//!
+//! PRF008 and PRF009 go on in the functions of this file a cached frame is handed to
+//! ([`UseRecord::given`]); PRF006 does not.
 
 use ruff_python_ast::Expr;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -14,11 +17,11 @@ use rustc_hash::FxHashSet;
 use sparklint_semantic::call_run::RunKind;
 use sparklint_semantic::reader::read_again;
 use sparklint_semantic::transform::{Rerun, steps_shown};
-use sparklint_semantic::{BindingId, BindingKind, MODULE_SCOPE, SemanticModel};
+use sparklint_semantic::{BindingId, BindingKind, BranchInfo, MODULE_SCOPE, Through, Ways};
 
 use super::Rule;
 use super::exec_context::Run;
-use super::flow::{RowCap, Sink};
+use super::flow::{RowCap, Sink, UseRecord};
 use super::helpers::*;
 use super::msg::Msg;
 use crate::checker::Checker;
@@ -117,6 +120,8 @@ pub(crate) struct CountPolicy {
     pub displays: bool,
     /// A streaming query / temp view counts as a consumer that reads repeatedly.
     pub rereads: bool,
+    /// A function of this file the frame is handed to counts as what it does with it.
+    pub helpers: bool,
 }
 
 impl CountPolicy {
@@ -124,11 +129,13 @@ impl CountPolicy {
     pub(crate) const RECOMPUTE: Self = Self {
         displays: false,
         rereads: false,
+        helpers: false,
     };
     /// PRF008: is the cache read again? (a `show()` of a derived frame reads it too)
     pub(crate) const CACHE_REUSE: Self = Self {
         displays: true,
         rereads: true,
+        helpers: true,
     };
 
     /// Whether a use at a site that runs like `run` takes part at all.
@@ -150,11 +157,11 @@ impl CountPolicy {
 // ------------------------------------------------------------------ PRF006
 
 /// One action/write/cache reached from a binding: the use site that ends the
-/// chain, its branch path and its loop weight.
+/// chain, the ways on which it computes the binding and its loop weight.
 #[derive(Debug, Clone)]
 pub(crate) struct Reached {
     pub at: TextRange,
-    pub path: Vec<sparklint_semantic::BranchStep>,
+    pub ways: Ways,
     pub w: u32,
     /// A row cap (`limit(n)`, `first()`, `take(n)`) reaches the frame there with only
     /// projections and filters before it: a read stops after a few rows.
@@ -199,13 +206,9 @@ impl<'c, 'a> Counter<'c, 'a> {
     }
 
     fn count_where(&mut self, b: BindingId, counts: impl Fn(&Reached) -> bool) -> u32 {
-        let items: Vec<_> = self
-            .reached(b)
-            .iter()
-            .filter(|r| counts(r))
-            .map(|r| (r.path.clone(), r.w))
-            .collect();
-        SemanticModel::max_path_weight(&items)
+        let reached = self.reached(b);
+        let counted = reached.iter().filter(|r| counts(r));
+        Ways::heaviest(counted.map(|r| (&r.ways, r.w)))
     }
 
     /// The use sites ending `b`'s chains, each counted once: a name rebound on
@@ -223,8 +226,12 @@ impl<'c, 'a> Counter<'c, 'a> {
         let mut out: Vec<Reached> = Vec::new();
         let mut push = |r: Reached| match out.iter_mut().find(|o| o.at == r.at) {
             Some(o) => {
+                let mut r = r;
+                r.ways.or(&o.ways);
                 if r.w > o.w {
                     *o = r;
+                } else {
+                    o.ways = r.ways;
                 }
             }
             None => out.push(r),
@@ -236,22 +243,26 @@ impl<'c, 'a> Counter<'c, 'a> {
             let f = if u.repeat { 2 } else { 1 };
             let own = Reached {
                 at: u.end,
-                path: u.path.clone(),
-                w: f,
+                ways: u.reads.ways.clone(),
+                w: if u.reads.first_turn { 1 } else { f },
                 capped: u.cap == RowCap::Capped,
                 unparsed: u.bare_count && self.counted_unparsed(b),
             };
             match &u.sink {
                 Sink::Action { kind, .. } if policy.consumer_counts(Consumer::of_action(*kind)) => {
                     if Consumer::of_action(*kind) == Consumer::Rereads {
-                        push(Reached { w: 2 * f, ..own })
+                        push(Reached {
+                            w: 2 * own.w,
+                            ..own
+                        })
                     } else {
                         push(own)
                     }
                 }
-                Sink::View if policy.consumer_counts(Consumer::Rereads) => {
-                    push(Reached { w: 2 * f, ..own })
-                }
+                Sink::View if policy.consumer_counts(Consumer::Rereads) => push(Reached {
+                    w: 2 * own.w,
+                    ..own
+                }),
                 Sink::Derived { binding: d, .. } if *d != b => {
                     // A derived frame that is cached itself ends the walk (a plain
                     // copy of a cached frame, `y = cached`, is the same cache).
@@ -281,17 +292,40 @@ impl<'c, 'a> Counter<'c, 'a> {
                                 && model.function_scope_at(at) == model.function_scope_at(step)
                                 && !model.runs_since(at, made).repeats()
                         };
+                        // Only the first turn reads `b`, and nothing made of it there
+                        // comes back to a later one.
+                        let f = if u.reads.first_turn && !self.comes_round(*d, u.range) {
+                            1
+                        } else {
+                            f
+                        };
                         for r in self.reached(*d).iter() {
                             push(Reached {
                                 w: r.w.saturating_mul(if once(r.at.start()) { 1 } else { f }),
                                 capped: r.capped || few,
                                 unparsed: r.unparsed && self.counted_unparsed(*d),
-                                ..r.clone()
+                                ways: u.reads.onward.then(&r.ways),
+                                at: r.at,
                             });
                         }
                     }
                 }
                 Sink::Cache { .. } if policy.consumer_counts(Consumer::Cache) => push(own),
+                // Each call reads it as often as the busiest way through the function; one
+                // that calls itself, any number of times.
+                Sink::Escape if policy.helpers => {
+                    let reads = u.given.iter().map(|p| match self.visiting.contains(p) {
+                        true => 2,
+                        false => self.count(*p),
+                    });
+                    let reads = reads.max().unwrap_or(0);
+                    if reads > 0 {
+                        push(Reached {
+                            w: own.w.saturating_mul(reads),
+                            ..own
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -303,6 +337,28 @@ impl<'c, 'a> Counter<'c, 'a> {
 }
 
 impl Counter<'_, '_> {
+    /// The frame `d` holds, or one made of it, is read at `at` (on a later turn of a loop).
+    fn comes_round(&self, d: BindingId, at: TextRange) -> bool {
+        let cached = |b: BindingId| self.ch.model.binding(b).ty.facts.cached;
+        let (mut todo, mut seen) = (vec![d], FxHashSet::default());
+        while let Some(b) = todo.pop() {
+            if !seen.insert(b) {
+                continue;
+            }
+            for u in self.ch.state.flow.uses.get(&b).into_iter().flatten() {
+                if u.range == at {
+                    return true;
+                }
+                if let Sink::Derived { binding, .. } = &u.sink
+                    && (cached(b) || !cached(*binding))
+                {
+                    todo.push(*binding);
+                }
+            }
+        }
+        false
+    }
+
     fn counted_unparsed(&self, b: BindingId) -> bool {
         let model = self.ch.model;
         (model.binding(b).value).is_some_and(|v| model.counted_unparsed(v))
@@ -384,11 +440,6 @@ pub fn finish_recomputed_lineage(ch: &mut Checker) {
 // ------------------------------------------------------------------ PRF009
 
 pub fn finish_cache_never_unpersisted(ch: &mut Checker) {
-    // File-wide policy: any session-wide cache clear in the file turns the rule off
-    // (a scope-aware policy would filter `cache_clears()` per cache here).
-    if !ch.model.cache_clears().is_empty() {
-        return;
-    }
     let model = ch.model;
     let mut out: Vec<(TextRange, String, String)> = Vec::new();
     for cb in model.cache_bindings() {
@@ -402,7 +453,7 @@ pub fn finish_cache_never_unpersisted(ch: &mut Checker) {
             continue; // a job's session ends with the job
         }
         let (unpersisted, escapes) = cache_fate(ch, id, recv, b.stmt_range.start());
-        if unpersisted || escapes {
+        if unpersisted || escapes || model.cleared_after(cb.site.call.call.range()) {
             continue;
         }
         out.push((method_range(v), b.name.clone(), m.to_string()));
@@ -418,7 +469,9 @@ pub fn finish_cache_never_unpersisted(ch: &mut Checker) {
 /// its aliases and every DataFrame derived from it, after `after`. Returns
 /// `(unpersisted, escapes)`: an alias is `.unpersist()`-ed / the cache or a derived
 /// frame is returned, yielded, stored or passed to an unknown call (its consumers
-/// are out of sight). Shared by PRF008 and PRF009.
+/// are out of sight). A function of this file it is handed to is read the same way, and
+/// more strictly: any doubt about what happens there is an escape. Shared by PRF008 and
+/// PRF009.
 pub(crate) fn cache_fate(
     ch: &Checker,
     id: BindingId,
@@ -443,18 +496,26 @@ pub(crate) fn cache_fate(
         aliases.extend(reaching.iter().copied());
     }
     // Walk aliases (unpersist counts) and every DataFrame derived from them
-    // (a derived frame that is returned or stored keeps needing the cache).
-    let mut seen: Vec<(BindingId, bool)> = aliases.iter().map(|a| (*a, true)).collect();
+    // (a derived frame that is returned or stored keeps needing the cache), each with
+    // whether it is a name inside a function the cache is handed to.
+    let mut seen: Vec<(BindingId, bool, bool)> =
+        aliases.iter().map(|a| (*a, true, false)).collect();
     let mut k = 0;
     let mut unpersisted = false;
     let mut escapes = false;
+    let (mut handed, mut followed) = (false, true);
     while k < seen.len() {
-        let (a, is_alias) = seen[k];
+        let (a, is_alias, inside) = seen[k];
         k += 1;
-        for u in ch.state.flow.uses.get(&a).map(Vec::as_slice).unwrap_or(&[]) {
-            if u.range.start() < after && !u.repeat {
+        let uses = ch.state.flow.uses.get(&a).map(Vec::as_slice).unwrap_or(&[]);
+        // A parameter nothing reads: a stub, or a hook another file fills in.
+        escapes |= inside && uses.is_empty() && model.binding(a).kind == BindingKind::Param;
+        for u in uses {
+            if !inside && u.range.start() < after && !u.repeat {
                 continue; // before the cache
             }
+            followed &= u.followed;
+            escapes |= inside && !ends_in_sight(u);
             if u.other_scope && !matches!(u.sink, Sink::Unpersist) {
                 // Captured by a lambda / nested def: the closure may outlive this
                 // scope and run any number of times.
@@ -463,19 +524,58 @@ pub(crate) fn cache_fate(
             }
             match &u.sink {
                 Sink::Unpersist if is_alias => unpersisted = true,
-                Sink::Escape => escapes = true,
+                Sink::Escape if u.given.is_empty() => escapes = true,
+                Sink::Escape => {
+                    handed = true;
+                    // `release(x.filter(..))` releases another frame.
+                    let alias = is_alias && u.end == u.range;
+                    for p in &u.given {
+                        if !(seen.iter()).any(|(x, known, _)| x == p && (*known || !alias)) {
+                            seen.push((*p, alias, true));
+                        }
+                    }
+                }
                 Sink::Derived { binding: d, .. }
                 | Sink::Cache {
                     derived: Some(d), ..
-                } if !seen.iter().any(|(x, _)| x == d) => {
+                } if !seen.iter().any(|(x, ..)| x == d) => {
                     let plain = matches!(model.binding(*d).value, Some(Expr::Name(_)));
-                    seen.push((*d, is_alias && plain));
+                    seen.push((*d, is_alias && plain, inside));
                 }
                 _ => {}
             }
         }
     }
-    (unpersisted, escapes)
+    let doubt = || !followed || importable(ch, after);
+    (unpersisted, escapes || (handed && doubt()))
+}
+
+/// The name made at `at` is one of the module's, which another file may import with the
+/// functions beside it: not in a notebook, nor under `if __name__ == "__main__":`.
+fn importable(ch: &Checker, at: TextSize) -> bool {
+    let guarded = |b: &BranchInfo| b.through == Through::Only(0) && b.range.contains(at);
+    ch.model.function_scope_at(at) == MODULE_SCOPE
+        && !ch.is_notebook()
+        && !ch.model.branches().iter().any(guarded)
+}
+
+/// Inside a function a cached frame is handed to: the use is over when the function is, and
+/// [`Counter`] counts it. Not a stream or a temp view, which go on reading, nor another
+/// cache, whose readers are not counted.
+fn ends_in_sight(u: &UseRecord) -> bool {
+    match &u.sink {
+        Sink::View | Sink::Cache { .. } => false,
+        Sink::Action {
+            kind, wide_cache, ..
+        } => {
+            !wide_cache
+                && matches!(
+                    Consumer::of_action(*kind),
+                    Consumer::Job | Consumer::Display
+                )
+        }
+        _ => true,
+    }
 }
 
 // ------------------------------------------------------------------ PRF008
@@ -500,7 +600,8 @@ pub fn finish_cache(ch: &mut Checker) {
     let model = ch.model;
     let mut counter = Counter::new(ch, CountPolicy::CACHE_REUSE);
     let mut cands: Vec<CacheCandidate> = Vec::new();
-    for cb in model.cache_bindings() {
+    let caches = model.cache_bindings();
+    for cb in &caches {
         let (id, b) = (cb.id, model.binding(cb.id));
         if !cb.site.frame_memory() || !ch.state.flow.tracked.contains(&id) {
             continue;
@@ -511,16 +612,40 @@ pub fn finish_cache(ch: &mut Checker) {
             BindingKind::CacheMarker => None,
             _ => Some(TextRange::new(recv.range().end(), v.range().end())),
         };
-        let mut items: Vec<_> = counter
-            .reached(id)
-            .iter()
-            .map(|r| (r.path.clone(), r.w))
-            .collect();
-        // `(c := df.cache()).count()`: the walrus expression itself is a read.
-        if b.kind == BindingKind::Walrus {
-            items.push((model.branch_path(b.range.start()), 1));
+        let mut reached = counter.reached(id).to_vec();
+        // `kept = df.cache()` caches `df` too: what reads that name later, before a
+        // release, reads the cache.
+        if let Expr::Name(n) = recv
+            && n.id.as_str() != b.name
+        {
+            // `df.cache()` once more reads nothing.
+            let again = |at: TextRange| {
+                caches.iter().any(|o| {
+                    matches!(o.site.receiver(), Expr::Name(x) if x.id == n.id)
+                        && model.binding(o.id).stmt_range.contains_range(at)
+                })
+            };
+            let made = b.stmt_range.end();
+            let released = (model.reaching(n).iter().chain([&id]))
+                .filter_map(|x| counter.ch.state.flow.uses.get(x))
+                .flatten()
+                .filter(|u| matches!(u.sink, Sink::Unpersist) && u.range.start() >= made)
+                .map(|u| u.range.start())
+                .min();
+            for &d in model.reaching(n) {
+                for r in counter.reached(d).iter() {
+                    let at = r.at.start();
+                    let later = at >= made && released.is_none_or(|x| at < x) && !again(r.at);
+                    if later && !reached.iter().any(|o| o.at == r.at) {
+                        reached.push(r.clone());
+                    }
+                }
+            }
         }
-        let reads = SemanticModel::max_path_weight(&items);
+        // `(c := df.cache()).count()`: the walrus expression itself is a read.
+        let walrus = (b.kind == BindingKind::Walrus).then(|| model.ways_to(b.range.start()));
+        let reads = (reached.iter().map(|r| (&r.ways, r.w))).chain(walrus.iter().map(|w| (w, 1)));
+        let reads = Ways::heaviest(reads);
         if reads > 1 {
             continue;
         }
@@ -676,6 +801,31 @@ mod tests {
             // a join side is read by the action ending the chain
             (
                 "x = spark.table('t')\nspark.table('u').join(x, 'k').count()\n",
+                (1, 1),
+            ),
+            // functions of the file count for cache reuse only: per call, on the busiest way
+            (
+                "def g(d):\n    d.count()\nx = spark.table('t')\ng(x)\ng(x)\n",
+                (0, 2),
+            ),
+            (
+                "def g(d):\n    if c:\n        d.count()\n    else:\n        d.show()\nx = spark.table('t')\ng(x)\n",
+                (0, 1),
+            ),
+            (
+                "def g(d):\n    d.count()\nx = spark.table('t')\nif c:\n    g(x)\nelse:\n    x.count()\n",
+                (1, 1),
+            ),
+            (
+                "def g(d):\n    d.count()\nx = spark.table('t')\nfor i in ts:\n    g(x)\n",
+                (0, 2),
+            ),
+            (
+                "def g(d):\n    d.count()\n    g(d.limit(1))\nx = spark.table('t')\ng(x)\n",
+                (0, 3),
+            ),
+            (
+                "def g(d):\n    d.printSchema()\nx = spark.table('t')\ng(x)\nx.count()\n",
                 (1, 1),
             ),
             // a streaming query / temp view reads the frame any number of times

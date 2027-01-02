@@ -1,0 +1,11 @@
+from pyspark.sql import types as T  # expect: STY001
+
+
+# The names in a `case` are renamed too.
+def is_struct(kind):
+    match kind:
+        case T.StructType():
+            return True
+        case T.ArrayType(elementType=T.StructType()):
+            return True
+    return isinstance(kind, T.MapType)

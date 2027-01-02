@@ -41,8 +41,9 @@ pub enum Rows {
     /// Driver-side data in argument `pos` / keyword `kw`: as many rows as it holds
     /// ([`SemanticModel::item_count`]; a dict's items are columns, not rows), local
     /// when the count is known or the data is driver data by type
-    /// ([`Local::of_data`]). `lazy_range`: a builtin `range(..)` argument is sliced
-    /// lazily per partition (`sc.parallelize(range(n))`), so it is not driver data.
+    /// ([`Local::of_data`]). `lazy_range`: the argument is always a Python collection the
+    /// driver holds, of a known type or not (`sc.parallelize(resp.json())`), except a
+    /// builtin `range(..)`, which is sliced lazily per partition.
     Data {
         pos: usize,
         kw: &'static str,
@@ -234,7 +235,11 @@ impl<'a> SemanticModel<'a> {
                 f.row_limited = f.bounded.is_some();
                 f.local = f.bounded.is_some()
                     || (d == Ty::Rdd && self.ty_of(data).facts.local)
-                    || (Local::of_data(d) && !(lazy_range && self.builtin_range(data)));
+                    || if lazy_range {
+                        !self.builtin_range(data)
+                    } else {
+                        Local::of_data(d)
+                    };
             }
             Rows::Range => {
                 if let Some(n) = self.range_rows(c) {
@@ -510,6 +515,10 @@ mod tests {
             ),
             (
                 "sc.parallelize(pdf)",
+                (Some("parallelize"), None, F, T, F, F),
+            ),
+            (
+                "sc.parallelize(load())",
                 (Some("parallelize"), None, F, T, F, F),
             ),
             (

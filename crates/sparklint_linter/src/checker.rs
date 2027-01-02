@@ -4,9 +4,8 @@ use std::cell::OnceCell;
 
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Expr, ModModule, Stmt, StmtFunctionDef};
-use ruff_text_size::{Ranged, TextRange, TextSize};
-use rustc_hash::FxHashMap;
+use ruff_python_ast::{Expr, ModModule, Stmt};
+use ruff_text_size::{Ranged, TextRange};
 use sparklint_semantic::SemanticModel;
 use sparklint_source::SourceFile;
 
@@ -35,8 +34,6 @@ pub struct Checker<'a> {
     pub model: &'a SemanticModel<'a>,
     pub settings: &'a LinterSettings,
     pub module: &'a ModModule,
-    /// Function definitions keyed by the start of their name identifier.
-    pub fn_defs: FxHashMap<TextSize, &'a StmtFunctionDef>,
     parents: Vec<Node<'a>>,
     diagnostics: Vec<Diagnostic>,
     pub(crate) state: rules::State,
@@ -55,24 +52,11 @@ impl<'a> Checker<'a> {
         settings: &'a LinterSettings,
         module: &'a ModModule,
     ) -> Self {
-        let mut fn_defs = FxHashMap::default();
-        struct Defs<'b, 'm>(&'m mut FxHashMap<TextSize, &'b StmtFunctionDef>);
-        impl<'b> Visitor<'b> for Defs<'b, '_> {
-            fn visit_stmt(&mut self, stmt: &'b Stmt) {
-                if let Stmt::FunctionDef(f) = stmt {
-                    self.0.insert(f.name.range.start(), f);
-                }
-                visitor::walk_stmt(self, stmt);
-            }
-        }
-        let mut d = Defs(&mut fn_defs);
-        d.visit_body(&module.body);
         let mut ch = Self {
             source,
             model,
             settings,
             module,
-            fn_defs,
             parents: Vec::new(),
             diagnostics: Vec::new(),
             state: rules::State::default(),
@@ -209,6 +193,18 @@ impl<'a> Checker<'a> {
         rules::truth_use::truth_use(r, self.parents[..i].iter().rev().copied())
     }
 
+    /// The truth value `e` (the current node or one of its ancestors) must have for the
+    /// code to go on: true in `assert e`, false in `if e: raise ..` (see
+    /// [`rules::truth_use::required`]).
+    pub fn required(&self, e: &Expr) -> Option<bool> {
+        let r = e.range();
+        let i = self
+            .parents
+            .iter()
+            .rposition(|n| matches!(n, Node::Expr(x) if x.range() == r))?;
+        rules::truth_use::required(r, &mut self.parents[..i].iter().rev().copied())
+    }
+
     /// The statement enclosing the current statement (for sibling lookups).
     pub fn parent_stmt_of_current(&self) -> Option<&'a Stmt> {
         let mut it = self.parents.iter().rev().filter_map(|n| match n {
@@ -260,7 +256,8 @@ pub(crate) mod testing {
         let parsed = parse_unchecked_source(&file.text, file.py_source_type());
         assert!(parsed.errors().is_empty(), "{src}");
         let module = parsed.syntax();
-        let opts = crate::semantic_options(&file, &settings, None);
+        let opts =
+            crate::semantic_options(&file, &settings, None, &sparklint_semantic::NoSummaries);
         let model = build_model(module, TextSize::of(src), opts, &NoSummaries);
         let mut ch = Checker::new(&file, &model, &settings, module);
         f(&mut ch)

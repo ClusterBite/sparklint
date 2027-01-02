@@ -5,7 +5,9 @@
 //! each other: each reports what it sees, tagging the finding with its *site*
 //! ([`Diagnostic::site_range`]: the `.collect()` / `.toPandas()` call, the loop, the
 //! cached binding…). After all rules ran for a file, [`resolve`] drops every finding
-//! of a lower-precedence rule whose site also carries a finding of a higher one.
+//! of a lower-precedence rule whose site also carries a finding of a higher one. A
+//! finding with several sites (a loop over the rows of two pulls) is dropped only when
+//! each of them does.
 //!
 //! "Did the higher rule fire" is what counts: with the higher rule disabled (or not
 //! firing at that site), the lower rule's finding stays. Suppression comments are
@@ -49,6 +51,11 @@ pub const PRECEDENCE: &[(&str, &str)] = &[
     ("PRF032", "PRF004"),
 ];
 
+/// Whether a finding of `higher` replaces one of `lower` at the same site.
+pub fn outranks(higher: &str, lower: &str) -> bool {
+    PRECEDENCE.contains(&(higher, lower))
+}
+
 /// Whether `code` loses to some other rule in [`PRECEDENCE`].
 fn is_lower(code: &str) -> bool {
     PRECEDENCE.iter().any(|(_, lo)| *lo == code)
@@ -73,10 +80,11 @@ pub fn kept(diagnostics: &[Diagnostic]) -> Vec<bool> {
     diagnostics
         .iter()
         .map(|d| {
-            let site = d.site_range();
-            !PRECEDENCE
-                .iter()
-                .any(|(hi, lo)| *lo == d.code && higher.contains(&(*hi, site)))
+            !d.sites().all(|site| {
+                PRECEDENCE
+                    .iter()
+                    .any(|(hi, lo)| *lo == d.code && higher.contains(&(*hi, site)))
+            })
         })
         .collect()
 }
@@ -161,6 +169,26 @@ mod tests {
         resolve(&mut v);
         assert_eq!(codes(&v), ["ACT002", "ACT009"]);
         assert_eq!(v[0].range, r(50, 60));
+    }
+
+    #[test]
+    fn lower_with_several_sites_needs_all_covered() {
+        let loop_over = |sites: &[TextRange]| {
+            let mut lo = d("ACT004", r(50, 54), Some(sites[0]));
+            lo.also_sites = sites[1..].to_vec();
+            lo
+        };
+        let (a, b) = (r(0, 10), r(20, 30));
+        let mut v = vec![d("ACT009", r(0, 12), Some(a)), loop_over(&[a, b])];
+        resolve(&mut v);
+        assert_eq!(codes(&v), ["ACT009", "ACT004"]);
+        let mut v = vec![
+            d("ACT009", r(0, 12), Some(a)),
+            d("ACT009", r(18, 32), Some(b)),
+            loop_over(&[a, b]),
+        ];
+        resolve(&mut v);
+        assert_eq!(codes(&v), ["ACT009", "ACT009"]);
     }
 
     #[test]

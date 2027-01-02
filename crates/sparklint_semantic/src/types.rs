@@ -331,6 +331,8 @@ impl Ty {
             Ty::DataFrame => Elem::DataFrame,
             Ty::Column => Elem::Column,
             Ty::Unknown => Elem::Unknown,
+            // A session, an RDD, a writer: [`Elem::Other`] would say that it is not Spark's.
+            t if t.is_spark() => Elem::Unknown,
             _ => Elem::Other,
         }
     }
@@ -430,6 +432,22 @@ impl TypeInfo {
         crate::Size::of(&self.facts)
     }
 
+    /// This type as another file sees it: without the facts that name a place of this one.
+    pub(crate) fn exported(mut self) -> TypeInfo {
+        if let Ty::Instance(_) = self.ty {
+            self.ty = Ty::Object;
+        }
+        // The window keys fact names a call.
+        self.facts.win_keys = self.facts.win_keys.exported();
+        // The parameters of a function that a result's rows depend on.
+        self.facts.few_when = self.facts.few_when.filter(|p| p.is_none_needed());
+        // The place a frame was made; names written out are the same everywhere.
+        if !self.facts.columns.is_fixed() {
+            self.facts.columns = crate::facts::Columns::Unknown;
+        }
+        self
+    }
+
     /// This type where another path gives a value nothing is known of: likely still a
     /// frame, but how many rows it has is what this path says of itself only.
     fn beside_unknown(self) -> TypeInfo {
@@ -439,6 +457,8 @@ impl TypeInfo {
                 reduced: t.facts.reduced,
                 ..t.facts.without_row_counts()
             };
+        } else {
+            t.facts.one_path = true;
         }
         t
     }
@@ -477,6 +497,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn items_of_a_list() {
+        let cases = [
+            (Ty::DataFrame, Ty::DataFrame),
+            (Ty::Str, Ty::Str),
+            (Ty::Int, Ty::Object),
+            // Spark's, without an item kind of its own: not known, rather than no Spark
+            (Ty::SparkSession, Ty::Unknown),
+            (Ty::Rdd, Ty::Unknown),
+        ];
+        for (t, item) in cases {
+            assert_eq!(Ty::from_elem(t.elem()), item, "{t:?}");
+        }
+    }
+
+    #[test]
     fn join_rules() {
         let df = TypeInfo::certain(Ty::DataFrame);
         let none = TypeInfo::certain(Ty::NoneTy);
@@ -492,6 +527,13 @@ mod tests {
         assert_eq!(few.join(TypeInfo::UNKNOWN).bounded(), None);
         assert_eq!(TypeInfo::UNKNOWN.join(few).bounded(), None);
         assert_eq!(few.join(none).bounded(), Some(5));
+        // a path nobody knows is not forgotten
+        let pandas = TypeInfo::certain(Ty::PandasFrame);
+        let one = pandas.join(TypeInfo::UNKNOWN);
+        assert!(one.facts.one_path && !pandas.join(pandas).facts.one_path);
+        for next in [pandas, none] {
+            assert!(one.join(next).facts.one_path && next.join(one).facts.one_path);
+        }
         assert!(df.join(TypeInfo::certain(Ty::PandasFrame)).is_unknown());
         let local = TypeInfo::certain(Ty::PandasFrame).join(TypeInfo::certain(Ty::NonSpark));
         assert_eq!(local, TypeInfo::certain(Ty::NonSpark));

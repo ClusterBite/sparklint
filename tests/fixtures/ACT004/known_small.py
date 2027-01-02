@@ -13,5 +13,10 @@ for row in df.groupBy("k").count().filter(F.col("k") == "x").collect():
 
 two = spark.read.parquet("two")
 assert two.count() == 2
-for row in two.collect():  # expect: ACT004
+for row in two.collect():
+    print(row)
+
+many = spark.read.parquet("many")
+assert many.count() == 2_000_000
+for row in many.collect():  # expect: ACT004
     print(row)

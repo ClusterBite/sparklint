@@ -37,11 +37,11 @@ impl Size {
         }
     }
 
-    /// The same frame, known to hold one row by a test the code ran on it
-    /// (`assert df.count() == 1`).
-    pub(crate) fn asserted_one_row(self) -> Size {
+    /// The same frame, known to hold `rows` rows by a test the code runs on it
+    /// (`assert df.count() == 1`, `assert df.collect() == [..]`; [`crate::checked`]).
+    pub(crate) fn asserted(self, rows: u64) -> Size {
         Size {
-            rows: Some(1),
+            rows: Some(rows),
             looked_up: true,
             ..self
         }
@@ -147,10 +147,17 @@ impl Size {
         self.per_key
     }
 
-    /// Probably a small output (a handful of files is right): fits the driver or went
-    /// through a reducing step (filter, groupBy-agg, distinct, sample).
+    /// Fewer rows than the data it reads, how many is not known: filtered, aggregated,
+    /// de-duplicated or sampled, or a join / union of frames that all have one row per
+    /// group or distinct value (`totals.join(counts, "k")`).
+    pub fn cut_down(self) -> bool {
+        self.reduced || self.per_key != PerKey::No
+    }
+
+    /// Probably a small output (a handful of files is right): fits the driver or is
+    /// [`Self::cut_down`].
     pub fn small_output(self) -> bool {
-        self.fits_driver() || self.reduced
+        self.fits_driver() || self.cut_down()
     }
 }
 
@@ -250,13 +257,22 @@ mod tests {
             ),
             (
                 "assert df.count() == 1",
-                sized(None, false, false, false).asserted_one_row(),
+                sized(None, false, false, false).asserted(1),
                 [true, true, false, false, true, true, true, false],
             ),
             (
                 "limit(100).groupBy(k).count().filter(k == x)",
                 lookup(true),
                 [true, true, true, true, true, true, true, true],
+            ),
+            // `Reduced` ends at a join; both sides have one row per group.
+            (
+                "totals.join(counts, k)",
+                Size {
+                    per_key: PerKey::Group,
+                    ..Size::default()
+                },
+                [false, false, false, false, false, false, true, false],
             ),
             // A limit on one join side only: no bound, not a probe.
             (

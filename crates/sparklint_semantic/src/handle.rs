@@ -8,12 +8,11 @@
 //! ([`crate::chain`], [`Walk::DEFAULT`]); every path must reach a handle of an asked
 //! kind.
 
-use ruff_python_ast::{self as ast, Expr};
+use ruff_python_ast::Expr;
 
 use crate::chain::Walk;
 use crate::model::SemanticModel;
-use crate::reader;
-use crate::types::{Ty, TypeInfo};
+use crate::types::TypeInfo;
 
 /// The step that makes a handle from a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,54 +223,6 @@ impl<'a> SemanticModel<'a> {
             .collect::<Option<Vec<_>>>()?;
         Some(Under { handles, steps })
     }
-}
-
-impl<'a> SemanticModel<'a> {
-    /// Whether the streaming query behind the writer `writer` reads only sources that keep
-    /// nothing to read again (`socket`), or make up their rows for a test (`rate`): a
-    /// checkpoint cannot bring its place back. Every path must end in such a source.
-    pub fn unreplayable_stream(&self, writer: &Expr) -> bool {
-        const SOURCES: &[&str] = &["socket", "rate", "rate-micro-batch"];
-        let steps = &mut |e| {
-            let (_, recv) = receiver(e)?;
-            (self.ty_of(recv).ty == Ty::DataStreamWriter).then_some(recv)
-        };
-        let Some(under) = self.handle_through(writer, &[Kind::WriteStream], steps) else {
-            return false;
-        };
-        under.handles.iter().all(|h| {
-            let tree = self.chain(h.frame, Walk::DEFAULT, &mut |e| {
-                // Another stream joined in has a source of its own.
-                if self.combine_sides(e).is_some() {
-                    return None;
-                }
-                let (_, recv) = receiver(e)?;
-                let steps = [Ty::DataFrame, Ty::GroupedData, Ty::DataStreamReader];
-                steps.contains(&self.ty_of(recv).ty).then_some(recv)
-            });
-            tree.paths().iter().all(|p| {
-                p.steps.iter().any(|s| {
-                    let format = |(c, recv): (&ast::ExprCall, &Expr)| {
-                        let (ty, m) = (self.ty_of(recv).ty, method_name(c)?);
-                        (ty == Ty::DataStreamReader)
-                            .then(|| reader::step_format(self, ty, m, c))
-                            .flatten()
-                    };
-                    (receiver(s.expr).and_then(format)).is_some_and(|f| SOURCES.contains(&&*f))
-                })
-            })
-        })
-    }
-}
-
-/// `recv.<m>(..)`: the call and its receiver.
-fn receiver(e: &Expr) -> Option<(&ast::ExprCall, &Expr)> {
-    let c = e.as_call_expr()?;
-    Some((c, &c.func.as_attribute_expr()?.value))
-}
-
-fn method_name(c: &ast::ExprCall) -> Option<&str> {
-    Some(c.func.as_attribute_expr()?.attr.as_str())
 }
 
 #[cfg(test)]

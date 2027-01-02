@@ -6,16 +6,22 @@
 //! climbing the expression chain it heads (`df.filter(..).write.save(p)`) into a
 //! [`Sink`]: an action, a derived DataFrame binding, a cache, an unpersist, an escape
 //! (returned / stored / passed to an unknown function) or nothing interesting. Each
-//! record carries the use's branch path and a loop weight so rules can count
+//! record carries the ways on which the use reads the binding and a loop weight so rules can count
 //! "actions on one execution path", and how a row cap reaches the frame there
 //! ([`RowCap`]).
+//!
+//! A frame handed to a function of this file is an [`Sink::Escape`] too, but the record
+//! names the parameters it lands in ([`UseRecord::given`]), whose uses are recorded like
+//! those of any name. Only the cache rules (PRF008, PRF009) go on there; PRF006 counts
+//! within one function.
 
 use ruff_python_ast::{self as ast, CmpOp, Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparklint_semantic::call_run::{Recv, RunKind, run_of, run_of_ty};
 use sparklint_semantic::transform;
-use sparklint_semantic::{BindingId, BindingKind, BranchStep, Ty};
+use sparklint_semantic::values::Hops;
+use sparklint_semantic::{BindingId, BindingKind, Reads, Ty};
 
 use super::exec_context::Run;
 use super::truth_use::TruthUse;
@@ -137,7 +143,8 @@ pub struct UseRecord {
     /// A `count()` with nothing on the way there that needs a column
     /// ([`sparklint_semantic::SemanticModel::count_skips_columns`]).
     pub bare_count: bool,
-    pub path: Vec<BranchStep>,
+    /// The ways on which the use reads the binding.
+    pub reads: Reads,
     /// 2 when the use repeats relative to the binding (a loop not containing it).
     pub repeat: bool,
     /// The use is in another function/lambda than the binding.
@@ -145,6 +152,12 @@ pub struct UseRecord {
     /// How the use site runs (an `assert` message / `raise` / `pytest.raises` body
     /// never completes on the passing path; see [`Run::completes`]).
     pub run: Run,
+    /// The parameters an escaping frame lands in, one per function the call can reach,
+    /// when all of them are plain functions of this file. Empty: out of sight.
+    pub given: Vec<BindingId>,
+    /// False where the frame goes into something that is not followed and may read it
+    /// later: `x[mask]`, `w = x.write.mode(..)`, `getattr(x, name)`, a `global` name.
+    pub followed: bool,
 }
 
 impl UseRecord {
@@ -169,6 +182,7 @@ pub fn init(ch: &mut Checker) {
                 | BindingKind::AnnAssign
                 | BindingKind::Walrus
                 | BindingKind::CacheMarker
+                | BindingKind::Param
         ) {
             continue;
         }
@@ -198,25 +212,98 @@ pub fn on_name(ch: &mut Checker, n: &ast::ExprName) {
     let Chain { sink, end, cap } = classify(ch, n.range);
     let bare_count = matches!(&sink, Sink::Action { method, .. } if method == "count")
         && bare_count(ch, n.range);
-    let path = ch.model.branch_path(n.range.start());
     let run = ch.run_at(n.range);
+    let given = match sink {
+        Sink::Escape => parameters_given(ch, end).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let followed = followed(ch, n, &sink);
     for b in reaching {
         let binding = ch.model.binding(b);
         let start = binding.stmt_range.start();
         let repeat = ch.model.runs_since(n.range.start(), start).repeats();
-        let other_scope =
-            ch.model.function_scope_at(n.range.start()) != ch.model.function_scope_at(start);
+        let home = match binding.kind {
+            // It is written outside the body it is a name of.
+            BindingKind::Param => ch.model.function_scope_of(binding.scope),
+            _ => ch.model.function_scope_at(start),
+        };
+        let other_scope = ch.model.function_scope_at(n.range.start()) != home;
         ch.state.flow.uses.entry(b).or_default().push(UseRecord {
             range: n.range,
             end,
             sink: sink.clone(),
             cap,
             bare_count,
-            path: path.clone(),
+            reads: ch.model.reads(n, b),
             repeat,
             other_scope,
             run,
+            given: given.clone(),
+            followed,
         });
+    }
+}
+
+/// The parameters the argument at `arg` (around the current node) lands in, one per
+/// function its call can reach. `None` unless every one of them is a function of this file
+/// that runs its body when called and takes the frame in a parameter of its own.
+fn parameters_given(ch: &Checker, arg: TextRange) -> Option<Vec<BindingId>> {
+    let around = (0..).map_while(|i| ch.ancestor(i));
+    let holder = around
+        .skip_while(|n| arg.contains_range(n.range()))
+        .find(|n| n.range().contains_range(arg))?;
+    let Node::Expr(Expr::Call(c)) = holder else {
+        return None;
+    };
+    let functions = ch.model.functions_of(&c.func, Hops::DEFAULT);
+    if !functions.complete() {
+        return None;
+    }
+    (functions.known.iter())
+        .map(|f| {
+            if f.decorated() || f.runs_later() {
+                return None;
+            }
+            let p = f.landed(&c.arguments).parameter(arg)?;
+            let b = ch.model.binding_at(p.name.range())?;
+            ch.state.flow.tracked.contains(&b).then_some(b)
+        })
+        .collect()
+}
+
+/// See [`UseRecord::followed`]; `n` is the current node.
+fn followed(ch: &Checker, n: &ast::ExprName, sink: &Sink) -> bool {
+    match sink {
+        Sink::Derived { binding, .. } if ch.state.flow.tracked.contains(binding) => {
+            let home = ch.model.binding(*binding).scope;
+            return ch.model.function_scope_of(home) == ch.model.function_scope_at(n.range.start());
+        }
+        Sink::Derived { .. } | Sink::Other => {}
+        _ => return true,
+    }
+    let Some(Node::Expr(e)) = ch.ancestor(0) else {
+        return matches!(
+            ch.ancestor(0),
+            Some(Node::Stmt(Stmt::If(_) | Stmt::Assert(_)))
+        );
+    };
+    match e {
+        // The schema, the plan on the screen; a column (`x.day`, `x["day"]`).
+        Expr::Attribute(a) if transform::frame_use(&a.attr).metadata_only() => true,
+        Expr::Attribute(_) => ch.model.ty_of(e).ty == Ty::Column,
+        // `x[mask]` and `x[["a", "b"]]` are frames.
+        Expr::Subscript(s) => matches!(ch.model.ty_of(&s.slice).ty, Ty::Str | Ty::Int),
+        Expr::Compare(_) => true,
+        Expr::Call(c) => {
+            let q = ch.model.qualified_name(&c.func);
+            is_known_pure_call(ch, c)
+                && ch.model.frame_wrapper(e).is_none()
+                && q.as_deref() != Some("builtins.getattr")
+        }
+        _ => match ch.parents().last() {
+            Some(Node::Expr(x)) => ch.truth_use(x) == Some(TruthUse::Test { named: false }),
+            _ => false,
+        },
     }
 }
 
@@ -600,6 +687,72 @@ mod tests {
         })
     }
 
+    /// Per use of `x` in `body`: the parameters it lands in, `?` where it is not followed.
+    #[test]
+    fn given_table() {
+        let f = "def save(df, p):\n    df.write.parquet(p)\n";
+        let cases: &[(&str, &[&str])] = &[
+            ("save(x, 'o')\nsave(p='o', df=x)\n", &["df", "df"]),
+            ("save(x.filter('a > 1'), 'o')\n", &["df"]),
+            (
+                "class A:\n    def put(self, d):\n        d.count()\n    def run(self):\n        y = x\n        self.put(x)\n",
+                &["", "d"],
+            ),
+            (
+                "if c:\n    def g(a):\n        a.count()\nelse:\n    def g(b):\n        b.count()\ng(x)\n",
+                &["a b"],
+            ),
+            // out of sight
+            ("save(*[x])\nsave([x], 'o')\nother(x)\n", &["", "", ""]),
+            ("def g(*a):\n    a[0].count()\ng(x)\n", &[""]),
+            ("@retry\ndef g(a):\n    a.count()\ng(x)\n", &[""]),
+            ("def g(a):\n    yield a.count()\ng(x)\n", &[""]),
+            ("async def g(a):\n    a.count()\ng(x)\n", &[""]),
+            (
+                "class A:\n    def __init__(self, a):\n        a.count()\nA(x)\n",
+                &[""],
+            ),
+            ("def g(a: str):\n    pass\ng(x)\n", &[""]),
+            ("if c:\n    from m import save\nsave(x, 'o')\n", &[""]),
+            // what is done with it
+            (
+                "x.columns\nx.printSchema()\nn = x.schema\nx is None\n",
+                &["", "", "", ""],
+            ),
+            (
+                "if x:\n    pass\nprint(x)\ny = x.filter(x['a'] > 1)\n",
+                &["", "", "", ""],
+            ),
+            ("x[x['a'] > 1].count()\n", &["?", ""]),
+            (
+                "w = x.write.mode('append')\ngetattr(x, m)()\nr = x.rdd\n",
+                &["?", "?", "?"],
+            ),
+            ("def g():\n    global keep\n    keep = x\n", &["?"]),
+        ];
+        for (body, want) in cases {
+            let src = format!("{PRELUDE}{f}{body}");
+            let got = with_walked_checker(&src, &["PRF008"], |ch| {
+                let model = ch.model;
+                let mut uses: Vec<_> = (ch.state.flow.uses.iter())
+                    .filter(|(b, _)| model.binding(**b).name == "x")
+                    .flat_map(|(_, us)| us.iter())
+                    .collect();
+                uses.sort_by_key(|u| u.range.start());
+                (uses.iter())
+                    .map(|u| match u.followed {
+                        true => (u.given.iter())
+                            .map(|p| model.binding(*p).name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        false => "?".to_string(),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(got, *want, "{body}");
+        }
+    }
+
     /// The every-column answer of each use of `x` in `body`, in source order.
     fn every_columns(body: &str) -> Vec<String> {
         let src = format!("{PRELUDE}{body}");
@@ -644,6 +797,8 @@ mod tests {
             ("y = spark.table('u').join(x, 'k').select('a')\n", &["no"]),
             ("y = x.select('a').cache()\n", &["no"]),
             ("x.createOrReplaceTempView('v')\nhelper(x)\n", &["no", "no"]),
+            // what a function of the file does with it is no use of `x` (PRF022, PRF006)
+            ("def g(d):\n    d.write.parquet('p')\ng(x)\n", &["no"]),
         ];
         for (body, want) in cases {
             assert_eq!(every_columns(body), *want, "{body}");
@@ -760,6 +915,7 @@ mod tests {
             ("helper(x)\ndisplay(x)\nframes = [x]\n", &["full"; 3]),
             ("x.createOrReplaceTempView('v')\nx is None\n", &["full"; 2]),
             ("def g():\n    return x\n", &["full"]),
+            ("def g(d):\n    d.limit(5).show()\ng(x)\n", &["full"]),
         ];
         for (body, want) in cases {
             assert_eq!(row_caps(&format!("{f}{body}")), *want, "{body}");

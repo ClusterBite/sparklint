@@ -22,6 +22,7 @@ use crate::constant::str_literal;
 use crate::infer::call_arg;
 use crate::model::SemanticModel;
 use crate::sql::{SqlSite, SqlSiteKind, SqlText};
+use crate::types::Ty;
 
 /// The column `e` names as written: `"a"`, `F.col("a")` / `F.column("a")` (the
 /// `pyspark.sql.functions` ones, `col=` too), `df.a`, `df["a"]` -> `a`.
@@ -226,6 +227,54 @@ pub fn column_args<'e>(args: impl IntoIterator<Item = &'e Expr>) -> ColumnArgs<'
         }
     }
     out
+}
+
+/// What the expression `e` itself takes for a column of a frame, as written: the
+/// arguments of `df.select(..)` / `df.groupBy(..)` (lists unpacked), the first one of a
+/// function of `pyspark.sql.functions` (`F.col(c)`, `F.mean(c)`), the key of `df[c]`.
+pub fn column_items<'a, 'e>(model: &SemanticModel<'a>, e: &'e Expr) -> Vec<&'e Expr>
+where
+    'a: 'e,
+{
+    match e {
+        Expr::Subscript(s) if model.ty_of(&s.value).is_dataframe() => {
+            column_args([&*s.slice]).exprs
+        }
+        Expr::Call(c) => {
+            if let Some(q) = model.qualified_name(&c.func)
+                && let Some(f) = q.strip_prefix("pyspark.sql.functions.")
+            {
+                return match f {
+                    "lit" | "rand" | "randn" | "expr" | "broadcast" => Vec::new(),
+                    _ => c.arguments.args.first().into_iter().collect(),
+                };
+            }
+            match model.spark_call_named(e, &["select", "groupBy", "groupby"]) {
+                Some(sc) if sc.class() == Ty::DataFrame => column_args(&c.arguments.args).exprs,
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `e` is made from the columns of a frame: `df.columns`, `df.dtypes`,
+/// `enumerate(df.columns)`, `[c for c in df.columns if ..]`.
+pub fn reads_frame_columns(model: &SemanticModel, e: &Expr) -> bool {
+    struct F<'m, 'a>(&'m SemanticModel<'a>, bool);
+    impl Visitor<'_> for F<'_, '_> {
+        fn visit_expr(&mut self, e: &Expr) {
+            self.1 |= matches!(e, Expr::Attribute(a)
+                if matches!(a.attr.as_str(), "columns" | "dtypes" | "schema")
+                    && self.0.ty_of(&a.value).is_dataframe());
+            if !self.1 {
+                visitor::walk_expr(self, e);
+            }
+        }
+    }
+    let mut f = F(model, false);
+    f.visit_expr(e);
+    f.1
 }
 
 /// `<frame>.columns` on a DataFrame, or an unfiltered comprehension over it

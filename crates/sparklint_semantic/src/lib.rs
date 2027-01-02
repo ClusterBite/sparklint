@@ -18,7 +18,10 @@ pub mod api;
 mod builder;
 pub mod call_run;
 pub mod callback;
+pub mod calls;
 pub mod chain;
+mod checked;
+pub mod cleared;
 pub mod column_bool;
 pub mod columns;
 mod compared;
@@ -27,12 +30,14 @@ pub mod computed_over;
 pub mod condition;
 pub mod constant;
 pub mod dropped;
+pub mod elsewhere;
 pub mod evidence;
 pub mod facts;
 pub mod fn_body;
 pub mod fold;
 mod frame_columns;
 mod frame_names;
+pub mod functions;
 pub mod grouping;
 pub mod handle;
 pub mod hint;
@@ -43,6 +48,7 @@ pub mod literal;
 mod look_alike;
 pub mod loop_character;
 pub mod loop_exit;
+pub mod members;
 pub mod membership;
 mod model;
 pub mod null_value;
@@ -56,17 +62,21 @@ pub mod reader;
 pub mod returns;
 pub mod runs;
 pub mod size;
+pub mod sources;
 mod spark_call;
 pub mod sql;
 pub mod storage_level;
 pub mod template;
 pub mod transform;
+pub mod turns;
 pub mod types;
 pub mod udf_refs;
 pub mod values;
+mod ways;
 
 pub use builder::build_model;
 pub use constant::{Const, Overflow, TextLiteral, int_literal, str_literal};
+pub use elsewhere::{Brought, RunFiles, TopLevel, TopName};
 pub use facts::{Columns, Facts, Step};
 pub use index::{ProjectIndex, module_name_for_path};
 pub use infer::{
@@ -84,6 +94,7 @@ pub use sql::{
 };
 pub use types::{Confidence, Elem, Ty, TypeInfo};
 pub use values::{CONTAINER_MUTATORS, Hops, Item, Items, NAME_HOPS, Put, Reached, Store};
+pub use ways::{Reads, Ways};
 
 #[cfg(test)]
 mod tests {
@@ -331,157 +342,6 @@ mod tests {
         assert_eq!(ty_last(src, "a").bounded(), Some(5));
         assert_eq!(ty_last(src, "b").bounded(), Some(1));
         assert_eq!(ty_last(src, "c").bounded(), None);
-    }
-
-    #[test]
-    fn branch_paths_and_max_weight() {
-        let src = "if a:\n    x = 1\n    if b:\n        y = 2\n    else:\n        z = 3\nelse:\n    w = 4\nv = 5\n";
-        let m = parse(src);
-        let model = build_model(
-            &m,
-            TextSize::of(src),
-            SemanticOptions::default(),
-            &NoSummaries,
-        );
-        let off = |s: &str| TextSize::from(src.find(s).unwrap() as u32);
-        assert_eq!(model.branch_path(off("x = 1")).len(), 1);
-        assert_eq!(model.branch_path(off("y = 2")).len(), 2);
-        assert!(model.branch_path(off("v = 5")).is_empty());
-        assert!(model.mutually_exclusive(off("y = 2"), off("z = 3")));
-        assert!(model.mutually_exclusive(off("x = 1"), off("w = 4")));
-        assert!(!model.mutually_exclusive(off("x = 1"), off("y = 2")));
-        let item = |s: &str| (model.branch_path(off(s)), 1u32);
-        let items = vec![
-            item("x = 1"),
-            item("y = 2"),
-            item("z = 3"),
-            item("w = 4"),
-            item("v = 5"),
-        ];
-        // path x,y(or z),v = 3 beats w,v = 2
-        assert_eq!(SemanticModel::max_path_weight(&items), 3);
-    }
-
-    #[test]
-    fn early_exits_and_if_expressions_are_exclusive_paths() {
-        // (source, site a, site b, never in one pass?)
-        let cases: &[(&str, &str, &str, bool)] = &[
-            // an exiting arm against the rest of its block
-            (
-                "def f(t):\n    if t:\n        a = 1\n        return\n    b = 2\n",
-                "a = 1",
-                "b = 2",
-                true,
-            ),
-            (
-                "def f(t):\n    if t:\n        a = 1\n        raise E\n    b = 2\n",
-                "a = 1",
-                "b = 2",
-                true,
-            ),
-            // a non-exiting arm runs before the rest
-            (
-                "def f(t):\n    if t:\n        a = 1\n        return\n    else:\n        c = 3\n    b = 2\n",
-                "c = 3",
-                "b = 2",
-                false,
-            ),
-            (
-                "def f(t):\n    if t:\n        a = 1\n        return\n    else:\n        c = 3\n    b = 2\n",
-                "a = 1",
-                "c = 3",
-                true,
-            ),
-            (
-                "def f(t):\n    if t:\n        c = 3\n    elif u:\n        a = 1\n        return\n    b = 2\n",
-                "a = 1",
-                "b = 2",
-                true,
-            ),
-            // code before the exiting statement runs on both paths
-            (
-                "def f(t):\n    p = 0\n    if t:\n        a = 1\n        return\n    b = 2\n",
-                "p = 0",
-                "a = 1",
-                false,
-            ),
-            // continue / break: the rest of the loop body
-            (
-                "for i in x:\n    if i:\n        a = 1\n        continue\n    b = 2\nq = 9\n",
-                "a = 1",
-                "b = 2",
-                true,
-            ),
-            (
-                "for i in x:\n    if i:\n        a = 1\n        break\n    b = 2\nq = 9\n",
-                "a = 1",
-                "q = 9",
-                false,
-            ),
-            // only the enclosing block
-            (
-                "def f(t):\n    if u:\n        if t:\n            a = 1\n            return\n        b = 2\n    q = 9\n",
-                "a = 1",
-                "q = 9",
-                false,
-            ),
-            // match case that returns
-            (
-                "def f(t):\n    match t:\n        case 1:\n            a = 1\n            return\n    b = 2\n",
-                "a = 1",
-                "b = 2",
-                true,
-            ),
-            // if-expression arms
-            ("n = a1() if t else b2()\n", "a1()", "b2()", true),
-            ("n = a1() if t else b2()\n", "t else", "a1()", false),
-            // an arm that does not exit
-            (
-                "def f(t):\n    if t:\n        a = 1\n    b = 2\n",
-                "a = 1",
-                "b = 2",
-                false,
-            ),
-        ];
-        for (src, a, b, excl) in cases {
-            let m = parse(src);
-            let model = build_model(
-                &m,
-                TextSize::of(*src),
-                SemanticOptions::default(),
-                &NoSummaries,
-            );
-            let off = |s: &str| TextSize::from(src.find(s).unwrap() as u32);
-            assert_eq!(
-                model.mutually_exclusive(off(a), off(b)),
-                *excl,
-                "{src:?}: {a} / {b}"
-            );
-            let w = SemanticModel::max_path_weight(&[
-                (model.branch_path(off(a)), 1),
-                (model.branch_path(off(b)), 1),
-            ]);
-            assert_eq!(w, if *excl { 1 } else { 2 }, "{src:?}: {a} / {b}");
-        }
-        // exiting arm vs (other arm + rest): the heavier side counts
-        let src = "def f(t):\n    if t:\n        a = 1\n        return\n    else:\n        c = 3\n    b = 2\n";
-        let m = parse(src);
-        let model = build_model(
-            &m,
-            TextSize::of(src),
-            SemanticOptions::default(),
-            &NoSummaries,
-        );
-        let off = |s: &str| TextSize::from(src.find(s).unwrap() as u32);
-        let item = |s: &str, w: u32| (model.branch_path(off(s)), w);
-        assert_eq!(
-            SemanticModel::max_path_weight(&[item("a = 1", 1), item("c = 3", 1), item("b = 2", 1)]),
-            2
-        );
-        assert_eq!(
-            SemanticModel::max_path_weight(&[item("a = 1", 5), item("c = 3", 1), item("b = 2", 1)]),
-            5
-        );
     }
 
     #[test]
@@ -942,7 +802,10 @@ mod tests {
         let mut idx = ProjectIndex::new();
         idx.add_module(
             "pkg.io",
-            &[("load".into(), TypeInfo::certain(Ty::DataFrame))],
+            Exports {
+                functions: vec![("load".into(), TypeInfo::certain(Ty::DataFrame))],
+                ..Exports::default()
+            },
         );
         let src = "from pkg.io import load\nx = load()\nx\n";
         let m = parse(src);
@@ -952,7 +815,7 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(model.ty_of(last).is_dataframe());
-        assert_eq!(model.exported_summaries().len(), 0);
+        assert_eq!(model.exports().functions.len(), 0);
     }
 
     #[test]

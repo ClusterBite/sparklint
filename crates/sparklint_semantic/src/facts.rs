@@ -796,6 +796,23 @@ impl Fact for FromSpark {
     }
 }
 
+/// The type is that of some paths only, and nobody knows what the others give: `return pdf
+/// if local else read()`. Kept for values that are no frame. Such a type says nothing
+/// against a frame once the value is used as one ([`crate::evidence::after_uses`]). Origin:
+/// `TypeInfo::join`. Merge: on some path. Lost by every step and conversion.
+pub struct OnePath;
+impl Fact for OnePath {
+    type Value = bool;
+    const UNKNOWN: bool = false;
+    const KEPT_BY: &'static [Conversion] = &[];
+    fn merge(a: bool, b: bool) -> bool {
+        a || b
+    }
+    fn step(_: bool, _: &Step) -> bool {
+        false
+    }
+}
+
 /// DataFrame built from driver-side data (or a catalog metadata command such as
 /// `spark.sql("SHOW TBLPROPERTIES t")`) and kept through row-wise steps: it fits in
 /// driver memory, so a shuffle or a collect of it is cheap. Origin: the origin table
@@ -805,8 +822,7 @@ impl Fact for FromSpark {
 pub struct Local;
 impl Local {
     /// Data an origin builds a frame from (`createDataFrame(data)`, `ps.DataFrame(data)`,
-    /// `sc.parallelize(c)`, [`crate::origin`]): local when it is a list, tuple, dict,
-    /// pandas or numpy value.
+    /// [`crate::origin`]): local when it is a list, tuple, dict, pandas or numpy value.
     pub fn of_data(data: Ty) -> bool {
         matches!(data, Ty::List(_) | Ty::Tuple | Ty::Dict) || data.is_local_data()
     }
@@ -1131,6 +1147,8 @@ facts! {
     local: Local,
     /// See [`OneDocument`].
     document: OneDocument,
+    /// See [`OnePath`].
+    one_path: OnePath,
     /// See [`WinKeys`].
     win_keys: WinKeys,
     /// See [`WinOrdered`].
@@ -1847,6 +1865,7 @@ mod tests {
             from_spark: true,
             local: true,
             document: true,
+            one_path: true,
             win_keys: PartitionKeys::None,
             win_ordered: true,
             win_framed: true,

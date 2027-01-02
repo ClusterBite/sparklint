@@ -5,14 +5,15 @@ use ruff_python_ast::{self as ast, Expr, Number, Operator, UnaryOp};
 use ruff_text_size::Ranged;
 
 use crate::aggregates::{self, ColumnTree, FnKind, PerGroup};
-use crate::api::{self, canonical_qualified};
+use crate::api;
 use crate::callback::{self, FactoryFn};
 use crate::evidence::{self, Use};
 use crate::facts::Columns;
 use crate::facts::{Conversion, Facts, FileText, Params, PerKey, Step};
 use crate::grouping::{Grouping, OneGroup};
 use crate::library;
-use crate::model::{BindingId, BindingKind, SemanticModel};
+use crate::members::Host;
+use crate::model::{BindingId, BindingKind, MemberKind, SemanticModel};
 use crate::origin::{self, Maker};
 use crate::pandas_api::{self, Shape};
 use crate::reader::Chain;
@@ -214,24 +215,8 @@ impl<'a> SemanticModel<'a> {
             Expr::Name(n) => {
                 let use_site = self.use_site(n)?;
                 if use_site.reaching.is_empty() {
-                    let name = n.id.as_str();
-                    if BUILTINS.contains(&name) {
-                        return Some(format!("builtins.{name}"));
-                    }
-                    if notebook_global(name).is_some_and(|g| g.ty == Ty::Function) {
-                        return Some(format!("databricks.{name}"));
-                    }
-                    // The deprecated spellings are no longer in the function list.
-                    if self.star_functions
-                        && (api::api().function(name).is_some()
-                            || matches!(name, "countDistinct" | "sumDistinct"))
-                    {
-                        return Some(format!("pyspark.sql.functions.{name}"));
-                    }
-                    if self.star_delta && name == "DeltaTable" {
-                        return Some("delta.tables.DeltaTable".to_string());
-                    }
-                    return None;
+                    let before = self.stars_before(use_site.scope, n.range.start());
+                    return self.unbound_name(n.id.as_str(), before);
                 }
                 let mut q: Option<&String> = None;
                 for b in &use_site.reaching {
@@ -244,10 +229,7 @@ impl<'a> SemanticModel<'a> {
                 }
                 q.cloned()
             }
-            Expr::Attribute(a) => {
-                let base = self.qualified_name(&a.value)?;
-                Some(canonical_qualified(&format!("{base}.{}", a.attr.as_str())))
-            }
+            Expr::Attribute(a) => self.imported_attribute(a).map(|(q, _)| q),
             _ => None,
         }
     }
@@ -262,7 +244,7 @@ impl<'a> SemanticModel<'a> {
     pub fn ty_of(&self, expr: &Expr) -> TypeInfo {
         match expr {
             Expr::Name(n) => self.ty_of_name(n),
-            Expr::Attribute(a) => self.ty_of_attribute(a, expr),
+            Expr::Attribute(a) => self.ty_of_attribute(a),
             Expr::Call(c) => self.ty_of_call(c),
             Expr::Subscript(s) => self.ty_of_subscript(s),
             Expr::Compare(c) => {
@@ -404,7 +386,7 @@ impl<'a> SemanticModel<'a> {
         };
         let name = n.id.as_str();
         let t = if use_site.reaching.is_empty() {
-            self.unbound_type(name)
+            self.unbound_type(name, self.stars_before(use_site.scope, n.range.start()))
         } else {
             use_site
                 .reaching
@@ -413,6 +395,7 @@ impl<'a> SemanticModel<'a> {
                 .reduce(TypeInfo::join)
                 .unwrap_or(TypeInfo::UNKNOWN)
         };
+        let t = evidence::after_uses(t, || self.frame_used(&use_site.reaching));
         if t.is_unknown() {
             return self.name_heuristic(name, &use_site.reaching);
         }
@@ -498,7 +481,8 @@ impl<'a> SemanticModel<'a> {
     }
 
     /// Some binding in `reaching` holds a part of a schema (`df_field =
-    /// df.schema.fields[0]`): no frame, whatever the name.
+    /// df.schema.fields[0]`) or of a pandas frame (`df_kept = df.loc[:, names]`): no Spark
+    /// frame, whatever the name.
     fn schema_part(&self, reaching: &[BindingId]) -> bool {
         reaching.iter().any(|b| {
             let mut e = self.binding(*b).value;
@@ -509,7 +493,14 @@ impl<'a> SemanticModel<'a> {
             {
                 // No `ty_of` here: in a loop `df = df[..]` it would ask this question again.
                 let schema = match &**value {
-                    Expr::Attribute(a) => a.attr.as_str() == "schema",
+                    Expr::Attribute(a) => match a.attr.as_str() {
+                        "schema" => true,
+                        // `self.loc` is what the class put there
+                        "loc" | "iloc" => {
+                            !matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "self")
+                        }
+                        _ => false,
+                    },
                     Expr::Name(n) => self
                         .reaching(n)
                         .iter()
@@ -539,10 +530,22 @@ impl<'a> SemanticModel<'a> {
             })
     }
 
-    /// Type of a name with no binding in any enclosing scope (globals/builtins).
-    pub(crate) fn unbound_type(&self, name: &str) -> TypeInfo {
+    /// Some binding in `reaching` is used as a Spark frame.
+    pub(crate) fn frame_used(&self, reaching: &[BindingId]) -> bool {
+        let used = &self.prior.frame_used;
+        reaching
+            .iter()
+            .any(|b| used.contains(&self.binding(*b).range))
+    }
+
+    /// Type of a name with no binding in any enclosing scope (globals/builtins), after the
+    /// first `stars` of the `import *` lines.
+    pub(crate) fn unbound_type(&self, name: &str, stars: usize) -> TypeInfo {
         if let Some((_, t)) = self.opts.known_globals.iter().find(|(n, _)| n == name) {
             return TypeInfo::certain(*t);
+        }
+        if let Some(t) = self.unbound_value(name, stars) {
+            return t;
         }
         let global = notebook_global(name);
         // The display helpers are callables wherever they are defined.
@@ -560,9 +563,13 @@ impl<'a> SemanticModel<'a> {
         TypeInfo::UNKNOWN
     }
 
-    fn ty_of_attribute(&self, a: &ast::ExprAttribute, expr: &Expr) -> TypeInfo {
+    fn ty_of_attribute(&self, a: &ast::ExprAttribute) -> TypeInfo {
         let attr = a.attr.as_str();
-        let q = self.qualified_name(expr);
+        let q = match self.imported_attribute(a) {
+            // `tools.orders`: a value of another file
+            Some((_, Some(t))) => return t,
+            q => q.map(|(q, _)| q),
+        };
         if let Some(q) = &q
             && let Some(t) = api::qualified_value_type(q)
         {
@@ -578,8 +585,14 @@ impl<'a> SemanticModel<'a> {
             }
             return TypeInfo::certain(Ty::Object);
         }
+        if let Some(host) = self.named_host(&a.value) {
+            let t = self.attribute_type(host, attr);
+            if !t.is_unknown() {
+                return t;
+            }
+        }
         match base.ty {
-            Ty::Instance(c) => self.class_attr(c, attr).unwrap_or(TypeInfo::UNKNOWN),
+            Ty::Instance(c) => self.attribute_type(Host::instance(c), attr),
             Ty::Library(l) => library::attribute(l, attr)
                 .map(|t| TypeInfo::certain(t).with_confidence(base.confidence))
                 .unwrap_or(TypeInfo::UNKNOWN),
@@ -627,6 +640,9 @@ impl<'a> SemanticModel<'a> {
                 }
                 None => TypeInfo::UNKNOWN,
             },
+            Ty::Unknown => (self.imported_member(&a.value, attr))
+                .filter(|m| m.kind != MemberKind::Method)
+                .map_or(TypeInfo::UNKNOWN, |m| m.t),
             _ => TypeInfo::UNKNOWN,
         }
     }
@@ -665,14 +681,6 @@ impl<'a> SemanticModel<'a> {
                 Ty::List(_) | Ty::Set | Ty::Tuple | Ty::Dict | Ty::Int | Ty::Float
             )
             || self.ty_of(first).ty.is_local_data()
-    }
-
-    fn class_attr(&self, class: u32, attr: &str) -> Option<TypeInfo> {
-        let key = (class, attr.to_string());
-        self.class_attrs
-            .get(&key)
-            .or_else(|| self.prior.class_attrs.get(&key))
-            .copied()
     }
 
     fn ty_of_subscript(&self, s: &ast::ExprSubscript) -> TypeInfo {
@@ -734,7 +742,7 @@ impl<'a> SemanticModel<'a> {
     }
 
     /// Return type of a call to a function defined in this module (by its scope).
-    fn local_function_return(&self, scope: u32) -> Option<TypeInfo> {
+    pub(crate) fn local_function_return(&self, scope: u32) -> Option<TypeInfo> {
         if let Some(f) = self.function_summary(scope)
             && (f.annotated_return.is_some() || f.is_udf)
         {
@@ -853,6 +861,12 @@ impl<'a> SemanticModel<'a> {
         }
         match func {
             Expr::Attribute(a) => {
+                // `Class.load(..)`, `cls.load(..)`, `super().load(..)`
+                if let Some(host) = self.named_host(&a.value)
+                    && let Some(t) = self.member_call(host, a.attr.as_str(), c)
+                {
+                    return t;
+                }
                 let recv = self.ty_of(&a.value);
                 // Py4J handles (`self._jdf.writeStream()`, `df._jdf.union(...)`) mirror
                 // the DataFrame API: name evidence must not turn them into DataFrames.
@@ -860,6 +874,12 @@ impl<'a> SemanticModel<'a> {
                     && matches!(&*a.value, Expr::Attribute(inner) if inner.attr.as_str().starts_with("_j"))
                 {
                     return TypeInfo::UNKNOWN;
+                }
+                if recv.is_unknown()
+                    && let Some(m) = self.imported_member(&a.value, a.attr.as_str())
+                    && m.kind == MemberKind::Method
+                {
+                    return m.t;
                 }
                 self.method_call(recv, a.attr.as_str(), c)
             }
@@ -881,7 +901,7 @@ impl<'a> SemanticModel<'a> {
     pub(crate) fn shadowed_builtin<'e>(&self, c: &'e ast::ExprCall) -> Option<&'e str> {
         let Expr::Name(n) = &*c.func else { return None };
         let name = n.id.as_str();
-        if !self.star_functions {
+        if !self.star_function(n) {
             return None;
         }
         let a = c.arguments.args.first()?;
@@ -1068,8 +1088,23 @@ impl<'a> SemanticModel<'a> {
         out
     }
 
+    /// What `x.m(..)` (the call `c`) returns, for `x` = `host`; `None` when no class
+    /// has the method.
+    fn member_call(&self, host: Host, m: &str, c: &ast::ExprCall) -> Option<TypeInfo> {
+        let t = self.method_type(host, m)?;
+        let Some(run) = self.method_run(host, m) else {
+            return Some(t); // of another file
+        };
+        let passed = match run.taken {
+            0 => Passed::Written,
+            _ => Passed::Bound,
+        };
+        Some(self.rows_of_call(t, run.scope, c, passed))
+    }
+
     fn method_result(&self, recv: TypeInfo, m: &str, c: &ast::ExprCall) -> TypeInfo {
-        let mut recv = recv;
+        // `load(local=True).select(..)`, where only some paths of `load` are known
+        let mut recv = evidence::after_call(recv, m);
         // `out = None`, then `out = out.union(part)` in a loop: not run while it is `None`
         // (the first walk of the loop body), so nothing said of the result.
         if recv.ty == Ty::NoneTy
@@ -1116,23 +1151,7 @@ impl<'a> SemanticModel<'a> {
         let conf = recv.confidence;
         match recv.ty {
             Ty::Instance(cls) => {
-                let Some(scope) = self.class_methods.get(&(cls, m.to_string())) else {
-                    return TypeInfo::UNKNOWN;
-                };
-                let mut t = self
-                    .local_function_return(*scope)
-                    .unwrap_or(TypeInfo::UNKNOWN);
-                // Another class may answer the call.
-                if self.may_be_overridden(cls, m) {
-                    t.facts = t.facts.without_row_counts();
-                }
-                let is_static = self.scopes[*scope as usize].name.starts_with("@static:");
-                let passed = if is_static {
-                    Passed::Written
-                } else {
-                    Passed::Bound
-                };
-                self.rows_of_call(t, *scope, c, passed)
+                (self.member_call(Host::instance(cls), m, c)).unwrap_or(TypeInfo::UNKNOWN)
             }
             Ty::Library(l) => match library::method(l, m) {
                 Some(t) => {
@@ -2003,6 +2022,21 @@ impl<'a> SemanticModel<'a> {
 
     /// Element type when iterating over `iter` (`for x in iter`).
     pub fn iter_elem_type(&self, iter: &Expr) -> TypeInfo {
+        // `for df_field in df.schema` / `df.schema.fields`: a part of a schema, whatever its
+        // name and whatever `df` is. Not where a class says that its `schema` is a list.
+        let schema = |e: &Expr| {
+            let named = matches!(e, Expr::Attribute(a) if a.attr.as_str() == "schema");
+            match self.ty_of(e).ty {
+                Ty::DataType => true,
+                Ty::List(_) => false,
+                _ => named,
+            }
+        };
+        if schema(iter)
+            || matches!(iter, Expr::Attribute(a) if a.attr.as_str() == "fields" && schema(&a.value))
+        {
+            return TypeInfo::likely(Ty::DataType);
+        }
         let t = self.ty_of(iter);
         match t.ty {
             Ty::List(e) => {
@@ -2282,11 +2316,9 @@ mod rdd_origins {
             ("r = sc.textFile('/x')", "sc.textFile('/x')", None),
         ] {
             let (ty, f) = facts(body, needle);
-            // A list of unknown length is still driver data (the origin table; the
-            // type of a name bound to a list on one path is a list).
-            let list = ["[*rows]", "append", "load()"]
-                .iter()
-                .any(|t| body.contains(t));
+            // What `parallelize` gets is driver data, of whatever length and type; a
+            // range is not (the origin table).
+            let list = body.contains("parallelize") && !body.contains("range(");
             assert_eq!(ty, Ty::Rdd, "{body}");
             assert_eq!(f.bounded, rows, "{body}");
             assert_eq!(f.local, rows.is_some() || list, "{body}");

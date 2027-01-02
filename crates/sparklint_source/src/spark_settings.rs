@@ -69,6 +69,8 @@ pub enum Meaning {
     /// The Databricks disk cache.
     DiskCache,
     ArrowMaxRecordsPerBatch,
+    /// Plain Python UDFs exchange Arrow batches (off by default before Spark 4.2).
+    PythonUdfArrow,
     /// Scan partition size.
     MaxPartitionBytes,
     /// AQE advisory post-shuffle partition size.
@@ -748,6 +750,12 @@ pub const ROWS: &[Row] = &[
     .with_default("200")
     // Databricks auto-optimized shuffle.
     .with_extra_values(&["auto"]),
+    key(
+        "spark.sql.execution.pythonUDF.arrow.enabled",
+        O::Session,
+        M::PythonUdfArrow,
+        K::Bool,
+    ),
     key(
         "spark.sql.streaming.schemaInference",
         O::Session,

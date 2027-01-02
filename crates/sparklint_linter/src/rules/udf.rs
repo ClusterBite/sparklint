@@ -7,11 +7,12 @@
 use ruff_python_ast::{self as ast, CmpOp, Expr, Operator, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use sparklint_semantic::fn_body::{FnBody, Func, Next, Paths, Value};
+use sparklint_semantic::functions::Function;
 
 use super::Rule;
 use super::helpers::*;
 use super::msg::Msg;
-use super::udf_target::{Factory, UdfFn, decorated_udf, udf_target};
+use super::udf_target::{Factory, decorated_udf, udf_target};
 use crate::checker::Checker;
 use crate::msg;
 
@@ -45,12 +46,8 @@ pub fn udf_call(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
         return;
     }
     let mut found = None;
-    for w in &t.resolved.fns {
-        let func = match w.func {
-            UdfFn::Lambda(l) => Func::Lambda(l),
-            UdfFn::Def(d) => Func::Def(d),
-        };
-        let Some(builtin) = builtin_equivalent(ch, func) else {
+    for f in &t.resolved.known {
+        let Some(builtin) = builtin_equivalent(ch, f) else {
             return;
         };
         if found.is_some_and(|f| f != builtin) {
@@ -68,7 +65,7 @@ pub fn udf_decorator(ch: &mut Checker, f: &ast::StmtFunctionDef) {
     let Some(dec) = decorated_udf(ch, f, Factory::Udf).and_then(|t| t.decorator) else {
         return;
     };
-    if let Some(builtin) = builtin_equivalent(ch, Func::Def(f)) {
+    if let Some(builtin) = builtin_equivalent(ch, &Func::Def(f).into()) {
         report(
             ch,
             builtin,
@@ -227,8 +224,8 @@ pub(super) fn str_method(name: &str) -> Option<&'static str> {
 }
 
 /// The built-in Spark function the UDF's function is equivalent to, if any.
-fn builtin_equivalent<'c>(ch: &'c Checker, func: Func<'c>) -> Option<&'static str> {
-    let body = ch.model.fn_body(func);
+fn builtin_equivalent<'c>(ch: &'c Checker, f: &Function<'c>) -> Option<&'static str> {
+    let body = ch.model.body_of(f);
     if !body.takes_params() {
         return None;
     }

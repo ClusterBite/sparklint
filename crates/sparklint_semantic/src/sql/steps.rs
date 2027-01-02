@@ -91,6 +91,15 @@ pub struct WindowInput {
     pub multiplied: bool,
 }
 
+/// The relation a query hands on as it is stored ([`SqlText::stored_relation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredRelation {
+    /// The table (lower-cased, unquoted; `{}` for an f-string hole) or the path.
+    pub name: String,
+    /// The format of a path (``delta.`/p` ``: `delta`).
+    pub format: Option<String>,
+}
+
 /// A union with a branch whose rows are known (`None`: they are not).
 fn union(other: Option<Facts>) -> Step {
     Step::Combine {
@@ -283,6 +292,45 @@ impl SqlText {
             Some(Relation::Table(name)) => (Vec::new(), Some(name)),
             None => (Vec::new(), None),
         }
+    }
+
+    /// The one table or path whose columns the query gives as they are stored: `SELECT *
+    /// FROM t` (`t.*`, `DISTINCT`), with clauses that only pick or order rows (`WHERE`,
+    /// `ORDER BY`, `LIMIT`). `None` for a grouping, a set operator, a join, a subquery, a
+    /// common table expression, a table function, `* EXCEPT (..)`.
+    pub fn stored_relation(&self) -> Option<StoredRelation> {
+        let ts = self.statement_toks();
+        let mut top = self.clauses().queries.iter().filter(|q| q.scope.is_none());
+        let (Some(q), None) = (top.next(), top.next()) else {
+            return None;
+        };
+        if self.word_at(0) != Some("SELECT")
+            || q.select != Some(0)
+            || q.tokens.end < ts.len()
+            || q.clause(ClauseKind::GroupBy).is_some()
+        {
+            return None;
+        }
+        let [list] = &q.clause(ClauseKind::Select)?.items[..] else {
+            return None;
+        };
+        let mut r = list.clone();
+        if matches!(self.word_at(r.start), Some("DISTINCT" | "ALL")) {
+            r.start += 1;
+        }
+        let star = r.end > r.start && self.punct_at(r.end - 1, "*");
+        if !star || !(r.len() == 1 || r.len() == 3 && self.punct_at(r.start + 1, ".")) {
+            return None;
+        }
+        let from = q.clause(ClauseKind::From)?.body.clone();
+        let Some(Relation::Table(name)) = self.relation_read(q) else {
+            return None;
+        };
+        let path = name.contains(['/', ':']) && self.punct_at(from.start + 1, ".");
+        let format = path
+            .then(|| self.word_at(from.start).map(str::to_ascii_lowercase))
+            .flatten();
+        Some(StoredRelation { name, format })
     }
 
     /// The one relation the block's `FROM` reads; `None` for a join or a comma list.
@@ -741,6 +789,54 @@ impl SqlText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_relations() {
+        let r = |q: &str| {
+            let s = SqlText::new(q).stored_relation()?;
+            Some(match s.format {
+                Some(f) => format!("{f}:{}", s.name),
+                None => s.name,
+            })
+        };
+        for (q, want) in [
+            ("SELECT * FROM a", Some("a")),
+            ("select * from Cat.Db.T;", Some("cat.db.t")),
+            (
+                "SELECT DISTINCT x.* FROM db.t AS x WHERE d > 1",
+                Some("db.t"),
+            ),
+            (
+                "SELECT * FROM t WHERE k IN (SELECT k FROM u) ORDER BY d LIMIT 5",
+                Some("t"),
+            ),
+            ("SELECT * FROM {}.{} WHERE d = '{}'", Some("{}.{}")),
+            ("SELECT * FROM delta.`/mnt/a`", Some("delta:/mnt/a")),
+            (
+                "SELECT * FROM parquet.`s3://b/p` LIMIT 3",
+                Some("parquet:s3://b/p"),
+            ),
+            ("SELECT *, 1 AS n FROM t", None),
+            ("SELECT * EXCEPT (a) FROM t", None),
+            ("SELECT a FROM t", None),
+            ("SELECT count(*) FROM t", None),
+            ("SELECT 2 * FROM t", None),
+            ("SELECT * FROM t JOIN u USING (k)", None),
+            ("SELECT * FROM t, u", None),
+            ("SELECT * FROM t LATERAL VIEW explode(xs) AS x", None),
+            ("SELECT * FROM t PIVOT (sum(v) FOR k IN ('a'))", None),
+            ("SELECT * FROM t UNION ALL SELECT * FROM u", None),
+            ("SELECT * FROM t UNION ALL (SELECT * FROM u)", None),
+            ("SELECT * FROM (SELECT a FROM t)", None),
+            ("WITH t AS (SELECT a FROM u) SELECT * FROM t", None),
+            ("SELECT * FROM range(5)", None),
+            ("SELECT * FROM t GROUP BY ALL", None),
+            ("INSERT INTO x SELECT * FROM t", None),
+            ("SHOW TABLES", None),
+        ] {
+            assert_eq!(r(q).as_deref(), want, "{q}");
+        }
+    }
     use crate::Size;
 
     /// `C` for a catalog origin, `W` for a statement's answer, `V` for inline rows, then one letter per step: `L<n>` limit, `A`

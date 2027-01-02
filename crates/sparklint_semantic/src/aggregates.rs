@@ -819,7 +819,7 @@ impl SemanticModel<'_> {
             // module's star import defines it): the usual alias.
             (None, Expr::Attribute(a))
                 if matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "F"
-                    && self.use_site(n).is_some_and(|u| u.reaching.is_empty()))
+                    && self.is_undefined(n))
                     && crate::api::api().function(a.attr.as_str()).is_some() =>
             {
                 Some(a.attr.to_string())

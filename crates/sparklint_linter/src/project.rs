@@ -1,7 +1,7 @@
 //! Project linting: the one pipeline behind [`crate::lint_project`] (and so the
 //! fixture harness) and `sparklint check`.
 //!
-//! 1. [`index`] (phase A): every file's exported function summaries → the cross-file
+//! 1. [`index`] (phase A): what every file exports → the cross-file
 //!    [`ProjectIndex`].
 //! 2. [`lint_files`] (phase B): the per-file rules. `check --fix` runs its own
 //!    fixing loop here instead and keeps the (fixed) sources and their diagnostics.
@@ -14,7 +14,7 @@ use sparklint_source::SourceFile;
 
 use crate::config::LinterSettings;
 use crate::diagnostic::Diagnostic;
-use crate::{exported_summaries, lint_source};
+use crate::{exports, lint_source, percent_run};
 
 /// One file of the project.
 pub struct ProjectFile<'a> {
@@ -24,17 +24,17 @@ pub struct ProjectFile<'a> {
     pub module: String,
 }
 
-/// Phase A: the cross-file index of every file's exported function summaries (in
-/// input order).
+/// Phase A: the cross-file index of what every file exports (in input order).
 pub fn index(files: &[ProjectFile]) -> ProjectIndex {
-    let summaries: Vec<_> = files
+    let mut index = ProjectIndex::with_runs(percent_run::resolve(files));
+    let exported: Vec<_> = files
         .par_iter()
-        .map(|f| exported_summaries(f.source, f.settings, Some(f.module.clone())))
+        .map(|f| exports(f.source, f.settings, Some(f.module.clone()), &index))
         .collect();
-    let mut index = ProjectIndex::new();
-    for (f, s) in files.iter().zip(&summaries) {
+    for (f, s) in files.iter().zip(exported) {
         index.add_module(&f.module, s);
     }
+    index.link_classes();
     index
 }
 

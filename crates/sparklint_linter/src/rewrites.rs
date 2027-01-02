@@ -25,7 +25,8 @@ pub enum Safety {
     /// The result can differ (laziness, types, errors, a dropped side effect).
     Unsafe,
     /// Safe when the rewritten receiver is exactly the value the site uses: a known
-    /// DataFrame written at the site, no name or branch crossed. Unsafe otherwise.
+    /// DataFrame written at the site, no name or branch crossed (`trigger`: the whole
+    /// query is written there, without `foreachBatch`). Unsafe otherwise.
     SafeWhenDirect,
 }
 
@@ -88,7 +89,7 @@ pub const DROP_ALL: Rewrite = Rewrite {
 pub const AVAILABLE_NOW: Rewrite = Rewrite {
     name: "trigger(availableNow=True)",
     since: Some((3, 3)),
-    safety: Safety::Safe,
+    safety: Safety::SafeWhenDirect,
     title: Title::Replace,
 };
 /// `sc.version` -> `spark.version` (DBX001).
@@ -217,7 +218,11 @@ mod tests {
                     Safety::Unsafe
                 ),
                 ("DataFrame.drop(*cols)", None, Safety::Unsafe),
-                ("trigger(availableNow=True)", Some((3, 3)), Safety::Safe),
+                (
+                    "trigger(availableNow=True)",
+                    Some((3, 3)),
+                    Safety::SafeWhenDirect
+                ),
                 ("SparkSession.version", None, Safety::Unsafe),
                 (
                     "SparkSession.conf.get(\"spark.app.name\")",
@@ -244,6 +249,6 @@ mod tests {
         assert!(WITH_COLUMNS_RENAMED.available_in((3, 4)));
         assert!(FRAME_TAKE_ONE.available_in((2, 4)));
         assert!(FRAME_IS_EMPTY.is_safe(true) && !FRAME_IS_EMPTY.is_safe(false));
-        assert!(AVAILABLE_NOW.is_safe(false) && !WITH_COLUMNS.is_safe(true));
+        assert!(!WITH_COLUMNS.is_safe(true));
     }
 }

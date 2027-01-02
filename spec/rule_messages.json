@@ -77,6 +77,16 @@
       "help": "Compute all iterations in one job: groupBy the loop key (df.groupBy(\"k\").count()), or union the per-iteration frames and write once.",
       "id": "write",
       "message": "write {call} inside a loop runs one job per iteration (N jobs, N scans)."
+    },
+    {
+      "help": "Compute all columns in one job, with one expression per column: df.select([F.count(F.when(F.col(c).isNull(), 1)).alias(c) for c in df.columns]). For the values of each column, unpivot the columns first (df.unpivot, Spark 3.4+), then use one groupBy.",
+      "id": "action-per-column",
+      "message": "Spark action {call} inside a loop runs one job per column (N jobs, N scans)."
+    },
+    {
+      "help": "Cache what every turn reads before the loop (df.cache()), or it is read and computed again each time. If a DataFrame is built from itself every turn, also cut its growing plan with localCheckpoint() now and then. For k-means, regression or ALS, pyspark.ml has a ready version.",
+      "id": "action-per-step",
+      "message": "{call} runs one job per turn of the loop, and each turn needs the result of the one before, so the jobs cannot be merged."
     }
   ],
   "ACT006": [
@@ -89,6 +99,16 @@
       "help": "isEmpty() (Spark 3.3+) runs a job that stops at the first row; on older versions use len(df.take(1)) == 0. Keep count() only when the number itself is needed.",
       "id": "held-count",
       "message": "{call} is only used as an emptiness check — use {receiver}.isEmpty() (stops at the first row)."
+    },
+    {
+      "help": "Fine to keep: isEmpty() stops early only when it finds a row. Each check of this kind is a full pass over the frame, so put several in one aggregate: df.agg(F.count_if(cond1), F.count_if(cond2)) (count_if needs Spark 3.5+).",
+      "id": "expected-empty",
+      "message": "{call} checks that there are no rows — isEmpty() would read all the input as well when there are none."
+    },
+    {
+      "help": "Fine to keep; it reads every row once a filter or a join is added before it, where isEmpty() (Spark 3.3+) still stops at the first row.",
+      "id": "metadata-count",
+      "message": "{call} used as an emptiness check: a short job while the count comes from the table's file metadata."
     },
     {
       "help": "isEmpty() (Spark 3.3+) runs a job that stops at the first row; on older versions use len(df.take(1)) == 0. Keep count() only when the number itself is needed.",
@@ -1173,8 +1193,13 @@
   "STM001": [
     {
       "help": ".option(\"checkpointLocation\", f\"{CHECKPOINT_ROOT}/<query>\") — one location per query.",
-      "id": "no-checkpoint",
-      "message": "writeStream.{method}() without checkpointLocation — no exactly-once, progress is lost on restart."
+      "id": "refused",
+      "message": "writeStream.{method}() without checkpointLocation: Spark refuses to start this query (AnalysisException)."
+    },
+    {
+      "help": ".option(\"checkpointLocation\", f\"{CHECKPOINT_ROOT}/<query>\") — one location per query.",
+      "id": "temporary",
+      "message": "writeStream.{sink}(..).{method}() without checkpointLocation: Spark keeps the progress in a temporary folder, so every new start repeats or skips rows."
     }
   ],
   "STM002": [
@@ -1182,28 +1207,33 @@
       "help": null,
       "id": "trigger-once",
       "message": "trigger(once=True) is deprecated — use trigger(availableNow=True) (respects rate limits, processes the backlog in batches)."
+    },
+    {
+      "help": "The foreachBatch function can then run several times in one start, each time with a part of the backlog: check that a later batch does not overwrite what an earlier one wrote.",
+      "id": "trigger-once-foreach-batch",
+      "message": "trigger(once=True) is deprecated — use trigger(availableNow=True) (respects rate limits, processes the backlog in batches)."
     }
   ],
   "STM010": [
     {
-      "help": "Add .option(\"maxOffsetsPerTrigger\", <records per batch>); trigger(availableNow=True) honours it and drains a backlog in several batches. Low-volume topics can ignore this.",
+      "help": "Add .option(\"maxOffsetsPerTrigger\", <records per batch>); trigger(availableNow=True) honours it and drains a backlog in several batches, trigger(once=True) ignores it. Low-volume topics can ignore this.",
       "id": "earliest",
       "message": "Kafka stream from the earliest offsets without maxOffsetsPerTrigger: the first micro-batch reads the whole retained topic at once (long batch, executor OOM risk, cluster sized for the spike)."
     },
     {
-      "help": "Add .option(\"maxOffsetsPerTrigger\", <records per batch>); trigger(availableNow=True) honours it and drains a backlog in several batches. Low-volume topics can ignore this.",
+      "help": "Add .option(\"maxOffsetsPerTrigger\", <records per batch>); trigger(availableNow=True) honours it and drains a backlog in several batches, trigger(once=True) ignores it. Low-volume topics can ignore this.",
       "id": "timestamp",
       "message": "Kafka stream from a start timestamp without maxOffsetsPerTrigger: the first micro-batch reads everything since that time at once (long batch, executor OOM risk, cluster sized for the spike)."
     },
     {
-      "help": "Add .option(\"maxOffsetsPerTrigger\", <records per batch>); trigger(availableNow=True) honours it and drains a backlog in several batches. Low-volume topics can ignore this.",
+      "help": "Add .option(\"maxOffsetsPerTrigger\", <records per batch>); trigger(availableNow=True) honours it and drains a backlog in several batches, trigger(once=True) ignores it. Low-volume topics can ignore this.",
       "id": "latest",
       "message": "Kafka stream without maxOffsetsPerTrigger: when the query resumes from its checkpoint after downtime, or one micro-batch runs slow, the next one reads everything that arrived since at once."
     }
   ],
   "STM011": [
     {
-      "help": "Use the RocksDB provider (org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider; the Databricks default from DBR 17.3), or remove the line. Keep the heap store only for queries with small, bounded state.",
+      "help": "Use the RocksDB provider (org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider; the Databricks default from DBR 17.3) and start the query on a new checkpoint: on an existing one Spark goes on with the provider it recorded there. Open-source Spark uses the heap store by default, so removing the line is not enough there. Keep the heap store only for queries with small, bounded state.",
       "id": "heap-state-store",
       "message": "Streaming state store set to HDFSBackedStateStoreProvider: all state lives in the executor JVM heap, so as the number of keys grows micro-batches slow down in garbage collection and executors run out of memory. A query's provider cannot change for an existing checkpoint, so this choice is locked in."
     }
@@ -1262,6 +1292,13 @@
       "message": "udf() without returnType defaults to StringType — state the return type explicitly."
     }
   ],
+  "UDF007": [
+    {
+      "help": "Return the declared type (float(x), int(x), 0.0 instead of 0), or declare the type the function returns.",
+      "id": "null-for-mismatch",
+      "message": "UDF {name} is declared {declared} but returns {kind} (`{value}`) — Spark does not cast it: that value becomes NULL, without an error."
+    }
+  ],
   "UDF011": [
     {
       "help": "Use the Iterator[pd.Series] -> Iterator[pd.Series] form and load once before the `for batch in it:` loop, or cache the loader at module level (functools.lru_cache).",
@@ -1289,6 +1326,11 @@
       "help": "Open the client once per partition (foreachPartition / mapPartitions / mapInPandas, ForeachWriter.open) or reuse a pooled module-level client.",
       "id": "per-record-connection",
       "message": "{call} in {sink} function {name} opens an external connection for every record."
+    },
+    {
+      "help": "Load once per Python worker: in a functools.lru_cache function or a module-level global, or in mapInPandas / an iterator pandas_udf before the batch loop.",
+      "id": "per-record-load",
+      "message": "{call} in {sink} function {name} runs again for every record."
     }
   ],
   "UDF013": [
@@ -1303,6 +1345,16 @@
       "help": "Join on a cheap equality key first (a blocking key, token or floor(x / bin)), then filter the candidate pairs with the UDF; or use built-ins (levenshtein, soundex) in the condition.",
       "id": "join-condition",
       "message": "UDF {name} in {place} — Spark can't derive a join key from it, so it runs a nested-loop / cartesian join and calls Python once per row PAIR."
+    },
+    {
+      "help": "Add an equality between the two sides next to it (a shared key, or a bucket such as floor(x / bin) on both), and keep the rest as a filter on the matches.",
+      "id": "one-side",
+      "message": "Join condition with UDF {name} has no equality between the two sides — Spark runs a nested-loop / cartesian join and compares every row PAIR (the UDF itself runs once per row of its own side)."
+    },
+    {
+      "help": "Find the matching pairs with an inner join first (an equality key, then the UDF as a filter), and join those back to the frame whose rows must be kept.",
+      "id": "not-inner",
+      "message": "UDF {name} reads both sides of a join with how=\"{how}\" — Spark evaluates such a UDF only in an inner join, so the query fails with an AnalysisException."
     }
   ]
 }

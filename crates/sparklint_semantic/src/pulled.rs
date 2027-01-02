@@ -42,9 +42,10 @@
 //! and wording; other callers ask [`SemanticModel::pull_call`] for the pull list.
 
 use ruff_python_ast::{self as ast, Expr};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextSize};
 
 use crate::call_run::{Recv, Returns, Run};
+use crate::chain::{End, Tree, Walk};
 use crate::constant::int_literal;
 use crate::facts::Facts;
 use crate::model::{BindingId, SemanticModel};
@@ -52,6 +53,7 @@ use crate::pandas_api::{self, Shape};
 use crate::returns::{self, Items};
 use crate::size::Size;
 use crate::spark_call::attribute_call;
+use crate::transform;
 use crate::types::{Elem, Ty};
 use crate::values::Hops;
 
@@ -669,8 +671,9 @@ impl SemanticModel<'_> {
     /// The size of the frame `e` with the whole file known: its type's, or what only the
     /// finished model can say of a name: every value it holds fits the driver when typed
     /// again (a name is typed before the items later added to a list it selects), or an
-    /// `assert e.count() == 1` ran before on the same rows. Rules about the size of a frame
-    /// ask this; type inference reads the facts.
+    /// assert says how many rows it has ([`crate::checked`]): `assert df.count() == 1` runs
+    /// on the frame it is made of, or the rows pulled here are compared with few. Rules
+    /// about the size of a frame ask this; type inference reads the facts.
     pub fn frame_size(&self, e: &Expr) -> Size {
         // `self.spark.sql("SELECT 1").alias("n")` beside a frame: of unknown type, but its
         // chain says how many rows it has.
@@ -679,12 +682,17 @@ impl SemanticModel<'_> {
             true => Size::of(&self.frame_facts(e)),
             false => t.size(),
         };
-        let Expr::Name(n) = e else { return size };
         if size.fits_driver() {
             return size;
         }
-        if self.asserted_one_row(n) {
-            return size.asserted_one_row();
+        if let Some(rows) = self.checked_rows.get(&e.range()) {
+            return size.asserted(*rows);
+        }
+        if let Some(rows) = self.rows_counted(e) {
+            return size.asserted(rows);
+        }
+        if !e.is_name_expr() {
+            return size;
         }
         self.values_of(e, Hops::DEFAULT)
             .and_then(|vs| vs.iter().map(|v| self.ty_of(v).facts).reduce(Facts::meet))
@@ -693,21 +701,51 @@ impl SemanticModel<'_> {
             .unwrap_or(size)
     }
 
-    fn asserted_one_row(&self, n: &ast::ExprName) -> bool {
-        let Some(here) = self.use_site(n) else {
-            return false;
+    /// The most rows of `e` when an assert counts the frame it is made of, on every way:
+    /// `assert df.count() == 3` for `df`, `df.select("a")` and a name that holds it.
+    fn rows_counted(&self, e: &Expr) -> Option<u64> {
+        if self.counted_rows.is_empty() {
+            return None;
+        }
+        let tree = self.chain(e, Walk::DEFAULT, &mut |e| {
+            let (call, recv, m) = attribute_call(e)?;
+            transform::frame_row(m)?
+                .adds_no_rows(self, call)
+                .then_some(recv)
+        });
+        self.rows_counted_in(&tree, e.start())
+    }
+
+    fn rows_counted_in(&self, tree: &Tree, pull: TextSize) -> Option<u64> {
+        let ways: Vec<&Tree> = match &tree.end {
+            End::Root(_) => return None,
+            End::Unknown(e) => return self.rows_asserted(e.as_name_expr()?, pull),
+            End::Arms(arms) => arms.iter().collect(),
+            End::Names(n, values) => match self.rows_asserted(n, pull) {
+                Some(rows) => return Some(rows),
+                None => values.iter().map(|(_, t)| t).collect(),
+            },
         };
-        let [b] = here.reaching.as_slice() else {
-            return false;
+        let rows = ways.iter().map(|t| self.rows_counted_in(t, pull));
+        rows.collect::<Option<Vec<_>>>()?.into_iter().max()
+    }
+
+    /// The number of an `assert n.count() == 3` on the same rows that runs whenever the
+    /// code at `pull` does.
+    fn rows_asserted(&self, n: &ast::ExprName, pull: TextSize) -> Option<u64> {
+        let [b] = self.reaching(n) else {
+            return None;
         };
-        let arms = self.branch_path(n.range.start());
-        self.binding_uses(*b).any(|u| {
+        let scope = self.function_scope_at(pull);
+        let ways = self.ways_to(pull);
+        self.binding_uses(*b).find_map(|u| {
             let at = u.range.start();
-            self.asserted_one_row.contains(&at)
-                && at < n.range.start()
-                && u.scope == here.scope
-                // The assert ran whenever this code does.
-                && self.branch_path(at).iter().all(|s| arms.contains(s))
+            let rows = self.counted_rows.get(&at)?;
+            // The count itself still reads everything.
+            (at != pull
+                && self.function_scope_of(u.scope) == scope
+                && self.ways_to(at).whenever(&ways))
+            .then_some(*rows)
         })
     }
 }

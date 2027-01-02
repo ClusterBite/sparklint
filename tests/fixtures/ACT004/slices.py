@@ -13,10 +13,13 @@ for r in rows[-3:]:
 for r in rows[-5:-1]:
     print(r)
 
-# Reported: slices that keep all rows but a few, or every other row.
+# Reported: slices that keep all rows but a few, or every other row (one pull each: a
+# second loop over the same rows is not reported).
 for r in rows[:-1]:  # expect: ACT004
     print(r)
+rows = df.collect()
 for r in rows[2:]:  # expect: ACT004
     print(r)
+rows = df.collect()
 for r in rows[::2]:  # expect: ACT004
     print(r)

@@ -15,6 +15,9 @@ c = spark.readStream.load(format="kafka", subscribe="events", startingTimestamp=
 # minOffsetsPerTrigger only delays small batches; it does not cap a backlog.
 d = spark.readStream.format("kafka").option("minOffsetsPerTrigger", 1000).load()  # expect: STM010
 
+# maxBytesPerTrigger is an option of file sources: Kafka ignores it.
+e = spark.readStream.format("kafka").option("maxBytesPerTrigger", "1g").load()  # expect: STM010 help~"once=True) ignores it"
+
 # Not reported: capped timestamp starts, batch reads.
 ok1 = (
     spark.readStream.format("kafka")
@@ -22,5 +25,5 @@ ok1 = (
     .option("maxOffsetsPerTrigger", 500_000)
     .load()
 )
-ok2 = spark.readStream.format("kafka").options(startingOffsetsByTimestamp="{}", MaxBytesPerTrigger="1g").load()
+ok2 = spark.readStream.format("kafka").options(startingOffsetsByTimestamp="{}", MaxOffsetsPerTrigger="9").load()
 ok3 = spark.read.format("kafka").option("startingTimestamp", "1700000000000").load()

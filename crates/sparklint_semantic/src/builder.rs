@@ -16,6 +16,7 @@ use crate::api::{self, canonical_qualified};
 use crate::evidence::{self, Evidence};
 use crate::facts::{Facts, Params};
 use crate::look_alike;
+use crate::members::{Host, Kind};
 use crate::model::*;
 use crate::types::{Elem, Ty, TypeInfo};
 use crate::values::{Put, Store};
@@ -46,27 +47,33 @@ pub fn build_model<'a>(
         };
         pass1 = Walker::run(module, source_len, opts.clone(), external, prior);
     }
-    let mut prior = Prior::default();
+    pass1.prior.frame_used = frame_used_bindings(&pass1);
+    pass1.calls = crate::calls::Calls::read(&pass1, module);
+    let mut prior = Prior {
+        given_types: pass1.given_types(),
+        ..Prior::default()
+    };
     for f in &pass1.functions {
         let t = f.return_type();
         if !t.is_unknown() {
             prior.func_returns.insert(f.scope, t);
         }
     }
-    prior.class_attrs = pass1.class_attrs.clone();
-    prior.subclasses = std::mem::take(&mut pass1.subclasses);
-    prior.abstract_classes = std::mem::take(&mut pass1.abstract_classes);
-    prior.arg_evidence = pass1.arg_evidence.clone();
     prior.callbacks = pass1.callbacks.clone();
     prior.pandas_used = pandas_used;
+    prior.frame_used = std::mem::take(&mut pass1.prior.frame_used);
     prior.stored_counts = Some(pass1.stored_counts());
     prior.holder_uses = Some(pass1.all_holder_uses());
     prior.views = std::mem::take(&mut pass1.views);
+    prior.members = std::mem::take(&mut pass1.members);
     drop(pass1);
     // Pass 2: the final model.
     let mut m = Walker::run(module, source_len, opts, external, prior);
     m.registered_udfs = crate::udf_refs::registered_names(&m, module);
     m.cache_clears = crate::transform::cache_clears(&m, module);
+    m.calls = crate::calls::Calls::read(&m, module);
+    m.counted_rows = crate::checked::counted_rows(&m, module);
+    m.checked_rows = crate::checked::checked_rows(&m, module);
     m
 }
 
@@ -136,6 +143,9 @@ impl<'a> Walker<'a> {
             own_classes: look_alike::own_classes(module),
         };
         w.visit_body(&module.body);
+        if w.m.opts.for_index {
+            w.m.module_end = w.envs[0].clone();
+        }
         while let Some((def, scope)) = w.deferred.pop_front() {
             w.visit_function_body(def, scope);
         }
@@ -203,9 +213,12 @@ impl<'a> Walker<'a> {
         Vec::new()
     }
 
-    fn type_of_reaching(&self, reaching: &[BindingId], name: &str) -> TypeInfo {
+    /// The type of `name` at `at`.
+    fn type_of_reaching(&self, reaching: &[BindingId], name: &str, at: TextSize) -> TypeInfo {
         if reaching.is_empty() {
-            let t = self.m.unbound_type(name);
+            let t = self
+                .m
+                .unbound_type(name, self.m.stars_before(self.scope, at));
             return if t.is_unknown() {
                 self.m.name_heuristic(name, reaching)
             } else {
@@ -217,6 +230,7 @@ impl<'a> Walker<'a> {
             .map(|b| self.m.bindings[*b as usize].ty)
             .reduce(TypeInfo::join)
             .unwrap_or(TypeInfo::UNKNOWN);
+        let t = evidence::after_uses(t, || self.m.frame_used(reaching));
         if t.is_unknown() {
             self.m.name_heuristic(name, reaching)
         } else {
@@ -307,7 +321,64 @@ impl<'a> Walker<'a> {
         )
     }
 
-    /// Visit alternative branches starting from the same env and merge the results.
+    /// The names a `case` reads (`t.StructType()`, `Color.RED`) and the ones it binds.
+    fn visit_pattern(&mut self, p: &'a ast::Pattern) {
+        let capture = |w: &mut Self, name: Option<&'a ast::Identifier>| {
+            if let Some(n) = name {
+                w.add_binding(
+                    n.as_str(),
+                    BindingKind::ExceptVar,
+                    n.range,
+                    p.range(),
+                    None,
+                    None,
+                    TypeInfo::UNKNOWN,
+                    None,
+                );
+            }
+        };
+        match p {
+            ast::Pattern::MatchValue(v) => self.visit_expr(&v.value),
+            ast::Pattern::MatchSingleton(_) => {}
+            ast::Pattern::MatchSequence(s) => {
+                for p in &s.patterns {
+                    self.visit_pattern(p);
+                }
+            }
+            ast::Pattern::MatchMapping(m) => {
+                for k in &m.keys {
+                    self.visit_expr(k);
+                }
+                for p in &m.patterns {
+                    self.visit_pattern(p);
+                }
+                capture(self, m.rest.as_ref());
+            }
+            ast::Pattern::MatchClass(c) => {
+                self.visit_expr(&c.cls);
+                for p in &c.arguments.patterns {
+                    self.visit_pattern(p);
+                }
+                for k in &c.arguments.keywords {
+                    self.visit_pattern(&k.pattern);
+                }
+            }
+            ast::Pattern::MatchStar(s) => capture(self, s.name.as_ref()),
+            ast::Pattern::MatchAs(a) => {
+                if let Some(p) = &a.pattern {
+                    self.visit_pattern(p);
+                }
+                capture(self, a.name.as_ref());
+            }
+            ast::Pattern::MatchOr(o) => {
+                for p in &o.patterns {
+                    self.visit_pattern(p);
+                }
+            }
+        }
+    }
+
+    /// Visit alternative branches, each from the same env, and merge the results.
     fn visit_branches(&mut self, branches: &[&'a [Stmt]], has_else: bool) {
         let before = self.snapshot();
         let mut merged: Option<Env> = if has_else { None } else { Some(before.clone()) };
@@ -359,20 +430,24 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn push_branch(&mut self, range: TextRange, arms: &[&'a [Stmt]]) {
+    fn push_branch(&mut self, range: TextRange, arms: &[&'a [Stmt]], through: Through) {
         let arms = arms
             .iter()
             .filter_map(|b| Self::block_range(b))
             .map(|r| vec![r])
             .collect();
-        self.push_branch_arms(range, arms);
+        self.push_branch_arms(range, arms, through);
     }
 
-    fn push_branch_arms(&mut self, range: TextRange, arms: Vec<Vec<TextRange>>) {
+    fn push_branch_arms(&mut self, range: TextRange, arms: Vec<Vec<TextRange>>, through: Through) {
         if !self.branch_by_range.insert(range) {
             return;
         }
-        self.m.branches.push(BranchInfo { range, arms });
+        self.m.branches.push(BranchInfo {
+            range,
+            arms,
+            through,
+        });
     }
 
     /// The names `test` proves are not `None` when it is `holds`: `x`, `x is not None`,
@@ -457,6 +532,7 @@ impl<'a> Walker<'a> {
             self.push_branch_arms(
                 TextRange::new(stmt.start(), rest.end()),
                 vec![side(exits), rest_side],
+                Through::Only(1),
             );
         }
     }
@@ -582,15 +658,18 @@ impl<'a> Walker<'a> {
                 stmt_range,
             ),
             Expr::Attribute(a) => {
-                // self.x = value inside a method
+                // `self.x = v` and `cls.x = v` inside a method, `job.x = v`, `Job.x = v`
                 self.visit_expr(&a.value);
                 if let Expr::Name(base) = &*a.value
                     && let [b] = self.m.reaching(base)
-                    && let Ty::Instance(cls) = self.m.bindings[*b as usize].ty.ty
                 {
-                    let key = (cls, a.attr.as_str().to_string());
-                    let e = self.m.class_attrs.entry(key).or_insert(ti);
-                    *e = e.join(ti);
+                    let class = match self.m.bindings[*b as usize].ty.ty {
+                        Ty::Instance(cls) => Some(cls),
+                        _ => self.m.named_host(&a.value).map(|o| o.class),
+                    };
+                    if let Some(cls) = class {
+                        self.m.members.store(cls, a.attr.as_str(), ti);
+                    }
                 }
             }
             Expr::Subscript(s) => {
@@ -648,17 +727,18 @@ impl<'a> Walker<'a> {
 
     // ---------------------------------------------------------------- annotations
 
-    fn qualified_of_annotation_name(&self, e: &Expr) -> Option<String> {
+    /// The full name of `e` in an annotation at `at`. One in quotes has no offset of its own.
+    fn qualified_of_annotation_name(&self, e: &Expr, at: TextSize) -> Option<String> {
         match e {
             Expr::Name(n) if self.own_classes.contains(n.id.as_str()) => Some(format!(".{}", n.id)),
             Expr::Name(n) => {
                 let reaching = self.lookup(n.id.as_str());
                 if reaching.is_empty() {
                     let s = n.id.as_str();
-                    return if crate::infer::BUILTINS.contains(&s) || s == "None" {
-                        Some(format!("builtins.{s}"))
+                    return if s == "None" {
+                        Some("builtins.None".to_string())
                     } else {
-                        None
+                        self.m.unbound_name(s, self.m.stars_before(self.scope, at))
                     };
                 }
                 let mut q: Option<String> = None;
@@ -672,8 +752,8 @@ impl<'a> Walker<'a> {
                 q
             }
             Expr::Attribute(a) => {
-                let base = self.qualified_of_annotation_name(&a.value)?;
-                Some(canonical_qualified(&format!("{base}.{}", a.attr.as_str())))
+                let base = self.qualified_of_annotation_name(&a.value, at)?;
+                Some(self.m.imported(&base, a.attr.as_str()).0)
             }
             _ => None,
         }
@@ -681,7 +761,7 @@ impl<'a> Walker<'a> {
 
     /// The normalised annotation `e` (names resolved in the current scope).
     fn annotation(&self, e: &Expr) -> Annotation {
-        Annotation::read(e, &|x| self.qualified_of_annotation_name(x))
+        Annotation::read(e, &|x| self.qualified_of_annotation_name(x, e.start()))
     }
 
     /// The oracle's type for annotation `e`.
@@ -755,9 +835,19 @@ impl<'a> Walker<'a> {
         };
         let fscope = self.new_scope(ScopeKind::Function, body_range, f.name.as_str());
         if let Some(cls) = class_scope {
-            self.m
-                .class_methods
-                .insert((cls, f.name.as_str().to_string()), fscope);
+            // `@df.setter` comes on top of the property `df`.
+            if !decorated_as(f, &["setter", "deleter"]) {
+                let kind = if decorated_as(f, PROPERTIES) {
+                    Kind::Property
+                } else if is_static {
+                    Kind::Static
+                } else if is_classmethod {
+                    Kind::Class
+                } else {
+                    Kind::Plain
+                };
+                self.m.members.define(cls, f.name.as_str(), fscope, kind);
+            }
         }
         let annotated_return = f.returns.as_ref().and_then(|r| {
             let ann = self.annotation(r);
@@ -819,7 +909,7 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// The bases of class `c` ([`SemanticModel::may_be_overridden`]).
+    /// The bases of class `c` ([`crate::members`]).
     fn record_bases(&mut self, c: &'a ast::StmtClassDef, scope: ScopeId) {
         let abstract_name = |m: &SemanticModel, e: &Expr| {
             m.qualified_name(e).is_some_and(|q| {
@@ -844,18 +934,32 @@ impl<'a> Walker<'a> {
                 e => abstract_name(&self.m, e),
             })
         {
-            self.m.abstract_classes.insert(scope);
+            self.m.members.mark_open(scope);
         }
-        for b in bases {
-            if let Expr::Name(n) = b
-                && let [b] = self.m.reaching(n)
-                && let Some(base) = self.m.bindings[*b as usize].def_scope
-            {
-                let subs = self.m.subclasses.entry(base).or_default();
-                if !subs.contains(&scope) {
-                    subs.push(scope);
-                }
+        let bases = bases.filter_map(|b| self.m.base_of(b)).collect();
+        self.m.members.derive(scope, bases);
+    }
+
+    /// What the names of a class body hold once it has run.
+    fn record_class_body(&mut self, c: &'a ast::StmtClassDef, scope: ScopeId) {
+        // `class Color(Enum)`: `Color.RED` is a member, not the text written there.
+        let bases = c.arguments.iter().flat_map(|a| &a.args);
+        let wrapped =
+            (bases.filter_map(|b| self.m.qualified_name(b))).any(|q| q.starts_with("enum."));
+        for (name, held) in &self.envs[scope as usize] {
+            let held = || held.iter().map(|b| &self.m.bindings[*b as usize]);
+            // The methods are known as such; `load = read` is not followed.
+            if held().all(|b| b.kind == BindingKind::FunctionDef && b.value.is_none()) {
+                continue;
             }
+            let value = |b: &Binding| match (b.kind, b.ty.ty) {
+                (BindingKind::FunctionDef | BindingKind::ClassDef | BindingKind::Import, _)
+                | (_, Ty::Function | Ty::Object) => TypeInfo::UNKNOWN,
+                _ => b.ty,
+            };
+            let t = held().map(value).reduce(TypeInfo::join);
+            let t = t.filter(|_| !wrapped).unwrap_or(TypeInfo::UNKNOWN);
+            self.m.members.hold(scope, name, t);
         }
     }
 
@@ -982,16 +1086,6 @@ impl<'a> Walker<'a> {
             .is_some_and(|i| self.m.functions[i].is_udf)
             || self.m.callbacks.executor_defs.contains(&fscope)
             || self.m.prior.callbacks.executor_defs.contains(&fscope);
-        let arg_evidence = if on_executors {
-            Vec::new()
-        } else {
-            self.m
-                .prior
-                .arg_evidence
-                .get(&fscope)
-                .cloned()
-                .unwrap_or_default()
-        };
         let mut summary_params = Vec::new();
         for (i, p) in f.parameters.iter_non_variadic_params().enumerate() {
             let name = p.parameter.name.as_str();
@@ -1025,17 +1119,11 @@ impl<'a> Walker<'a> {
             {
                 ti = TypeInfo::likely(*t);
             }
-            if ti.is_unknown() {
-                let arg_index = if is_plain_method {
-                    i.checked_sub(1)
-                } else {
-                    Some(i)
-                };
-                if let Some(t) = arg_index.and_then(|ai| arg_evidence.get(ai))
-                    && t.ty.is_spark()
-                {
-                    ti = TypeInfo::likely(t.ty);
-                }
+            if ti.is_unknown()
+                && !on_executors
+                && let Some(t) = self.m.prior.given_types.get(&p.parameter.name.range)
+            {
+                ti = TypeInfo::likely(*t);
             }
             summary_params.push((name.to_string(), ti));
             if ti.is_dataframe() {
@@ -1103,7 +1191,8 @@ impl<'a> Walker<'a> {
             .as_deref()
             .map(|m| m.split('.').collect())
             .unwrap_or_default();
-        for _ in 0..level {
+        // `.` in the `__init__.py` of a package is the package.
+        for _ in u32::from(self.m.opts.is_package)..level {
             base.pop();
         }
         let mut s = base.join(".");
@@ -1156,19 +1245,17 @@ impl<'a> Walker<'a> {
                 for alias in &i.names {
                     let name = alias.name.as_str();
                     if name == "*" {
-                        match canonical_qualified(&module).as_str() {
-                            "pyspark.sql.functions" => self.m.star_functions = true,
-                            "delta" | "delta.tables" => self.m.star_delta = true,
-                            _ => {}
-                        }
+                        self.m
+                            .stars
+                            .add(canonical_qualified(&module), alias.start());
                         continue;
                     }
                     let local = alias.asname.as_ref().map_or(name, |a| a.as_str());
-                    let q = canonical_qualified(&format!("{module}.{name}"));
+                    let (q, value) = self.m.imported(&module, name);
                     let range = alias.asname.as_ref().map_or(alias.range, |a| a.range);
-                    let ty = api::qualified_value_type(&q)
-                        .map(TypeInfo::certain)
-                        .unwrap_or(TypeInfo::certain(Ty::Object));
+                    let ty = value.unwrap_or_else(|| {
+                        TypeInfo::certain(api::qualified_value_type(&q).unwrap_or(Ty::Object))
+                    });
                     self.add_binding(
                         local,
                         BindingKind::Import,
@@ -1218,6 +1305,7 @@ impl<'a> Walker<'a> {
                 self.scope = cscope;
                 self.visit_body(&c.body);
                 self.scope = saved;
+                self.record_class_body(c, cscope);
             }
             Stmt::Return(r) => {
                 let t = match &r.value {
@@ -1307,7 +1395,7 @@ impl<'a> Walker<'a> {
                 }
                 if let Expr::Name(n) = &*a.target {
                     let reaching = self.lookup(n.id.as_str());
-                    let old = self.type_of_reaching(&reaching, n.id.as_str());
+                    let old = self.type_of_reaching(&reaching, n.id.as_str(), n.start());
                     // The target is also read.
                     self.m.uses.insert(
                         n.range.start(),
@@ -1347,6 +1435,12 @@ impl<'a> Walker<'a> {
             Stmt::AnnAssign(a) => {
                 self.visit_annotation_expr(&a.annotation);
                 let ann = self.resolve_annotation(&a.annotation);
+                if let (Some(t), Expr::Name(n)) = (ann, &*a.target)
+                    && self.m.scopes[self.scope as usize].kind == ScopeKind::Class
+                    && !matches!(t.ty, Ty::Unknown | Ty::NoneTy)
+                {
+                    self.m.members.annotate(self.scope, n.id.as_str(), t);
+                }
                 if let Some(v) = &a.value {
                     self.visit_expr(v);
                     let vt = self.m.ty_of(v);
@@ -1432,7 +1526,7 @@ impl<'a> Walker<'a> {
                     }
                     branches.push(&clause.body);
                 }
-                self.push_branch(i.range, &branches);
+                self.push_branch(i.range, &branches, Through::of_if(i));
                 let mut test = Some(&*i.test);
                 for (n, body) in branches.iter().enumerate() {
                     let region = Self::block_range(body);
@@ -1465,13 +1559,19 @@ impl<'a> Walker<'a> {
             Stmt::Match(mt) => {
                 self.visit_expr(&mt.subject);
                 let mut branches: Vec<&'a [Stmt]> = Vec::new();
+                let before = self.snapshot();
                 for case in &mt.cases {
+                    self.visit_pattern(&case.pattern);
+                    // Which case matched is not known: a captured name can also hold what
+                    // it held before.
+                    let bound = Self::merge(&before, &self.snapshot());
+                    self.restore(bound);
                     if let Some(g) = &case.guard {
                         self.visit_expr(g);
                     }
                     branches.push(&case.body);
                 }
-                self.push_branch(mt.range, &branches);
+                self.push_branch(mt.range, &branches, Through::of_match(mt));
                 self.visit_branches(&branches, false);
             }
             Stmt::Raise(r) => {
@@ -1483,6 +1583,18 @@ impl<'a> Walker<'a> {
                 }
             }
             Stmt::Try(t) => {
+                if let Some(body) = Self::block_range(&t.body)
+                    && self.branch_by_range.insert(t.range)
+                {
+                    let handlers = t.handlers.iter().filter_map(|h| {
+                        let ast::ExceptHandler::ExceptHandler(h) = h;
+                        Self::block_range(&h.body)
+                    });
+                    self.m.tries.push(TryInfo {
+                        body,
+                        handlers: handlers.collect(),
+                    });
+                }
                 let before = self.snapshot();
                 self.visit_body(&t.body);
                 let after_body = self.snapshot();
@@ -1519,9 +1631,6 @@ impl<'a> Walker<'a> {
                 self.visit_body(&t.finalbody);
             }
             Stmt::Assert(a) => {
-                if let Some(n) = counted_as_one(&a.test) {
-                    self.m.asserted_one_row.insert(n.range.start());
-                }
                 self.visit_expr(&a.test);
                 if let Some(m) = &a.msg {
                     self.visit_expr(m);
@@ -1668,35 +1777,6 @@ impl<'a> Walker<'a> {
         self.scope = saved;
     }
 
-    /// A call of a plain name: keep the call site when a same-file `def` reaches the
-    /// name ([`SemanticModel::calls_of`]) and feed the argument types to the
-    /// callee's argument evidence.
-    fn record_call_evidence(&mut self, c: &'a ast::ExprCall) {
-        let Expr::Name(n) = &*c.func else { return };
-        let tys: Vec<TypeInfo> = c.arguments.args.iter().map(|a| self.m.ty_of(a)).collect();
-        if self
-            .m
-            .reaching(n)
-            .iter()
-            .any(|b| self.m.bindings[*b as usize].kind == BindingKind::FunctionDef)
-        {
-            let args = c.arguments.args.iter();
-            let items = args
-                .map(|a| self.m.item_count(a, crate::Hops::DEFAULT).at_most())
-                .collect();
-            self.m.calls.insert(
-                n.range.start(),
-                CallSite {
-                    call: c.range(),
-                    name: n.range,
-                    args: tys.clone(),
-                    items,
-                },
-            );
-        }
-        self.record_arg_evidence(n, tys);
-    }
-
     /// A function handed to Spark in a callback slot ([`crate::callback`]): record how
     /// Spark calls it, for an inline lambda (typed when it is visited next), a name
     /// bound to a lambda and a same-file def (typed from the next pass).
@@ -1826,7 +1906,8 @@ impl<'a> Walker<'a> {
             Expr::Attribute(a) => match &*a.value {
                 Expr::Name(n) => named(n.id.as_str(), BindingKind::ClassDef)
                     .into_iter()
-                    .filter_map(|c| self.m.class_method(c, a.attr.as_str()))
+                    .filter_map(|c| self.m.method_run(Host::class(c), a.attr.as_str()))
+                    .map(|m| m.scope)
                     .collect(),
                 _ => Vec::new(),
             },
@@ -1855,35 +1936,6 @@ impl<'a> Walker<'a> {
             cur.or(prior)
         };
         first.cloned().unwrap_or_default()
-    }
-
-    /// `tys` are the argument types of one call of the function or class `n` names.
-    fn record_arg_evidence(&mut self, n: &ast::ExprName, tys: Vec<TypeInfo>) {
-        let [b] = self.m.reaching(n) else { return };
-        let b = &self.m.bindings[*b as usize];
-        let Some(def_scope) = b.def_scope else { return };
-        let fscope = match b.kind {
-            BindingKind::FunctionDef => def_scope,
-            BindingKind::ClassDef => {
-                match self
-                    .m
-                    .class_methods
-                    .get(&(def_scope, "__init__".to_string()))
-                {
-                    Some(s) => *s,
-                    None => return,
-                }
-            }
-            _ => return,
-        };
-        let e = self.m.arg_evidence.entry(fscope).or_default();
-        for (i, t) in tys.into_iter().enumerate() {
-            if i >= e.len() {
-                e.push(t);
-            } else {
-                e[i] = e[i].join(t);
-            }
-        }
     }
 }
 
@@ -1968,7 +2020,6 @@ impl<'a> Visitor<'a> for Walker<'a> {
                 for k in &c.arguments.keywords {
                     self.visit_expr(&k.value);
                 }
-                self.record_call_evidence(c);
                 self.record_foreign_test(c);
                 // Typed only when an argument can hold a test on a Column.
                 let args = || c.arguments.args.iter();
@@ -2092,7 +2143,11 @@ impl<'a> Visitor<'a> for Walker<'a> {
             Expr::If(x) => {
                 self.push_not_none(&x.test, true, Some(x.body.range()));
                 self.push_not_none(&x.test, false, Some(x.orelse.range()));
-                self.push_branch_arms(x.range, vec![vec![x.body.range()], vec![x.orelse.range()]]);
+                self.push_branch_arms(
+                    x.range,
+                    vec![vec![x.body.range()], vec![x.orelse.range()]],
+                    Through::One,
+                );
                 self.pending_attr = None;
                 visitor::walk_expr(self, expr)
             }
@@ -2104,27 +2159,17 @@ impl<'a> Visitor<'a> for Walker<'a> {
     }
 }
 
-/// The name in `<name>.count() == 1`.
-fn counted_as_one(test: &Expr) -> Option<&ast::ExprName> {
-    let Expr::Compare(c) = test else { return None };
-    if *c.ops != [ast::CmpOp::Eq] {
-        return None;
-    }
-    let (count, one) = match &*c.operands {
-        [a, b] if a.is_call_expr() => (a, b),
-        [a, b] => (b, a),
-        _ => return None,
-    };
-    if crate::constant::int_literal(one) != Some(1) {
-        return None;
-    }
-    let Expr::Call(call) = count else { return None };
-    match &*call.func {
-        Expr::Attribute(a) if a.attr.as_str() == "count" && call.arguments.is_empty() => {
-            a.value.as_name_expr()
-        }
-        _ => None,
-    }
+/// Decorators that make a method read as an attribute.
+const PROPERTIES: &[&str] = &["property", "cached_property", "abstractproperty", "getter"];
+
+/// A decorator of `f` is called one of `names`: `@property`, `@functools.cached_property`,
+/// `@df.setter`.
+fn decorated_as(f: &ast::StmtFunctionDef, names: &[&str]) -> bool {
+    f.decorator_list.iter().any(|d| match &d.expression {
+        Expr::Name(n) => names.contains(&n.id.as_str()),
+        Expr::Attribute(a) => names.contains(&a.attr.as_str()),
+        _ => false,
+    })
 }
 
 /// Usage evidence for untyped parameters: `p.withColumn(...)` ⇒ DataFrame,
@@ -2205,6 +2250,22 @@ fn pandas_used_bindings(m: &SemanticModel) -> FxHashMap<TextRange, bool> {
             e.has_pandas()
                 .then(|| (m.binding(b).range, e.verdict() == Some(Ty::PandasFrame)))
         })
+        .collect()
+}
+
+/// Bindings of no certain type that are used as a Spark frame. (What a function of the file
+/// returns may not be known yet, so not only those [`crate::facts::OnePath`] is said of.)
+fn frame_used_bindings(m: &SemanticModel) -> FxHashSet<TextRange> {
+    (0..m.bindings().len() as BindingId)
+        .filter(|b| {
+            let t = m.binding(*b).ty;
+            !t.is_certain() && !t.ty.is_spark()
+        })
+        .filter(|b| {
+            let uses = m.binding_uses(*b);
+            evidence::used_as_frame(uses.filter_map(|u| Some((u.attr.as_deref()?, u.called))))
+        })
+        .map(|b| m.binding(b).range)
         .collect()
 }
 

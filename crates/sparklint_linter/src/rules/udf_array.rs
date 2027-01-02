@@ -10,12 +10,13 @@
 use ruff_python_ast::{self as ast, CmpOp, Expr, Operator, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use sparklint_semantic::fn_body::Func;
+use sparklint_semantic::functions::Function;
 use sparklint_semantic::returns::Kind;
 
 use super::Rule;
 use super::msg::Msg;
 use super::udf::{Arm, Ctx, Step, str_method};
-use super::udf_target::{Factory, UdfFn, UdfTarget, decorated_udf, udf_target};
+use super::udf_target::{Factory, UdfTarget, decorated_udf, udf_target};
 use crate::checker::Checker;
 use crate::msg;
 
@@ -42,7 +43,7 @@ fn udf003_stmt(ch: &mut Checker, stmt: &Stmt) {
     };
     if let Some(dec) = t.decorator {
         let at = TextRange::new(dec.range.start(), f.name.range.end());
-        report(ch, array_loops(ch, Func::Def(f)), at);
+        report(ch, array_loops(ch, &Func::Def(f).into()), at);
     }
 }
 
@@ -60,12 +61,8 @@ fn call_loops(ch: &Checker, t: &UdfTarget) -> Option<Vec<&'static str>> {
         return None;
     }
     let mut all = Vec::new();
-    for w in &t.resolved.fns {
-        let func = match w.func {
-            UdfFn::Lambda(l) => Func::Lambda(l),
-            UdfFn::Def(d) => Func::Def(d),
-        };
-        for b in array_loops(ch, func)? {
+    for f in &t.resolved.known {
+        for b in array_loops(ch, f)? {
             if !all.contains(&b) {
                 all.push(b);
             }
@@ -81,17 +78,16 @@ fn report(ch: &mut Checker, found: Option<Vec<&'static str>>, at: TextRange) {
     }
 }
 
-/// The built-in array functions that do what the loops of `func` do; `None` when it has
+/// The built-in array functions that do what the loops of `f` do; `None` when it has
 /// no loop over an array or does anything else that has no built-in form.
-fn array_loops<'c>(ch: &'c Checker, func: Func<'c>) -> Option<Vec<&'static str>> {
-    let body = ch.model.fn_body(func);
+fn array_loops<'c>(ch: &'c Checker, f: &Function<'c>) -> Option<Vec<&'static str>> {
+    let body = ch.model.body_of(f);
     if !body.takes_params() {
         return None;
     }
     let cx = Ctx { ch, body };
     let mut r = Reader {
         cx: &cx,
-        func,
         items: Vec::new(),
         found: Vec::new(),
         reads: 0,
@@ -111,7 +107,6 @@ struct Loop<'c> {
 
 struct Reader<'b, 'c, 'a> {
     cx: &'b Ctx<'c, 'a>,
-    func: Func<'c>,
     /// Item names of the loops around the expression being read.
     items: Vec<&'c str>,
     found: Vec<&'static str>,
@@ -336,17 +331,10 @@ impl<'c> Reader<'_, 'c, '_> {
 
     /// `e` is a parameter that is not annotated as a string.
     fn array_param(&self, e: &'c Expr) -> bool {
-        let Some(i) = self.cx.param(e) else {
+        let Some(p) = (self.cx.param(e)).and_then(|i| self.cx.body.param_at(i)) else {
             return false;
         };
-        let Func::Def(f) = self.func else {
-            return true;
-        };
-        let annotation = f
-            .parameters
-            .iter_non_variadic_params()
-            .nth(i)
-            .and_then(|p| p.parameter.annotation.as_deref());
+        let annotation = p.annotation.as_deref();
         !annotation.is_some_and(|a| self.cx.ch.model.annotation_kinds(a).top() == Kind::Str)
     }
 

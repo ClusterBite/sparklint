@@ -25,10 +25,10 @@ if detail:
     exprs.append(F.col("y"))
 e = df.select(exprs).collect()[0]  # expect: ACT009
 
-# The assert says another number, runs on one path only, or was about other rows.
-two = spark.read.parquet("two")
-assert two.count() == 2
-f = two.collect()[0]  # expect: ACT009
+# The assert says many rows, runs on one path only, or was about other rows.
+many = spark.read.parquet("many")
+assert many.count() == 2_000_000
+f = many.collect()[0]  # expect: ACT009
 maybe = spark.read.parquet("maybe")
 if strict:
     assert maybe.count() == 1
@@ -37,6 +37,8 @@ swapped = spark.read.parquet("a")
 assert swapped.count() == 1
 swapped = spark.read.parquet("b")
 h = swapped.collect()[0]  # expect: ACT009
+
+# The assert may stand after the pull, like `assert len(rows) == 1` does.
 late = spark.read.parquet("late")
-i = late.collect()[0]  # expect: ACT009
+i = late.collect()[0]
 assert late.count() == 1

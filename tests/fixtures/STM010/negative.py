@@ -12,7 +12,6 @@ a = (
 )
 b = spark.readStream.format("kafka").options(subscribe="t", maxOffsetsPerTrigger="5000").load()
 c = spark.readStream.format("kafka").load(subscribe="t", MAXOFFSETSPERTRIGGER=10)
-d = spark.readStream.format("kafka").option("subscribe", "t").option("maxBytesPerTrigger", "1g").load()
 
 # Batch Kafka reads are bounded by endingOffsets, not micro-batches.
 e = spark.read.format("kafka").option("subscribe", "t").option("startingOffsets", "earliest").load()

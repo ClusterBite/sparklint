@@ -253,8 +253,20 @@ pub struct RunTarget {
     pub cell: u32,
     /// 1-based line in [`SourceFile::text`].
     pub line: u32,
+    /// Where that line starts.
+    pub offset: TextSize,
     /// The notebook path as written (quotes removed), without arguments.
     pub path: String,
+    /// The line up to its `$name` arguments, where there is more than one word: a path
+    /// with blanks and without quotes, or a script with arguments.
+    pub spaced: Option<String>,
+}
+
+impl RunTarget {
+    /// The path with all that could belong to it.
+    pub fn written(&self) -> &str {
+        self.spaced.as_deref().unwrap_or(&self.path)
+    }
 }
 
 /// One notebook cell.
@@ -679,6 +691,9 @@ impl SourceFile {
     pub fn run_targets(&self) -> Vec<RunTarget> {
         let raw = self.raw_text();
         let mut out = Vec::new();
+        if self.cells.is_empty() || !raw.contains("%run") {
+            return out;
+        }
         for cell in &self.cells {
             // A `%run` inside a `%sh` / `%sql` / `%md` cell is that language's text.
             if !matches!(
@@ -690,17 +705,22 @@ impl SourceFile {
             let body = raw
                 .get(usize::from(cell.range.start())..usize::from(cell.range.end()))
                 .unwrap_or("");
-            for (i, line) in body.lines().enumerate() {
+            let mut next = cell.range.start();
+            for (i, line) in body.split_inclusive('\n').enumerate() {
+                let offset = next;
+                next += TextSize::of(line);
                 let t = line.trim_start();
                 let t = t.strip_prefix("# MAGIC").map_or(t, str::trim_start);
                 if let Some((name, rest)) = line_magic(t)
                     && name == "run"
-                    && let Some(path) = run_path(rest)
+                    && let Some((path, spaced)) = run_path(rest)
                 {
                     out.push(RunTarget {
                         cell: cell.number,
                         line: cell.first_line + i as u32,
+                        offset,
                         path,
+                        spaced,
                     });
                 }
             }
@@ -753,14 +773,36 @@ pub const SAVED_BY_JUPYTER: &str = "# sparklint: saved by jupyter";
 const DATABRICKS_NOTEBOOK_KEY: &str = "application/vnd.databricks.v1+notebook";
 const DATABRICKS_CELL_KEY: &str = "application/vnd.databricks.v1+cell";
 
-/// The notebook path of a `%run` line: the first argument, quotes removed.
-fn run_path(rest: &str) -> Option<String> {
-    let rest = rest.trim();
-    let path = match rest.chars().next()? {
-        q @ ('"' | '\'') => rest[1..].split(q).next().unwrap_or(""),
-        _ => rest.split_whitespace().next().unwrap_or(""),
-    };
-    (!path.is_empty()).then(|| path.to_string())
+/// What a `%run` line runs: [`RunTarget::path`] and [`RunTarget::spaced`].
+fn run_path(rest: &str) -> Option<(String, Option<String>)> {
+    /// Options of Jupyter's `%run` that stand alone. With another one (`-m module`) the
+    /// next word is no path.
+    const FLAGS: &[&str] = &["-i", "-n", "-e", "-G", "-t", "-p", "-d"];
+    let mut rest = rest.trim();
+    while rest.starts_with('-') {
+        let (flag, tail) = rest.split_once(char::is_whitespace)?;
+        if !FLAGS.contains(&flag) {
+            return None;
+        }
+        rest = tail.trim_start();
+    }
+    if let Some(q @ ('"' | '\'')) = rest.chars().next() {
+        let path = rest[1..].split(q).next().unwrap_or("").trim();
+        return (!path.is_empty()).then(|| (path.to_string(), None));
+    }
+    let mut path = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // `./My\ setup`
+            '\\' if chars.next_if_eq(&' ').is_some() => path.push(' '),
+            c if c.is_whitespace() => break,
+            c => path.push(c),
+        }
+    }
+    let whole = rest.split(" $").next().unwrap_or(rest).trim();
+    let more = !rest.contains("\\ ") && whole.contains(char::is_whitespace);
+    (!path.is_empty()).then(|| (path, more.then(|| whole.to_string())))
 }
 
 /// Blank `ranges` of `text` (every byte except line breaks becomes a space): the
@@ -1171,12 +1213,46 @@ mod tests {
                 (7, 34, "./inline"),
             ]
         );
+        for t in &targets {
+            let line = &f.raw_text()[usize::from(t.offset)..];
+            assert!(line.lines().next().unwrap().contains(&t.path), "{t:?}");
+        }
         // `%run` inside a shell cell is shell text.
         let f = SourceFile::from_text(
             Path::new("nb.py"),
             "# Databricks notebook source\n%sh\n%run ./not-a-notebook\n".into(),
         );
         assert!(f.run_targets().is_empty());
+    }
+
+    /// `(after %run, path, up to the arguments)`
+    #[test]
+    fn run_paths() {
+        type Run<'t> = Option<(&'t str, Option<&'t str>)>;
+        let cases: &[(&str, Run)] = &[
+            ("./setup", Some(("./setup", None))),
+            ("./setup $mode=\"x\" $n=\"1\"", Some(("./setup", None))),
+            ("\"./My setup\" $x=\"1\"", Some(("./My setup", None))),
+            ("'../My setup'", Some(("../My setup", None))),
+            ("./My\\ setup.py arg", Some(("./My setup.py", None))),
+            (".\\setup", Some((".\\setup", None))),
+            ("./My setup $x=\"1\"", Some(("./My", Some("./My setup")))),
+            (
+                "script.py --name x",
+                Some(("script.py", Some("script.py --name x"))),
+            ),
+            ("-i script.py", Some(("script.py", None))),
+            ("-n -i script.py", Some(("script.py", None))),
+            ("-m pkg.tool", None),
+            ("-i", None),
+            ("- runs a notebook", None),
+            ("\"\"", None),
+            ("", None),
+        ];
+        for (rest, want) in cases {
+            let want = want.map(|(p, s)| (p.to_string(), s.map(str::to_string)));
+            assert_eq!(run_path(rest), want, "{rest}");
+        }
     }
 
     #[test]

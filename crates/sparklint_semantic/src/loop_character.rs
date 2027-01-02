@@ -274,8 +274,9 @@ impl<'a> SemanticModel<'a> {
     /// - a held value (`q = f"..{d}"`) is followed while the hop budget lasts;
     /// - a binding made inside a loop body changes with that loop (and every loop
     ///   around it) when its value reads program state (a call, an attribute:
-    ///   `d = load()`) or cannot be followed (`n += 1`, `with .. as x`, the budget
-    ///   spent); a value computed from constants (`name = "t"`) does not;
+    ///   `d = load()`) or cannot be followed (`n += 1`, the budget spent); a value
+    ///   computed from constants (`name = "t"`) does not;
+    /// - `with open(p) as x` gives another `x` each time, made from what `p` depends on;
     /// - imports and definitions are constant.
     ///
     /// Loops and parameters of every function are reported; callers that judge
@@ -346,9 +347,12 @@ impl<'a> SemanticModel<'a> {
                         }
                     }
                     BindingKind::Import | BindingKind::FunctionDef | BindingKind::ClassDef => {}
-                    _ => match r.value {
+                    kind => match r
+                        .value
+                        .or(b.value.filter(|_| kind == BindingKind::WithTarget))
+                    {
                         Some(v) => {
-                            if reads_state(v) {
+                            if kind == BindingKind::WithTarget || reads_state(v) {
                                 rebound(out);
                             }
                             // Each binding's value once per budget (if/else-bound
@@ -358,7 +362,7 @@ impl<'a> SemanticModel<'a> {
                                 self.depends_into(v, next, out, walked);
                             }
                         }
-                        // `x += 1`, `with .. as x`, a cycle, the budget spent.
+                        // `x += 1`, a cycle, the budget spent.
                         None => rebound(out),
                     },
                 }
@@ -431,11 +435,7 @@ impl<'m, 'a> LoopCharacter<'m, 'a> {
         loop {
             if let Some((c, recv)) = method_call(e) {
                 let rt = model.ty_of(recv).ty;
-                let mut args = c
-                    .arguments
-                    .args
-                    .iter()
-                    .chain(c.arguments.keywords.iter().map(|k| &k.value));
+                let mut args = values(c);
                 // `DeltaTable.forName(spark, t)` / `forPath(spark, p)` reads a table too.
                 let delta_by_name = matches!(&*c.func, Expr::Attribute(a)
                     if matches!(a.attr.as_str(), "forName" | "forPath"))
@@ -444,6 +444,7 @@ impl<'m, 'a> LoopCharacter<'m, 'a> {
                     || matches!(
                         rt,
                         Ty::SparkSession
+                            | Ty::SparkContext
                             | Ty::SqlContext
                             | Ty::DataFrameReader
                             | Ty::DataStreamReader
@@ -470,6 +471,18 @@ impl<'m, 'a> LoopCharacter<'m, 'a> {
                 {
                     // .. also one whose type is not known (`df.join(frames[t].select(k), ..)`)
                     return true;
+                } else if !rt.is_spark()
+                    && !matches!(&*c.func, Expr::Attribute(a)
+                        if crate::api::api().has_class_member("DataFrame", a.attr.as_str()))
+                    && self.handed_item(c, targets, depth)
+                    && !values(c).any(|a| {
+                        model.ty_of(a).ty == Ty::DataFrame
+                            && !self.source_varies_at(a, targets, depth)
+                    })
+                {
+                    // `tools.load(t)` / `self.load(t)`: a helper like `load(t)`. One
+                    // handed the same frame each time (`self.top(recs, k)`) reads that.
+                    return true;
                 }
                 e = recv;
                 continue;
@@ -484,21 +497,7 @@ impl<'m, 'a> LoopCharacter<'m, 'a> {
                     e = &s.value;
                 }
                 Expr::Call(c) => {
-                    // helper(t) / helper(f"db.{t}") / helper(frame_of_t) returning a
-                    // DataFrame: a frame argument by its source (a fixed table re-read
-                    // per item is the same source), anything else by its value.
-                    if c.arguments
-                        .args
-                        .iter()
-                        .chain(c.arguments.keywords.iter().map(|k| &k.value))
-                        .any(|a| {
-                            if model.ty_of(a).ty == Ty::DataFrame {
-                                self.source_varies_at(a, targets, depth)
-                            } else {
-                                self.varies(a) || self.source_varies_at(a, targets, depth)
-                            }
-                        })
-                    {
+                    if self.handed_item(c, targets, depth) {
                         return true;
                     }
                     e = &c.func;
@@ -523,6 +522,16 @@ impl<'m, 'a> LoopCharacter<'m, 'a> {
                 _ => return false,
             }
         }
+    }
+
+    /// `helper(t)` / `helper(f"db.{t}")` / `helper(frame_of_t)` returning a DataFrame: a
+    /// frame argument by its source (a fixed table re-read per item is the same
+    /// source), anything else by its value.
+    fn handed_item(&self, c: &ast::ExprCall, targets: &[&str], depth: u32) -> bool {
+        values(c).any(|a| {
+            (self.model.ty_of(a).ty != Ty::DataFrame && self.varies(a))
+                || self.source_varies_at(a, targets, depth)
+        })
     }
 
     /// Whether the body of a `while` loop sleeps (`time.sleep(..)`, not counting
@@ -645,7 +654,7 @@ impl SemanticModel<'_> {
 
 impl SemanticModel<'_> {
     /// The most items a parameter holds, when `e` is one of a function this file only
-    /// ever calls directly, with a counted container in that place each time
+    /// ever calls itself, with a counted container for that parameter each time
     /// (`encode(df, [0, 1])`).
     fn passed_items(&self, e: &Expr) -> Option<u64> {
         let Expr::Name(n) = e else { return None };
@@ -654,18 +663,13 @@ impl SemanticModel<'_> {
         if param.kind != BindingKind::Param || self.mutated(b) {
             return None;
         }
-        let f = self.functions().iter().find(|f| f.scope == param.scope)?;
-        let at = f.params.iter().position(|(p, _)| *p == param.name)?;
-        let defs = self.bindings().iter().enumerate();
+        if !self.only_called_here(param.scope) {
+            return None; // handed on: called with anything
+        }
         let mut most = None;
-        for (def, _) in defs.filter(|(_, d)| d.def_scope == Some(param.scope)) {
-            let def = def as BindingId;
-            if self.calls_of(def).count() != self.binding_uses(def).count() {
-                return None; // handed on by name: called with anything
-            }
-            for call in self.calls_of(def) {
-                most = most.max(Some((*call.items.get(at)?)?));
-            }
+        for call in self.calls_to(param.scope) {
+            let given = call.args.argument(param.range)?;
+            most = most.max(Some(self.item_count(given, Hops::DEFAULT).at_most()?));
         }
         most
     }
@@ -780,6 +784,11 @@ fn fixed_sql_tables(model: &SemanticModel, rt: Ty, c: &ruff_python_ast::ExprCall
 fn slice(text: &str, r: TextRange) -> &str {
     text.get(usize::from(r.start())..usize::from(r.end()))
         .unwrap_or("")
+}
+
+/// The values a call is given, positional ones first.
+fn values(c: &ast::ExprCall) -> impl Iterator<Item = &Expr> {
+    (c.arguments.args.iter()).chain(c.arguments.keywords.iter().map(|k| &k.value))
 }
 
 /// `recv.method(...)` → (call, receiver).
@@ -1644,6 +1653,19 @@ mod tests {
             (
                 "for d in ds:\n    a = d\n    b = a\n    c = b\n    e = c\n    g = e\n    use(g)",
                 "use(g)",
+                &["for d in ds:"],
+                &[],
+            ),
+            // what a `with` opens: another object each time, made from what its call reads
+            (
+                "def f(p):\n    with open(p) as fh:\n        use(fh)",
+                "use(fh)",
+                &[],
+                &["p"],
+            ),
+            (
+                "for d in ds:\n    with open('a') as fh:\n        use(fh)",
+                "use(fh)",
                 &["for d in ds:"],
                 &[],
             ),

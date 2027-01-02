@@ -1,6 +1,7 @@
 //! "Which kinds of Python value does this def / lambda return?" — the one answer for
 //! return-type questions about plain Python code (UDF006: does a `udf()` without
-//! `returnType` return something other than a string?).
+//! `returnType` return something other than a string? UDF007: does it return a value its
+//! declared type has no conversion for?).
 //!
 //! - [`CALLS`] / [`METHODS`]: the ONE Python result table (what `str(..)`,
 //!   `json.dumps(..)`, `len(..)`, `s.upper()`, `s.split()` return). The type oracle
@@ -33,7 +34,12 @@ use ruff_text_size::Ranged;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Str,
-    /// A known value that is not a string (number, bool, container).
+    Int,
+    Float,
+    Bool,
+    /// The result of a division of values nobody typed: a float, or a `Decimal`.
+    Quotient,
+    /// A known value that is not a string: a container, or a number of unknown type.
     NonStr,
     None,
     Unknown,
@@ -44,9 +50,10 @@ pub fn kind_of_ty(ty: Ty) -> Kind {
     match ty {
         Ty::Str => Kind::Str,
         Ty::NoneTy => Kind::None,
-        Ty::Int | Ty::Float | Ty::Bool | Ty::Dict | Ty::Tuple | Ty::Set | Ty::List(_) => {
-            Kind::NonStr
-        }
+        Ty::Int => Kind::Int,
+        Ty::Float => Kind::Float,
+        Ty::Bool => Kind::Bool,
+        Ty::Dict | Ty::Tuple | Ty::Set | Ty::List(_) => Kind::NonStr,
         _ => Kind::Unknown,
     }
 }
@@ -64,6 +71,10 @@ impl Kinds {
             Kind::NonStr => 2,
             Kind::None => 4,
             Kind::Unknown => 8,
+            Kind::Int => 16,
+            Kind::Float => 32,
+            Kind::Bool => 64,
+            Kind::Quotient => 128,
         }
     }
 
@@ -84,11 +95,19 @@ impl Kinds {
         Kinds(self.0 | o.0)
     }
 
+    /// Something, and nothing but `ks`.
+    fn only(self, ks: &[Kind]) -> bool {
+        !self.is_empty() && self.0 & !ks.iter().fold(0, |a, k| a | Self::bit(*k)) == 0
+    }
+
     /// The kind that decides a "may this be something other than a string?" question:
-    /// a non-string anywhere, else an unknown, else a string; only None (or nothing)
-    /// is `None`.
+    /// a non-string anywhere (`NonStr`, whichever it is), else an unknown, else a string;
+    /// only None (or nothing) is `None`.
     pub fn top(self) -> Kind {
-        if self.has(Kind::NonStr) {
+        if [NonStr, Kind::Int, Kind::Float, Kind::Bool, Kind::Quotient]
+            .into_iter()
+            .any(|k| self.has(k))
+        {
             Kind::NonStr
         } else if self.has(Kind::Unknown) {
             Kind::Unknown
@@ -179,20 +198,20 @@ pub const CALLS: &[CallResult] = &[
     call("builtins.repr", Some(Ty::Str), S),
     call("builtins.format", Some(Ty::Str), S),
     call("json.dumps", Some(Ty::Str), S),
-    call("builtins.len", Some(Ty::Int), NonStr)
+    call("builtins.len", Some(Ty::Int), Kind::Int)
         .items(Reduce)
         .driver(),
-    call("builtins.int", Some(Ty::Int), NonStr),
-    call("builtins.hash", Some(Ty::Int), NonStr),
-    call("builtins.id", Some(Ty::Int), NonStr),
-    call("builtins.float", Some(Ty::Float), NonStr),
-    call("builtins.bool", Some(Ty::Bool), NonStr),
-    call("builtins.isinstance", Some(Ty::Bool), NonStr),
-    call("builtins.hasattr", Some(Ty::Bool), NonStr),
-    call("builtins.any", Some(Ty::Bool), NonStr)
+    call("builtins.int", Some(Ty::Int), Kind::Int),
+    call("builtins.hash", Some(Ty::Int), Kind::Int),
+    call("builtins.id", Some(Ty::Int), Kind::Int),
+    call("builtins.float", Some(Ty::Float), Kind::Float),
+    call("builtins.bool", Some(Ty::Bool), Kind::Bool),
+    call("builtins.isinstance", Some(Ty::Bool), Kind::Bool),
+    call("builtins.hasattr", Some(Ty::Bool), Kind::Bool),
+    call("builtins.any", Some(Ty::Bool), Kind::Bool)
         .items(Reduce)
         .driver(),
-    call("builtins.all", Some(Ty::Bool), NonStr)
+    call("builtins.all", Some(Ty::Bool), Kind::Bool)
         .items(Reduce)
         .driver(),
     call("builtins.dict", Some(Ty::Dict), NonStr),
@@ -225,6 +244,16 @@ pub const CALLS: &[CallResult] = &[
     call("json.loads", None, NonStr),
     call("re.sub", None, S),
     call("html.unescape", None, S),
+    call("math.floor", None, Kind::Int),
+    call("math.ceil", None, Kind::Int),
+    call("math.trunc", None, Kind::Int),
+    call("math.isnan", None, Kind::Bool),
+    call("math.isinf", None, Kind::Bool),
+    call("math.sqrt", None, Kind::Float),
+    call("math.exp", None, Kind::Float),
+    call("math.log", None, Kind::Float),
+    call("math.log2", None, Kind::Float),
+    call("math.log10", None, Kind::Float),
     call("math.*", None, NonStr),
 ];
 
@@ -310,9 +339,9 @@ pub const METHODS: &[MethodResult] = &[
     method("decode", On::Other, None, S, true),
     method("split", On::Str, STRS, NonStr, true),
     method("splitlines", On::Str, STRS, NonStr, true),
-    method("count", On::ListOrStr, INT, NonStr, true),
-    method("index", On::ListOrStr, INT, NonStr, true),
-    method("find", On::Str, INT, NonStr, true),
+    method("count", On::ListOrStr, INT, Kind::Int, true),
+    method("index", On::ListOrStr, INT, Kind::Int, true),
+    method("find", On::Str, INT, Kind::Int, true),
     method("items", On::Dict, None, NonStr, true),
     method("union", On::Set, Some(Ty::Set), NonStr, false),
     method("intersection", On::Set, Some(Ty::Set), NonStr, false),
@@ -356,6 +385,24 @@ fn python_value(t: Ty) -> bool {
     kind_of_ty(t) != Kind::Unknown
 }
 
+/// The kind of `l op r`, neither side a string.
+fn arithmetic(op: Operator, l: Kinds, r: Kinds) -> Kind {
+    let whole = |k: Kinds| k.only(&[Kind::Int, Kind::Bool]);
+    let float = |k: Kinds| k.only(&[Kind::Float]);
+    let number = |k: Kinds| k.only(&[Kind::Int, Kind::Bool, Kind::Float]);
+    match op {
+        Operator::Div if float(l) || float(r) || (number(l) && number(r)) => Kind::Float,
+        Operator::Div => Kind::Quotient,
+        Operator::Add | Operator::Sub | Operator::Mult if float(l) || float(r) => Kind::Float,
+        Operator::Add | Operator::Sub | Operator::Mult | Operator::FloorDiv | Operator::Mod
+            if whole(l) && whole(r) =>
+        {
+            Kind::Int
+        }
+        _ => NonStr,
+    }
+}
+
 impl SemanticModel<'_> {
     /// The kinds `e` may evaluate to.
     pub fn value_kinds(&self, e: &Expr) -> Kinds {
@@ -364,20 +411,14 @@ impl SemanticModel<'_> {
 
     /// [`Self::value_kinds`] with `h` names and same-file functions left to go through.
     fn kinds_within(&self, e: &Expr, h: Hops) -> Kinds {
-        match e {
-            Expr::If(i) => self
-                .kinds_within(&i.body, h)
-                .union(self.kinds_within(&i.orelse, h)),
-            _ => Kinds::of(self.value_kind(e, h)),
-        }
-    }
-
-    /// One kind for `e` (an if-expression: the deciding kind of both branches).
-    fn value_kind(&self, e: &Expr, h: Hops) -> Kind {
-        match e {
+        let kind = match e {
             Expr::StringLiteral(_) | Expr::FString(_) => Kind::Str,
             Expr::NoneLiteral(_) => Kind::None,
-            Expr::NumberLiteral(_) | Expr::BooleanLiteral(_) => Kind::NonStr,
+            Expr::NumberLiteral(n) => match n.value {
+                ast::Number::Int(_) => Kind::Int,
+                ast::Number::Float(_) => Kind::Float,
+                ast::Number::Complex { .. } => Kind::NonStr,
+            },
             Expr::List(_)
             | Expr::Tuple(_)
             | Expr::Dict(_)
@@ -385,22 +426,27 @@ impl SemanticModel<'_> {
             | Expr::ListComp(_)
             | Expr::DictComp(_)
             | Expr::SetComp(_) => Kind::NonStr,
-            Expr::Compare(_) => Kind::NonStr,
+            Expr::BooleanLiteral(_) | Expr::Compare(_) => Kind::Bool,
             Expr::UnaryOp(un) => match un.op {
-                ast::UnaryOp::Not => Kind::NonStr,
-                _ if matches!(&*un.operand, Expr::NumberLiteral(_)) => Kind::NonStr,
+                ast::UnaryOp::Not => Kind::Bool,
+                _ if matches!(&*un.operand, Expr::NumberLiteral(_)) => {
+                    return self.kinds_within(&un.operand, h);
+                }
                 _ => self.typed_kind(e),
             },
             Expr::BinOp(b) => {
-                let (l, r) = (self.value_kind(&b.left, h), self.value_kind(&b.right, h));
-                if l == Kind::Str || r == Kind::Str {
-                    return Kind::Str;
+                let (l, r) = (
+                    self.kinds_within(&b.left, h),
+                    self.kinds_within(&b.right, h),
+                );
+                if l.top() == Kind::Str || r.top() == Kind::Str {
+                    return Kinds::of(Kind::Str);
                 }
                 match b.op {
                     // `s * 2` (string repetition) is rare in UDFs; `x * 2` is not.
                     Operator::Add | Operator::Mod | Operator::Mult => {
-                        if l == Kind::NonStr || r == Kind::NonStr {
-                            Kind::NonStr
+                        if l.top() == Kind::NonStr || r.top() == Kind::NonStr {
+                            arithmetic(b.op, l, r)
                         } else {
                             self.typed_kind(e)
                         }
@@ -409,31 +455,36 @@ impl SemanticModel<'_> {
                     | Operator::Div
                     | Operator::FloorDiv
                     | Operator::Pow
-                    | Operator::MatMult => Kind::NonStr,
+                    | Operator::MatMult => arithmetic(b.op, l, r),
                     _ => self.typed_kind(e),
                 }
             }
-            Expr::If(_) => self.kinds_within(e, h).top(),
-            Expr::Call(c) => self.call_kind(e, c, h),
+            Expr::If(i) => {
+                return self
+                    .kinds_within(&i.body, h)
+                    .union(self.kinds_within(&i.orelse, h));
+            }
+            Expr::Call(c) => return self.call_kinds(e, c, h),
             // An item of a list of strings; an item or a slice of a string.
             Expr::Subscript(s)
                 if (!s.slice.is_slice_expr() && self.is_strings(&s.value, h))
-                    || self.value_kind(&s.value, h) == Kind::Str =>
+                    || self.kinds_within(&s.value, h).top() == Kind::Str =>
             {
                 Kind::Str
             }
             Expr::Name(_) => match self.typed_kind(e) {
-                Kind::Unknown => self.held_kind(e, h),
+                Kind::Unknown => return self.held_kinds(e, h),
                 k => k,
             },
             _ => self.typed_kind(e),
-        }
+        };
+        Kinds::of(kind)
     }
 
     /// What a name holds, over every binding that reaches it.
-    fn held_kind(&self, e: &Expr, h: Hops) -> Kind {
+    fn held_kinds(&self, e: &Expr, h: Hops) -> Kinds {
         let Some((reached, h)) = self.hop(e, h) else {
-            return Kind::Unknown;
+            return Kinds::of(Kind::Unknown);
         };
         // Many values that each name many values: one more name at most.
         let h = match reached.len() {
@@ -441,15 +492,12 @@ impl SemanticModel<'_> {
             _ if h.left() > 1 => Hops::ONE,
             _ => h,
         };
-        reached
-            .iter()
-            .fold(Kinds::EMPTY, |acc, r| {
-                acc.union(match r.value {
-                    Some(v) => self.kinds_within(v, h),
-                    None => Kinds::of(Kind::Unknown),
-                })
+        reached.iter().fold(Kinds::EMPTY, |acc, r| {
+            acc.union(match r.value {
+                Some(v) => self.kinds_within(v, h),
+                None => Kinds::of(Kind::Unknown),
             })
-            .top()
+        })
     }
 
     /// Whether `e` is a list of strings a string method made (`x.split(",")`, a name
@@ -484,36 +532,54 @@ impl SemanticModel<'_> {
         })
     }
 
-    fn call_kind(&self, e: &Expr, c: &ast::ExprCall, h: Hops) -> Kind {
+    fn call_kinds(&self, e: &Expr, c: &ast::ExprCall, h: Hops) -> Kinds {
         if let Some(q) = self.qualified_name(&c.func)
             && let Some(r) = call_row(&q)
         {
-            return r.kind;
+            // `round(x, 2)` and `abs(x)` give a value of `x`'s own type.
+            return match (r.name, &*c.arguments.args) {
+                ("builtins.round", [_]) if c.arguments.keywords.is_empty() => Kinds::of(Kind::Int),
+                ("builtins.round" | "builtins.abs", [x, ..]) => {
+                    let k = self.kinds_within(x, h);
+                    if k.only(&[Kind::Int, Kind::Float, Kind::Quotient]) {
+                        k
+                    } else {
+                        Kinds::of(r.kind)
+                    }
+                }
+                _ => Kinds::of(r.kind),
+            };
         }
         if let Some(r) = self.method_row(c) {
-            return r.kind;
+            return Kinds::of(r.kind);
         }
         match self.typed_kind(e) {
-            Kind::Unknown => self.helper_kind(c, h),
-            k => k,
+            Kind::Unknown => self.helper_kinds(c, h),
+            k => Kinds::of(k),
         }
     }
 
-    /// What a direct call of a same-file function returns (`clean(x)`). A decorator may
-    /// change it; one that returns nothing may be a generator.
-    fn helper_kind(&self, c: &ast::ExprCall, h: Hops) -> Kind {
-        let Some((reached, h)) = self.hop(&c.func, h) else {
-            return Kind::Unknown;
+    /// What a call of one same-file function returns (`clean(x)`, `self.clean(x)`). A
+    /// decorator may change it; one that returns nothing may be a generator.
+    fn helper_kinds(&self, c: &ast::ExprCall, h: Hops) -> Kinds {
+        let unknown = Kinds::of(Kind::Unknown);
+        if h.left() == 0 {
+            return unknown;
+        }
+        let called = self.functions_of(&c.func, Hops::ONE);
+        let Some(f) = called.single().filter(|f| !f.decorated()) else {
+            return unknown;
         };
-        let [r] = reached.as_slice() else {
-            return Kind::Unknown;
+        let kinds = match f.func {
+            Func::Def(d) if d.is_async => unknown,
+            Func::Def(d) => self.def_kinds_within(d, h.spent()),
+            Func::Lambda(l) => self.kinds_within(&l.body, h.spent()),
         };
-        self.defs
-            .get(&self.binding(r.binding).stmt_range)
-            .filter(|f| f.decorator_list.is_empty() && !f.is_async)
-            .map(|f| self.def_kinds_within(f, h).top())
-            .filter(|k| *k != Kind::None)
-            .unwrap_or(Kind::Unknown)
+        if kinds.top() == Kind::None {
+            unknown
+        } else {
+            kinds
+        }
     }
 
     /// The oracle's answer: a certain Python value type.
@@ -737,11 +803,76 @@ mod tests {
                 "@d\ndef g(x):\n    return x.upper()\nf = lambda x: g(x)\n",
                 Unknown,
             ),
+            // through further spellings
+            ("g = lambda x: 1.5\nf = lambda x: g(x)\n", NonStr),
+            (
+                "class T:\n    @staticmethod\n    def g(x):\n        return x.upper()\nf = lambda x: T.g(x)\n",
+                Str,
+            ),
+            (
+                "class T:\n    def g(self, x):\n        return self.g(x)\nt = T()\nf = lambda x: t.g(x)\n",
+                Unknown,
+            ),
+            (
+                "def m():\n    def g(x):\n        return len(x)\n    return g\nf = lambda x: m()(x)\n",
+                NonStr,
+            ),
             ("def f(x):\n    return f(x)\n", Unknown),
             ("import re\nf = lambda x: re.sub('a', 'b', x)", Str),
         ];
         for (src, want) in cases {
             assert_eq!(kinds(src), *want, "{src}");
+        }
+    }
+
+    /// Which number: the kinds the returns of the last def / lambda give.
+    #[test]
+    fn number_kinds() {
+        use Kind::*;
+        let cases: &[(&str, &[Kind])] = &[
+            ("lambda x: 0", &[Int]),
+            ("lambda x: -1.5", &[Float]),
+            ("lambda x: x > 1", &[Bool]),
+            ("lambda x: not x", &[Bool]),
+            ("lambda x: 1 if x else 0.0", &[Int, Float]),
+            ("lambda x: len(x) / 2", &[Float]),
+            ("lambda x: x / 2", &[Quotient]),
+            ("lambda x: x * 0.5", &[Float]),
+            ("lambda x: x * 2", &[NonStr]),
+            ("lambda x: len(x) * 2", &[Int]),
+            ("lambda x: len(x) // 2", &[Int]),
+            ("lambda x: 2 ** len(x)", &[NonStr]),
+            ("lambda x: round(x)", &[Int]),
+            ("lambda x: round(x, 2)", &[NonStr]),
+            ("lambda x: round(x / 3, 2)", &[Quotient]),
+            ("lambda x: round(float(x), 2)", &[Float]),
+            ("lambda x: abs(float(x))", &[Float]),
+            ("lambda x: math.floor(x)", &[Int]),
+            ("lambda x: math.sqrt(x)", &[Float]),
+            ("lambda x: math.gcd(x, 2)", &[NonStr]),
+            ("lambda x: x", &[Unknown]),
+        ];
+        for (src, want) in cases {
+            let full = format!("import math\nf = {src}\n");
+            let m = ruff_python_parser::parse_module(&full)
+                .expect("valid test source")
+                .into_syntax();
+            let model = build_model(
+                &m,
+                TextSize::of(full.as_str()),
+                SemanticOptions::default(),
+                &NoSummaries,
+            );
+            let Some(Stmt::Assign(a)) = m.body.last() else {
+                panic!("{src}");
+            };
+            let Expr::Lambda(l) = &*a.value else {
+                panic!("{src}");
+            };
+            let want = want
+                .iter()
+                .fold(Kinds::EMPTY, |a, k| a.union(Kinds::of(*k)));
+            assert_eq!(model.lambda_return_kinds(l), want, "{src}");
         }
     }
 

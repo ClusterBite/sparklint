@@ -17,6 +17,7 @@ use super::Rule;
 use super::describe::{self, short};
 use super::helpers::*;
 use super::msg::Msg;
+use super::pulls::{self, PullSites, RowLoop};
 use super::truth_use::TruthUse;
 use crate::checker::{Checker, Node};
 use crate::diagnostic::{Edit, Fix, Severity};
@@ -32,11 +33,18 @@ pub const RULES: &[Rule] = &[
     Rule::new("ACT004")
         .stmt(act004_stmt)
         .expr(act004_expr)
+        .finish(finish_row_loops)
         .msgs(&[ACT004, ACT004_N_PLUS_ONE, ACT004_PER_KEY]),
     Rule::new("ACT006")
         .call(act006_call)
         .expr(act006_expr)
-        .msgs(&[ACT006, ACT006_HELD, ACT006_RDD]),
+        .msgs(&[
+            ACT006,
+            ACT006_HELD,
+            ACT006_EXPECTED,
+            ACT006_METADATA,
+            ACT006_RDD,
+        ]),
     Rule::new("ACT007")
         .stmt(act007_stmt)
         .call(act007_call)
@@ -166,8 +174,8 @@ pub fn collect_unbounded(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     {
         return;
     }
-    let (recv, t) = (sc.receiver, sc.receiver_ty);
-    let (m, sev) = if t.facts.reduced {
+    let recv = sc.receiver;
+    let (m, sev) = if sc.receiver_ty.size().cut_down() {
         (&ACT002_REDUCED, Severity::Info)
     } else {
         (&ACT002, Severity::Warning)
@@ -247,21 +255,18 @@ fn body_has_action(ch: &Checker, body: &[Stmt]) -> bool {
     v.found
 }
 
-/// Describe a driver-side row iteration source, if `iter` is one, with its overlap
-/// site and what one row stands for: the name holding the rows when they come through one (the rows may serve
-/// other uses too), the `.collect()` / `.toPandas()` call that pulls them otherwise.
-fn row_iteration_source(ch: &Checker, iter: &Expr) -> Option<(String, TextRange, PerKey)> {
-    let hit =
-        (ch.model.pulled_rows(iter).into_iter()).find(|p| p.holds.rows() && !p.fits_driver())?;
+/// A driver-side row iteration source, if `iter` is one: how a message names it, the
+/// pulls whose rows it walks and what one row stands for. With several pulls, one that
+/// has all its rows decides: the loop is as long as the longest of them.
+fn row_iteration_source(ch: &Checker, iter: &Expr) -> Option<(String, PullSites, PerKey)> {
+    let mut ways = ch.model.pulled_rows(iter);
+    ways.retain(|p| p.holds.rows() && !p.fits_driver());
+    let hit = (ways.iter())
+        .find(|p| p.size.per_key() == PerKey::No)
+        .or(ways.first())?;
     // `enumerate(x)` / `zip(x, ..)` / `list(x)` / `sorted(x)` iterate `x`.
     let i = hit.path.iter().position(|(s, _)| *s != PathStep::Wrap);
     let iterated = i.map_or(hit.at, |i| hit.path[i].1);
-    let name = hit
-        .path
-        .iter()
-        .find(|(s, _)| matches!(s, PathStep::Name(_)))
-        .map(|(_, e)| *e);
-    let site = name.unwrap_or(hit.pull.map_or(hit.at, |p| p.call)).range();
     let desc = match i.map(|i| hit.path[i].0) {
         // `pdf.iterrows()` / `.to_dict("records")` / `table.to_pylist()`.
         Some(PathStep::FrameRows) => describe::call(ch, iterated),
@@ -273,7 +278,8 @@ fn row_iteration_source(ch: &Checker, iter: &Expr) -> Option<(String, TextRange,
         _ if hit.pull.is_some() => format!("for row in {}", describe::call(ch, iterated)),
         _ => name_source(ch, iterated),
     };
-    Some((desc, site, hit.size.per_key()))
+    let pulls = PullSites::of(ch.model, &ways);
+    Some((desc, pulls, hit.size.per_key()))
 }
 
 /// How the rows behind a name were pulled: `rows from df.collect()` when every binding
@@ -305,25 +311,35 @@ fn name_source(ch: &Checker, name: &Expr) -> String {
 }
 
 fn report_row_iteration(ch: &mut Checker, iter: &Expr, body: Option<&[Stmt]>) {
-    let Some((desc, site, per_key)) = row_iteration_source(ch, iter) else {
+    let Some((desc, pulls, per_key)) = row_iteration_source(ch, iter) else {
         return;
     };
     // The rules of a pipeline's expectations are a Python dict by definition.
     if ch.model.makes_expectations(iter.start()) {
         return;
     }
-    let (m, sev) = if body.is_some_and(|b| body_has_action(ch, b)) {
+    let job_per_row = body.is_some_and(|b| body_has_action(ch, b));
+    let (m, sev) = if job_per_row {
         (&ACT004_N_PLUS_ONE, Severity::Warning)
     } else if per_key != PerKey::No {
         (&ACT004_PER_KEY, Severity::Info)
     } else {
         (&ACT004, Severity::Warning)
     };
-    ch.report(
-        msg!(m, iter.range(), source = desc)
-            .with_site(site)
-            .with_severity(sev),
-    );
+    let finding = msg!(m, iter.range(), source = desc).with_severity(sev);
+    ch.state.row_loops.push(RowLoop {
+        pulls,
+        job_per_row,
+        finding,
+    });
+}
+
+/// One finding per pull ([`pulls::once_per_pull`]).
+fn finish_row_loops(ch: &mut Checker) {
+    let loops = std::mem::take(&mut ch.state.row_loops);
+    for d in pulls::once_per_pull(loops) {
+        ch.report(d);
+    }
 }
 
 pub fn driver_row_iteration_for(ch: &mut Checker, f: &ast::StmtFor) {
@@ -358,6 +374,18 @@ const ACT006_HELD: Msg = Msg::new(
     "{call} is only used as an emptiness check — use {receiver}.isEmpty() (stops at the first row).",
 )
 .help(ACT006_HELP);
+const ACT006_EXPECTED: Msg = Msg::new(
+    "ACT006",
+    "expected-empty",
+    "{call} checks that there are no rows — isEmpty() would read all the input as well when there are none.",
+)
+.help("Fine to keep: isEmpty() stops early only when it finds a row. Each check of this kind is a full pass over the frame, so put several in one aggregate: df.agg(F.count_if(cond1), F.count_if(cond2)) (count_if needs Spark 3.5+).");
+const ACT006_METADATA: Msg = Msg::new(
+    "ACT006",
+    "metadata-count",
+    "{call} used as an emptiness check: a short job while the count comes from the table's file metadata.",
+)
+.help("Fine to keep; it reads every row once a filter or a join is added before it, where isEmpty() (Spark 3.3+) still stops at the first row.");
 const ACT006_RDD: Msg = Msg::new(
     "ACT006",
     "rdd-is-empty",
@@ -445,12 +473,44 @@ fn with_fix(d: crate::Diagnostic, fix: Option<Fix>) -> crate::Diagnostic {
     }
 }
 
-fn emptiness_finding(ch: &Checker, recv: &Expr, range: TextRange) -> crate::Diagnostic {
-    let (count, receiver) = (
-        describe::method(ch, recv, "count", None),
-        describe::receiver(ch, recv),
-    );
-    msg!(ACT006, range, count, receiver)
+/// An emptiness check for which `isEmpty()` saves nothing: info, with the reason.
+/// `from_metadata`: the count reads no rows; `expects_none`: the code goes on only when
+/// there is no row, and then `isEmpty()` looks through all of them too.
+fn no_gain(
+    range: TextRange,
+    call: &str,
+    from_metadata: bool,
+    expects_none: bool,
+) -> Option<crate::Diagnostic> {
+    let d = if from_metadata {
+        msg!(ACT006_METADATA, range, call)
+    } else if expects_none {
+        msg!(ACT006_EXPECTED, range, call)
+    } else {
+        return None;
+    };
+    Some(d.with_severity(Severity::Info))
+}
+
+/// Reports the emptiness check `expr` of `recv.count()`; `empty`: it is true when there is
+/// no row. Not when the count fills a cache that is read later: `isEmpty()` would leave
+/// the rest of that work to the next reader.
+fn report_emptiness(ch: &mut Checker, recv: &Expr, expr: &Expr, empty: bool, fixable: bool) {
+    if fills_cache(ch, recv) {
+        return;
+    }
+    let count = describe::method(ch, recv, "count", None);
+    let from_metadata = ch.model.counted_from_metadata(recv);
+    let expects_none = ch.required(expr) == Some(empty);
+    let range = expr.range();
+    let d = no_gain(range, &count, from_metadata, expects_none).unwrap_or_else(|| {
+        let receiver = describe::receiver(ch, recv);
+        msg!(ACT006, range, count, receiver)
+    });
+    let fix = (fixable && (from_metadata || !expects_none))
+        .then(|| is_empty_fix(ch, recv, empty, range))
+        .flatten();
+    ch.report(with_fix(d, fix));
 }
 
 pub fn count_compare(ch: &mut Checker, c: &ast::ExprCompare, expr: &Expr) {
@@ -461,9 +521,7 @@ pub fn count_compare(ch: &mut Checker, c: &ast::ExprCompare, expr: &Expr) {
         let Some(empty) = compare_emptiness(ch, c, operand.range()) else {
             continue;
         };
-        let fix = is_empty_fix(ch, recv, empty, expr.range());
-        let d = emptiness_finding(ch, recv, expr.range());
-        ch.report(with_fix(d, fix));
+        report_emptiness(ch, recv, expr, empty, true);
         return;
     }
 }
@@ -475,9 +533,7 @@ pub fn not_count(ch: &mut Checker, u: &ast::ExprUnaryOp, expr: &Expr) {
     let Some(recv) = df_count_call(ch, &u.operand) else {
         return;
     };
-    let fix = is_empty_fix(ch, recv, true, expr.range());
-    let d = emptiness_finding(ch, recv, expr.range());
-    ch.report(with_fix(d, fix));
+    report_emptiness(ch, recv, expr, true, true);
 }
 
 pub fn count_in_bool_context(ch: &mut Checker, expr: &Expr) {
@@ -491,14 +547,8 @@ pub fn count_in_bool_context(ch: &mut Checker, expr: &Expr) {
     let Some(TruthUse::Test { named }) = ch.truth_use(expr) else {
         return;
     };
-    let d = emptiness_finding(ch, recv, expr.range());
     // Through a walrus the count is also kept in a name: no rewrite of the value.
-    if named {
-        ch.report(d);
-        return;
-    }
-    let fix = is_empty_fix(ch, recv, false, expr.range());
-    ch.report(with_fix(d, fix));
+    report_emptiness(ch, recv, expr, false, !named);
 }
 
 pub fn rdd_is_empty(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
@@ -544,6 +594,7 @@ pub fn init_count_vars(ch: &mut Checker) {
             call: describe::method(ch, recv, "count", None),
             uses: 0,
             emptiness_uses: 0,
+            expects_none: false,
             logging_uses: 0,
         };
         ch.state.count_vars.insert(i as u32, cv);
@@ -565,9 +616,18 @@ pub fn count_var_use(ch: &mut Checker, n: &ast::ExprName, expr: &Expr) {
         return;
     }
     // Compared with 0 / 1, tested or converted to bool: an emptiness check.
-    let emptiness = match ch.parent() {
-        Some(Node::Expr(Expr::Compare(c))) => compare_emptiness(ch, c, expr.range()).is_some(),
-        _ => ch.truth_use(expr).is_some(),
+    let (emptiness, expects_none) = match ch.parent() {
+        Some(Node::Expr(check @ Expr::Compare(c))) => {
+            let empty = compare_emptiness(ch, c, expr.range());
+            (
+                empty.is_some(),
+                empty.is_some() && ch.required(check) == empty,
+            )
+        }
+        _ => (
+            ch.truth_use(expr).is_some(),
+            ch.required(expr) == Some(false),
+        ),
     };
     let logging = !emptiness && inside_logging_sink(ch, expr);
     for b in reaching {
@@ -576,6 +636,7 @@ pub fn count_var_use(ch: &mut Checker, n: &ast::ExprName, expr: &Expr) {
             if emptiness {
                 cv.emptiness_uses += 1;
             }
+            cv.expects_none |= expects_none;
             if logging {
                 cv.logging_uses += 1;
             }
@@ -590,14 +651,15 @@ pub fn finish_count_vars(ch: &mut Checker) {
         if v.uses == 0 {
             continue;
         }
+        if v.fills_cache {
+            continue;
+        }
         if v.emptiness_uses == v.uses {
-            ch.report(msg!(
-                ACT006_HELD,
-                v.call_range,
-                call = v.call,
-                receiver = v.recv
-            ));
-        } else if v.logging_uses == v.uses && !v.fills_cache {
+            let d = no_gain(v.call_range, &v.call, v.from_metadata, v.expects_none);
+            ch.report(d.unwrap_or_else(|| {
+                msg!(ACT006_HELD, v.call_range, call = v.call, receiver = v.recv)
+            }));
+        } else if v.logging_uses == v.uses {
             ch.report(logged(v.call_range, v.call, v.from_metadata));
         }
     }

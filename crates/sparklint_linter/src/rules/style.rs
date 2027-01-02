@@ -2,7 +2,7 @@
 
 use ruff_python_ast::Stmt;
 use ruff_text_size::TextRange;
-use sparklint_semantic::{BindingKind, MODULE_SCOPE};
+use sparklint_semantic::{BindingKind, MODULE_SCOPE, ScopeKind};
 
 use super::Rule;
 use super::msg::Msg;
@@ -128,6 +128,10 @@ fn rename_fix(
         .iter()
         .enumerate()
         .find(|(_, b)| b.kind == BindingKind::Import && b.range == binding_range)?;
+    // In a class body the name is an attribute: `self.f`, `Job.f`, also in other files.
+    if model.scope(model.binding(id as u32).scope).kind == ScopeKind::Class {
+        return None;
+    }
     let mut edits = vec![if has_alias {
         Edit::replace(binding_range, new)
     } else {
@@ -140,6 +144,15 @@ fn rename_fix(
         }
         edits.push(Edit::replace(u.range, new));
     }
+    // The old name read above the import (cells run out of order): it would be left behind.
+    let old = ch.slice(binding_range);
+    if model.unbound_uses().any(|u| ch.slice(u.range) == old) {
+        return None;
+    }
+    // The new name read as something that an `import *` brings.
+    if model.star_has(new) && model.unbound_uses().any(|u| ch.slice(u.range) == new) {
+        return None;
+    }
     // Shadowing in nested scopes makes renaming unsafe.
     if model
         .bindings()
@@ -148,5 +161,12 @@ fn rename_fix(
     {
         return None;
     }
-    Some(Fix::safe(format!("Rename to `{new}`"), edits))
+    // Another file can use the name too: a notebook that runs this one (`%run`), or a module
+    // with `from this_file import *`. A name imported inside a function is seen by nobody else.
+    let title = format!("Rename to `{new}`");
+    Some(if model.binding(id as u32).scope == MODULE_SCOPE {
+        Fix::unsafe_(title, edits)
+    } else {
+        Fix::safe(title, edits)
+    })
 }

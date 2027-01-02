@@ -360,6 +360,85 @@ pub fn canonical_qualified(q: &str) -> String {
     q.to_string()
 }
 
+/// `__all__` of `pyspark`: what a rule can ask about.
+const PYSPARK: &[&str] = &[
+    "SparkConf",
+    "SparkContext",
+    "SparkFiles",
+    "RDD",
+    "StorageLevel",
+    "Broadcast",
+    "Accumulator",
+    "AccumulatorParam",
+    "TaskContext",
+];
+
+/// `__all__` of `pyspark.sql`.
+const PYSPARK_SQL: &[&str] = &[
+    "SparkSession",
+    "SQLContext",
+    "HiveContext",
+    "UDFRegistration",
+    "UDTFRegistration",
+    "DataFrame",
+    "GroupedData",
+    "Column",
+    "Catalog",
+    "Observation",
+    "Row",
+    "DataFrameNaFunctions",
+    "DataFrameStatFunctions",
+    "VariantVal",
+    "Window",
+    "WindowSpec",
+    "DataFrameReader",
+    "DataFrameWriter",
+    "DataFrameWriterV2",
+    "MergeIntoWriter",
+    "PandasCogroupedOps",
+];
+
+/// `__all__` of `pyspark.sql.streaming`: what a rule can ask about.
+const PYSPARK_SQL_STREAMING: &[&str] = &[
+    "StreamingQuery",
+    "StreamingQueryManager",
+    "StreamingQueryListener",
+    "DataStreamReader",
+    "DataStreamWriter",
+];
+
+/// The full name of `name` after `from module import *` of a Spark module (canonical),
+/// when the module has it.
+pub(crate) fn star_member(module: &str, name: &str) -> Option<String> {
+    match module {
+        // The deprecated spellings are no longer in the function list.
+        "pyspark.sql.functions" => (api().function(name).is_some()
+            || matches!(name, "countDistinct" | "sumDistinct"))
+        .then(|| format!("{module}.{name}")),
+        "delta" | "delta.tables" => {
+            (name == "DeltaTable").then(|| "delta.tables.DeltaTable".to_string())
+        }
+        "pyspark.sql.types" => (name.ends_with("Type")
+            || matches!(name, "StructField" | "Row" | "VariantVal"))
+        .then(|| canonical_qualified(&format!("{module}.{name}"))),
+        "pyspark.sql.context" if name == "HiveContext" => Some("pyspark.sql.HiveContext".into()),
+        "pyspark" | "pyspark.sql" | "pyspark.sql.streaming" => {
+            let names = match module {
+                "pyspark" => PYSPARK,
+                "pyspark.sql" => PYSPARK_SQL,
+                _ => PYSPARK_SQL_STREAMING,
+            };
+            names.contains(&name).then(|| format!("{module}.{name}"))
+        }
+        // `pyspark.sql.window.Window`: a class by the module that defines it.
+        _ => {
+            let there = format!("{module}.{name}");
+            let public = canonical_qualified(&there);
+            (public != there && public.rsplit('.').next() == Some(name)).then_some(public)
+        }
+    }
+}
+
 /// Type of a value denoted by a (canonical) qualified name used as an *expression*
 /// (not called), e.g. `pyspark.sql.SparkSession.builder`.
 pub fn qualified_value_type(q: &str) -> Option<Ty> {

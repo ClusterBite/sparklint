@@ -300,9 +300,11 @@ pub fn column_eq_none(ch: &mut Checker, c: &ast::ExprCompare, expr: &Expr) {
     let method = if null { "isNull" } else { "isNotNull" };
     let replacement = format!("{}.{method}()", paren_src(ch, col));
     let (m, fix) = match op {
+        // Unsafe although it is what was meant: the filter that kept nothing now keeps rows,
+        // so the job writes something else.
         CmpOp::Eq | CmpOp::NotEq => (
             if null { &COR001_EQ } else { &COR001_NE },
-            Fix::safe(
+            Fix::unsafe_(
                 format!("Replace with `.{method}()`"),
                 vec![Edit::replace(expr.range(), replacement)],
             ),
@@ -401,9 +403,9 @@ fn is_always_column_expr(ch: &Checker, e: &Expr) -> bool {
     match e {
         Expr::Name(_) => false,
         Expr::Call(c) => spark_api_call(ch, c),
-        Expr::Attribute(a) => {
-            !matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "self" || n.id.as_str() == "cls")
-        }
+        // `df.x`. What a class of the project holds (`self.x`, `job.x`) is typed by an
+        // annotation or a value, and `job.x is None` is the normal Optional check.
+        Expr::Attribute(a) => ch.model.ty_of(&a.value).ty.is_spark(),
         _ => true,
     }
 }

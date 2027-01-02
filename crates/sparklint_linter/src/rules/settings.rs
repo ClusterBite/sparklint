@@ -468,7 +468,10 @@ fn loop_pairs<'e>(ch: &Checker<'e>, k: &Expr, v: &Expr) -> Option<Vec<(&'e Expr,
 /// `config(map={...})` / `SparkConf().setAll([...])`). This is the one matcher for
 /// Spark config writes: rules learn about config only through it and [`timeline`].
 pub(crate) fn writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write> {
-    let mut ws = matched_writes(ch, c, expr);
+    let mut ws: Vec<Write> = matched_writes(ch, c, expr)
+        .into_iter()
+        .map(|m| m.write)
+        .collect();
     if ws.iter().any(|w| !w.via.is_runtime()) {
         let target = configured_object(ch, expr);
         for w in ws.iter_mut().filter(|w| !w.via.is_runtime()) {
@@ -497,32 +500,44 @@ fn configured_object(ch: &Checker, expr: &Expr) -> Option<TextRange> {
     }
 }
 
-fn matched_writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write> {
-    let at = method_range(expr);
-    let pair = |via: Via, k: Option<&Expr>, v: Option<&Expr>| -> Vec<Write> {
-        // `for k, v in SETTINGS.items(): spark.conf.set(k, v)`: one write per item.
-        if let (Some(k), Some(v)) = (k, v)
-            && let Some(items) = loop_pairs(ch, k, v)
-        {
-            return items
-                .into_iter()
-                .filter_map(|(k, v)| {
-                    let name = key_text(ch, k)?;
-                    Some(Write {
-                        key: catalogue::fold(&name),
-                        name,
-                        value: value_text(ch, v),
-                        unset: false,
-                        via,
-                        at,
-                        target: None,
-                        reset_all: false,
-                    })
-                })
-                .collect();
+/// A [`Write`] with the expressions it was read from.
+struct Matched<'e> {
+    write: Write,
+    /// The key and the value as written (`None` for an unset and SQL text).
+    spelled: Option<(&'e Expr, &'e Expr)>,
+}
+
+impl From<Write> for Matched<'_> {
+    fn from(write: Write) -> Self {
+        Matched {
+            write,
+            spelled: None,
         }
-        match (k.and_then(|k| key_text(ch, k)), v) {
-            (Some(name), Some(v)) => vec![Write {
+    }
+}
+
+/// Where a builder / `SparkConf` call writes the setting `key` (any casing): the key and
+/// the value of each write as written, for a question the constant text does not answer
+/// (every text a value can have; whether the entry of a dict is there whichever way the
+/// file runs). Not `spark.conf.set(..)`: a session that runs keeps its launch settings.
+pub(crate) fn launch_writes<'e>(
+    ch: &Checker<'e>,
+    c: &'e ast::ExprCall,
+    expr: &'e Expr,
+    key: &str,
+) -> Vec<(&'e Expr, &'e Expr)> {
+    matched_writes(ch, c, expr)
+        .into_iter()
+        .filter(|m| !m.write.via.is_runtime() && m.write.key == key)
+        .filter_map(|m| m.spelled)
+        .collect()
+}
+
+fn matched_writes<'e>(ch: &Checker<'e>, c: &'e ast::ExprCall, expr: &'e Expr) -> Vec<Matched<'e>> {
+    let at = method_range(expr);
+    let pair = |via: Via, k: Option<&'e Expr>, v: Option<&'e Expr>| -> Vec<Matched<'e>> {
+        let written = |name: String, k: &'e Expr, v: &'e Expr| Matched {
+            write: Write {
                 key: catalogue::fold(&name),
                 name,
                 value: value_text(ch, v),
@@ -531,7 +546,20 @@ fn matched_writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write> {
                 at,
                 target: None,
                 reset_all: false,
-            }],
+            },
+            spelled: Some((k, v)),
+        };
+        // `for k, v in SETTINGS.items(): spark.conf.set(k, v)`: one write per item.
+        if let (Some(k), Some(v)) = (k, v)
+            && let Some(items) = loop_pairs(ch, k, v)
+        {
+            return items
+                .into_iter()
+                .filter_map(|(k, v)| Some(written(key_text(ch, k)?, k, v)))
+                .collect();
+        }
+        match (k.and_then(|k| Some((key_text(ch, k)?, k))), v) {
+            (Some((name, k)), Some(v)) => vec![written(name, k, v)],
             _ => Vec::new(),
         }
     };
@@ -547,7 +575,7 @@ fn matched_writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write> {
                 .arg(0, "key")
                 .and_then(|k| key_text(ch, k))
                 .map(|name| {
-                    vec![Write {
+                    vec![Matched::from(Write {
                         key: catalogue::fold(&name),
                         name,
                         value: None,
@@ -556,7 +584,7 @@ fn matched_writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write> {
                         at,
                         target: None,
                         reset_all: false,
-                    }]
+                    })]
                 })
                 .unwrap_or_default(),
             (Ty::SessionBuilder, "config") => {
@@ -587,7 +615,7 @@ fn matched_writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write> {
                 // (Spark then falls back to the value the session was launched with, which
                 // is the default unless a builder set the key).
                 if q.reset_all() {
-                    return vec![Write {
+                    return vec![Matched::from(Write {
                         key: String::new(),
                         name: String::new(),
                         value: None,
@@ -596,10 +624,10 @@ fn matched_writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write> {
                         at,
                         target: None,
                         reset_all: true,
-                    }];
+                    })];
                 }
                 if let Some(name) = q.reset_key() {
-                    return vec![Write {
+                    return vec![Matched::from(Write {
                         key: catalogue::fold(&name),
                         name,
                         value: None,
@@ -608,11 +636,11 @@ fn matched_writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write> {
                         at,
                         target: None,
                         reset_all: false,
-                    }];
+                    })];
                 }
                 q.set_pair()
                     .and_then(|p| {
-                        Some(vec![Write {
+                        Some(vec![Matched::from(Write {
                             key: catalogue::fold(&p.key),
                             name: p.key,
                             value: Some(p.value?),
@@ -621,7 +649,7 @@ fn matched_writes(ch: &Checker, c: &ast::ExprCall, expr: &Expr) -> Vec<Write> {
                             at,
                             target: None,
                             reset_all: false,
-                        }])
+                        })])
                     })
                     .unwrap_or_default()
             }

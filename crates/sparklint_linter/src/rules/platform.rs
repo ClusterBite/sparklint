@@ -8,13 +8,14 @@ use sparklint_semantic::Hops;
 use sparklint_semantic::chain::{End, Tree, Walk};
 use sparklint_semantic::columns::ColumnRefs;
 use sparklint_semantic::pulled::Holds;
-use sparklint_semantic::{CatalogListing, ScopeKind, Ty, condition, str_literal};
+use sparklint_semantic::{CatalogListing, Ty, condition, is_main_guard, str_literal};
 
 use super::Rule;
 use super::describe;
 use super::exec_context::{Probe, Run};
 use super::helpers::*;
 use super::msg::Msg;
+use super::session_master::{SessionMaster, session_master};
 use crate::checker::{Checker, Node};
 use crate::diagnostic::{Diagnostic, Edit, Fix, Severity};
 use crate::fix_text::{Named, fresh_name, one_line};
@@ -112,8 +113,6 @@ pub(super) fn walk_stmt_exprs<'a>(stmt: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
 /// What ties a file to a cluster of its own, whatever platform it is moved to.
 #[derive(Debug, Default)]
 pub(crate) struct OwnCluster {
-    /// The file sets a master, known or not.
-    sets_master: bool,
     /// The file brings its own Spark ([`installs_spark`]), or its driver answers on
     /// `localhost` only, whichever way it runs: no executor on another machine could
     /// reach it. Not a file that uses `dbutils`: that one runs on Databricks.
@@ -121,10 +120,6 @@ pub(crate) struct OwnCluster {
     /// Code that runs in AWS Glue only ([`needing`] `awsglue`): that library runs nowhere
     /// else.
     glue: Vec<TextRange>,
-    /// Every master the file sets is a local one (`local`, `local[2]`), and it sets one
-    /// whichever way it runs ([`on_every_path`]); without one, the file brings its own
-    /// Spark ([`installs_spark`]).
-    local_master: bool,
     /// RDDs a context makes for something else than the RDD-only libraries.
     other_rdds: bool,
     /// Arguments of the RDD-only libraries: `pyspark.mllib`, DStreams.
@@ -171,20 +166,15 @@ fn on_one_machine(ch: &Checker, c: &ast::ExprCall) -> bool {
 
 impl OwnCluster {
     fn read(ch: &Checker) -> Self {
-        let mut masters: Vec<(TextRange, bool)> = Vec::new();
-        let (mut rdds, mut starts) = (Vec::new(), Vec::new());
+        let mut rdds = Vec::new();
         let (mut local_drivers, mut dbutils) = (Vec::new(), false);
         let (mut rdd_only, mut one_machine, mut scores) = (Vec::new(), Vec::new(), Vec::new());
         for stmt in &ch.module.body {
             walk_stmt_exprs(stmt, &mut |e| {
                 dbutils |= e.is_name_expr() && ch.model.ty_of(e).ty == Ty::DbUtils;
                 let Expr::Call(c) = e else { return };
-                if let Some(m) = master_set(ch, c) {
-                    let local = |m: String| m.trim().to_ascii_lowercase().starts_with("local");
-                    masters.push((c.range(), ch.model.exact_text(m).is_some_and(local)));
-                }
                 if local_driver(ch, c) {
-                    local_drivers.push(c.range());
+                    local_drivers.push(c.end());
                 }
                 if let Expr::Attribute(a) = &*c.func {
                     let made = || ch.model.ty_of(e);
@@ -193,9 +183,6 @@ impl OwnCluster {
                         && !made().size().fits_driver()
                     {
                         rdds.push(c.range());
-                    }
-                    if a.attr.as_str() == "getOrCreate" {
-                        starts.push(e);
                     }
                 }
                 if ch
@@ -218,102 +205,19 @@ impl OwnCluster {
         if !one_machine.is_empty() {
             one_machine.append(&mut scores);
         }
-        let local: Vec<TextRange> = masters.iter().map(|(at, _)| *at).collect();
-        // A session started in another function than the one with the master. One the
-        // module itself starts is running already: `getOrCreate()` returns it.
-        let model = ch.model;
-        let scope = |at: TextRange| model.function_scope_at(at.start());
-        let of_module = |s| model.scope(s).kind == ScopeKind::Module;
-        let bare_start = starts.iter().any(|e| {
-            !(local.iter()).any(|m| of_module(scope(*m)) || scope(*m) == scope(e.range()))
-                && names_no_master(ch, e)
-        });
-        let own_spark =
-            !dbutils && (installs_spark(ch) || on_every_path(&ch.module.body, &local_drivers));
+        let own_spark = !dbutils && (installs_spark(ch) || ch.model.on_every_way(&local_drivers));
         OwnCluster {
-            sets_master: !masters.is_empty(),
             own_spark,
             glue: if dbutils {
                 Vec::new()
             } else {
                 needing(ch, "awsglue")
             },
-            local_master: if masters.is_empty() {
-                own_spark
-            } else {
-                masters.iter().all(|(_, local)| *local)
-                    && !bare_start
-                    && on_every_path(&ch.module.body, &local)
-            },
             other_rdds: rdds.iter().any(|r| !feeds(ch, *r, &rdd_only)),
             rdd_only,
             one_machine,
         }
     }
-}
-
-/// Whether `body` reaches one of the calls `sites` whichever way it runs: not one that
-/// only one side of an `if` has (`if dev: builder = builder.master("local[*]")`), where
-/// the other side runs on a cluster. A function counts as run.
-fn on_every_path(body: &[Stmt], sites: &[TextRange]) -> bool {
-    body.iter().any(|s| {
-        let has = |r: TextRange| sites.iter().any(|m| r.contains_range(*m));
-        if !has(s.range()) {
-            return false;
-        }
-        match s {
-            Stmt::If(i) if is_main_guard(&i.test) => on_every_path(&i.body, sites),
-            Stmt::If(i) => {
-                has(i.test.range())
-                    || (i.elif_else_clauses.last().is_some_and(|c| c.test.is_none())
-                        && on_every_path(&i.body, sites)
-                        && (i.elif_else_clauses.iter()).all(|c| on_every_path(&c.body, sites)))
-            }
-            Stmt::FunctionDef(f) => on_every_path(&f.body, sites),
-            Stmt::ClassDef(c) => on_every_path(&c.body, sites),
-            Stmt::With(w) => {
-                w.items.iter().any(|i| has(i.range())) || on_every_path(&w.body, sites)
-            }
-            Stmt::For(f) => on_every_path(&f.body, sites),
-            Stmt::While(w) => on_every_path(&w.body, sites),
-            Stmt::Try(t) => on_every_path(&t.body, sites) || on_every_path(&t.finalbody, sites),
-            Stmt::Match(_) => false,
-            _ => {
-                // `b.master("local") if dev else b`
-                let mut chosen: Vec<TextRange> = Vec::new();
-                walk_stmt_exprs(s, &mut |e| {
-                    if let Expr::If(i) = e
-                        && has(i.body.range()) != has(i.orelse.range())
-                    {
-                        chosen.push(i.range());
-                    }
-                });
-                sites.iter().any(|m| {
-                    s.range().contains_range(*m) && !chosen.iter().any(|c| c.contains_range(*m))
-                })
-            }
-        }
-    })
-}
-
-/// `__name__ == "__main__"`: true when the file is run, which is what it is read for.
-fn is_main_guard(test: &Expr) -> bool {
-    matches!(test, Expr::Compare(c)
-        if c.operands.iter().any(|o| matches!(o, Expr::Name(n) if n.id.as_str() == "__name__")))
-}
-
-/// Whether the session start `e` = `<builder>.getOrCreate()` shows all of its settings and
-/// no master among them.
-fn names_no_master(ch: &Checker, e: &Expr) -> bool {
-    let steps = ch.model.chain(e, Walk::DEFAULT, &mut |s| match s {
-        Expr::Call(c) => Some(&*c.func.as_attribute_expr()?.value),
-        Expr::Attribute(a) => Some(&*a.value),
-        _ => None,
-    });
-    !steps.any_step(&mut |s| {
-        matches!(s, Expr::Call(c) if master_set(ch, c).is_some()
-            || c.arguments.find_keyword("conf").is_some())
-    })
 }
 
 /// Whether a file sets up Spark on the machine it runs on: it looks for an installation
@@ -402,66 +306,43 @@ fn needing(ch: &Checker, package: &str) -> Vec<TextRange> {
     v.out
 }
 
-/// The master a call sets: `builder.master("local")`, `SparkConf().setMaster(..)`,
-/// `config("spark.master", ..)` / `set(..)`, `SparkContext("local[2]")`.
-fn master_set<'a>(ch: &Checker, c: &'a ast::ExprCall) -> Option<&'a Expr> {
-    let args = &c.arguments;
-    // `make_conf(master="local[*]")`: a helper that hands it on.
-    if let Some(k) = args.find_keyword("master") {
-        return Some(&k.value);
-    }
-    if let Expr::Attribute(a) = &*c.func {
-        let value = match a.attr.as_str() {
-            "master" | "setMaster" => args.args.first(),
-            "config" | "set"
-                if args
-                    .args
-                    .first()
-                    .and_then(|k| ch.model.exact_text(k))
-                    .is_some_and(|k| k.eq_ignore_ascii_case("spark.master")) =>
-            {
-                args.args.get(1)
-            }
-            _ => None,
-        };
-        if value.is_some() {
-            return value;
-        }
-    }
-    let q = ch.model.qualified_name(&c.func)?;
-    (q == "pyspark.SparkContext")
-        .then(|| args.find_argument_value("master", 0))
-        .flatten()
+fn own_cluster<'c>(ch: &'c Checker) -> &'c OwnCluster {
+    ch.state.own_cluster.get_or_init(|| OwnCluster::read(ch))
 }
 
 /// Whether the file is written to start a session of its own: it sets the master, or
 /// brings its own Spark.
 pub(crate) fn starts_own_session(ch: &Checker) -> bool {
-    let own = ch.state.own_cluster.get_or_init(|| OwnCluster::read(ch));
-    own.sets_master || own.own_spark
+    session_master(ch).is_named() || own_cluster(ch).own_spark
 }
 
 /// Whether the code at `at` runs in an AWS Glue job: what Databricks compute supports says
 /// nothing about it, and `GlueContext` needs a `SparkContext`.
 fn runs_on_glue(ch: &Checker, at: TextRange) -> bool {
-    let own = ch.state.own_cluster.get_or_init(|| OwnCluster::read(ch));
+    let own = own_cluster(ch);
     own.glue.iter().any(|g| g.contains_range(at))
 }
 
 /// Whether the pulled rows at `at` go into a model library that runs on one machine.
 pub(crate) fn feeds_model(ch: &Checker, at: TextRange) -> bool {
-    let own = ch.state.own_cluster.get_or_init(|| OwnCluster::read(ch));
+    let own = own_cluster(ch);
     feeds(ch, at, &own.one_machine)
 }
 
 /// How a use of the RDD API at `at` ranks: a note where moving to serverless is not what
-/// the code is for. It sets a local master, or the value goes (through names) into a
+/// the code is for. Its session starts with a local master (or it names none and brings
+/// its own Spark), or the value goes (through names) into a
 /// library that only takes RDDs. A context (`context`) that also makes RDDs for other work
 /// is a warning, as is everything else.
 fn rdd_api_severity(ch: &Checker, at: TextRange, context: bool) -> Severity {
-    let own = ch.state.own_cluster.get_or_init(|| OwnCluster::read(ch));
+    let own = own_cluster(ch);
     let library = || feeds(ch, at, &own.rdd_only) && !(context && own.other_rdds);
-    if own.local_master || library() {
+    let local = match session_master(ch) {
+        SessionMaster::Local => true,
+        SessionMaster::NotNamed | SessionMaster::Fallback => own.own_spark,
+        SessionMaster::Unclear | SessionMaster::Named => false,
+    };
+    if local || library() {
         Severity::Info
     } else {
         Severity::Warning
@@ -476,7 +357,7 @@ const FEEDS_NAMES: usize = 32;
 
 /// Whether the value of the expression at `at` reaches one of `sinks`: written there, or
 /// held in a name used there, or in a name made from such a name.
-fn feeds(ch: &Checker, at: TextRange, sinks: &[TextRange]) -> bool {
+pub(super) fn feeds(ch: &Checker, at: TextRange, sinks: &[TextRange]) -> bool {
     if sinks.is_empty() {
         return false;
     }
@@ -607,7 +488,7 @@ pub fn spark_context_access(ch: &mut Checker, expr: &Expr) {
             {
                 return;
             }
-            if !ch.model.use_site(n).is_some_and(|u| u.reaching.is_empty()) {
+            if !ch.model.is_undefined(n) {
                 return;
             }
             let t = ch.model.ty_of(expr).ty;

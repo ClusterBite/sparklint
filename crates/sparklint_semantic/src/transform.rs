@@ -25,7 +25,8 @@
 //! Which storage level a cache is made with is [`SemanticModel::cache_levels`]
 //! ([`crate::storage_level`]).
 //! Next to them, [`SemanticModel::cache_clears`] lists the calls that drop every
-//! cached frame of the session (`clearCache()`, `spark.sql("CLEAR CACHE")`).
+//! cached frame of the session (`clearCache()`, `spark.sql("CLEAR CACHE")`); whether one
+//! runs after a given cache is [`SemanticModel::cleared_after`] ([`crate::cleared`]).
 //!
 //! "Is the plan behind this frame expensive?" is one answer: [`call_cost`] says what
 //! one step of a chain adds (an expensive row, expensive SQL, a costly read, a Python
@@ -213,7 +214,9 @@ pub(crate) enum Cols {
     /// `unionByName(other, allowMissingColumns=True)` adds the other side's columns;
     /// otherwise the receiver's columns are kept.
     UnionByName,
-    /// Something else (added, dropped, renamed or aggregated columns).
+    /// The receiver's columns in their places, new ones behind them (`withColumn`).
+    Extend,
+    /// Something else (dropped, renamed, joined or aggregated columns).
     Change,
 }
 
@@ -392,8 +395,29 @@ impl Transform {
             Cols::UnionByName => call
                 .and_then(|call| call_arg(call, 1, "allowMissingColumns"))
                 .is_none_or(|a| matches!(a, Expr::BooleanLiteral(b) if !b.value)),
-            Cols::Select | Cols::Named | Cols::Change => false,
+            Cols::Select | Cols::Named | Cols::Extend | Cols::Change => false,
         }
+    }
+
+    /// The step `call` gives at most as many rows as it is given: it keeps, picks or orders
+    /// them, or computes columns row by row. Not a projection with a generator
+    /// (`explode`), a join or union, `unpivot`, a Python function over whole batches.
+    pub fn adds_no_rows(&self, model: &SemanticModel, call: &ast::ExprCall) -> bool {
+        self.combine.is_none()
+            && !self.python
+            && (self.narrow.is_some() || self.cols == Cols::Keep)
+            && model
+                .projection(self.method, call)
+                .is_none_or(|p| !p.makes_rows(model))
+    }
+
+    /// The result has other columns than the receiver, or the same in another order: a
+    /// projection, a rename, an aggregate, a join, a function's own schema. Not a step
+    /// that keeps every column in its place, with or without new ones behind them
+    /// (`withColumn`: a union with the frame it was made from fails, it does not mix
+    /// columns up).
+    pub fn reshapes_columns(&self, model: &SemanticModel, call: &ast::ExprCall) -> bool {
+        self.cols != Cols::Extend && !self.keeps_columns(model, Some(call))
     }
 
     /// The shape of the step's result relative to its receiver, when the row says which
@@ -677,6 +701,8 @@ pub const ROWS: &[Transform] = &[
     t(DF, "summary").rows(Rows::Describe),
     // One row: an array of frequent values per column.
     t(DF, "freqItems").rows(Rows::Aggregate),
+    // One row per value of the first column.
+    t(DF, "crosstab").rows(Rows::Group),
     // Every GroupedData method runs the grouping's shuffle.
     t(GD, "agg").shuffle(HASH, Keys::Grouping).cols(Cols::Named),
     t(GD, "avg").shuffle(HASH, Keys::Grouping).cols(Cols::Named),
@@ -770,15 +796,25 @@ pub const ROWS: &[Transform] = &[
         .cols(Cols::Named),
     t(DF, "withColumn")
         .narrow(Narrow::Project)
+        .cols(Cols::Extend)
         .names(NameArgs::Lead(&["colName"])),
-    t(DF, "withColumns").narrow(Narrow::Project),
+    t(DF, "withColumns")
+        .narrow(Narrow::Project)
+        .cols(Cols::Extend),
     t(DF, "withColumnRenamed")
         .narrow(Narrow::Project)
         .names(NameArgs::Lead(&["existing", "new"])),
     t(DF, "withColumnsRenamed")
         .narrow(Narrow::Project)
         .names(NameArgs::Dict("colsMap")),
-    t(DF, "withMetadata").narrow(Narrow::Project),
+    t(DF, "withMetadata")
+        .narrow(Narrow::Project)
+        .cols(Cols::Extend),
+    // The columns of the schema given, by name.
+    t(DF, "to"),
+    // One row per unpivoted column.
+    t(DF, "unpivot"),
+    t(DF, "melt"),
     t(DF, "toDF").narrow(Narrow::Project).names(NameArgs::All),
     t(DF, "drop")
         .narrow(Narrow::Project)
@@ -1371,6 +1407,19 @@ impl<'a> SemanticModel<'a> {
         !projection.makes_rows(self)
     }
 
+    /// `e` is the end of a read of a table's change feed: its rows are put together from
+    /// the change files, no metadata has their number.
+    fn reads_change_feed(&self, e: &Expr) -> bool {
+        let chain = self
+            .spark_call(e)
+            .and_then(|sc| reader::Chain::read(self, &sc));
+        chain.is_some_and(|c| {
+            ["readchangefeed", "readchangedata"]
+                .iter()
+                .any(|k| c.has(k) && c.flag(k) != Some(false))
+        })
+    }
+
     /// `e` is a read of a format `counts` says yes to (or a table), with steps only that
     /// leave the count so ([`Self::count_skips_columns`]).
     fn bare_count_over(&self, e: &Expr, counts: fn(&str) -> bool) -> bool {
@@ -1411,6 +1460,7 @@ impl<'a> SemanticModel<'a> {
                 Ty::DataFrameReader => {
                     read |= self.ty_of(s).ty == Ty::DataFrame;
                     self.reads_own_view(s)
+                        || self.reads_change_feed(s)
                         || reader::step_format(self, rt, m, c).is_some_and(|f| !counts(&f))
                 }
                 Ty::SparkSession => m != "table",
@@ -1680,6 +1730,7 @@ mod tests {
             Cols::Join => 'j',
             Cols::UnionByName => 'u',
             Cols::Named => 'p',
+            Cols::Extend => 'e',
             Cols::Change => 'n',
         });
         match r.commutes {
@@ -1783,6 +1834,7 @@ mod tests {
             (DF, "describe", "Rdn"),
             (DF, "summary", "Rdn"),
             (DF, "freqItems", "Ran"),
+            (DF, "crosstab", "Rgn"),
             (GD, "agg", "Shp"),
             (GD, "avg", "Shp"),
             (GD, "count", "Shp"),
@@ -1820,11 +1872,14 @@ mod tests {
             (DF, "explain", "Epn"),
             (DF, "select", "Nps"),
             (DF, "selectExpr", "Npp"),
-            (DF, "withColumn", "Npn"),
-            (DF, "withColumns", "Npn"),
+            (DF, "withColumn", "Npe"),
+            (DF, "withColumns", "Npe"),
             (DF, "withColumnRenamed", "Npn"),
             (DF, "withColumnsRenamed", "Npn"),
-            (DF, "withMetadata", "Npn"),
+            (DF, "withMetadata", "Npe"),
+            (DF, "to", "n"),
+            (DF, "unpivot", "n"),
+            (DF, "melt", "n"),
             (DF, "toDF", "Npn"),
             (DF, "drop", "Npna"),
             (DF, "alias", "Npka"),

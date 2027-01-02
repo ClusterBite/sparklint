@@ -132,9 +132,10 @@ impl Hops {
         self.left
     }
 
-    fn spent(self) -> Self {
+    /// One less (none left stays none).
+    pub(crate) fn spent(self) -> Self {
         Hops {
-            left: self.left - 1,
+            left: self.left.saturating_sub(1),
         }
     }
 }
@@ -369,9 +370,8 @@ impl<'a> SemanticModel<'a> {
     /// The code at `a` ran whenever the code at `b`, further down, does: the same function,
     /// no branch and no loop around `a` that is not around `b` too.
     pub(crate) fn runs_with(&self, a: TextSize, b: TextSize) -> bool {
-        let steps = self.branch_path(b);
         self.function_scope_at(a) == self.function_scope_at(b)
-            && self.branch_path(a).iter().all(|s| steps.contains(s))
+            && self.ways_to(a).whenever(&self.ways_to(b))
             && self.loops_at(a).iter().all(|l| l.contains_in_body(b))
     }
 

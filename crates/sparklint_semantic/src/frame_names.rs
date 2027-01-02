@@ -25,15 +25,17 @@ use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::{self as ast, CmpOp, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use crate::chain::Walk;
+use crate::chain::{Unknown, Walk};
 use crate::compared::{self, Compared};
 use crate::facts::{ColumnList, Columns, Origin};
 use crate::frame_columns::{collect_names, plain_path};
 use crate::grouping::Grouping;
 use crate::infer::call_arg;
 use crate::model::SemanticModel;
-use crate::reader::{self, Chain, Schema};
+use crate::reader::{Chain, Schema};
+use crate::sources::frame_step;
 use crate::sql::SqlText;
+use crate::transform;
 use crate::types::Ty;
 use crate::values::Hops;
 
@@ -157,36 +159,6 @@ impl SemanticModel<'_> {
                 .all(|n| place(&nb, n).is_none_or(|i| Some(i) == place(&na, n)))
     }
 
-    /// The columns of the frame `e` are those of a table (`"table"`) or of files (their
-    /// format) as they are stored: it is read here, with rows-only steps after it.
-    pub fn stored_as(&self, e: &Expr) -> Option<String> {
-        let Columns::SameAs(Origin::Expr(source)) = self.frame_columns(e) else {
-            return None;
-        };
-        let tree = self.chain(e, Walk::DEFAULT, &mut |s| {
-            Some(&*s.as_call_expr()?.func.as_attribute_expr()?.value)
-        });
-        let (mut read_here, mut format) = (false, None);
-        tree.any_step(&mut |s| {
-            read_here |= s.range() == source;
-            if let Expr::Call(c) = s
-                && let Expr::Attribute(a) = &*c.func
-                && read_here
-            {
-                let (ty, m) = (self.ty_of(&a.value).ty, a.attr.as_str());
-                format = match ty {
-                    _ if m == "table" && (ty.is_session() || ty == Ty::DataFrameReader) => {
-                        Some("table".to_owned())
-                    }
-                    Ty::DataFrameReader => reader::step_format(self, ty, m, c),
-                    _ => None,
-                };
-            }
-            format.is_some()
-        });
-        format
-    }
-
     /// The function holding `at` (`body`: the module's) compares the columns of `a` and
     /// `b` in order and acts on the answer ([`compared::acted_on`]): `a.columns ==
     /// b.columns`, also `.schema` / `.dtypes` and `!=`. A comparison of sets or sorted
@@ -202,17 +174,28 @@ impl SemanticModel<'_> {
         b: &Expr,
     ) -> bool {
         let found = compared::acted_on(body, at);
-        // `b = b.select("z", "y")` after the comparison, and not because of it: the
-        // comparison was about another frame.
-        let reshaped = |q: &ast::ExprName, c: &Compared| {
-            self.reaching(q).iter().any(|b| {
-                let made = self.binding(*b).stmt_range;
-                made.start() > c.expr.end()
-                    && !c.decides.is_some_and(|d| d.contains_range(made))
-                    && self.plain_value(*b).is_some_and(|v| {
-                        matches!(v, Expr::Call(v) if matches!(&*v.func, Expr::Attribute(m)
-                            if compared::RESHAPES.contains(&m.attr.as_str())))
-                    })
+        // `b = b.select("z", "y").filter(..)` after the comparison, and not because of it:
+        // the comparison was about another frame. On one way to the step is enough.
+        let reshaped = |frame: &Expr, c: &Compared| {
+            let walk = Walk {
+                unknown: Unknown::Skip,
+                ..Walk::DEFAULT
+            };
+            let steps = self.chain(frame, walk, &mut |s| {
+                (self.frame_wrapper(s).or_else(|| frame_step(self, s))).or_else(|| {
+                    // `b.filter(..)` on a parameter: a frame, since it is united.
+                    let a = match s {
+                        Expr::Call(c) => c.func.as_attribute_expr()?,
+                        Expr::Attribute(a) if matches!(a.attr.as_str(), "na" | "stat") => a,
+                        _ => return None,
+                    };
+                    self.ty_of(&a.value).is_unknown().then_some(&*a.value)
+                })
+            });
+            steps.any_step(&mut |s| {
+                s.start() > c.expr.end()
+                    && !c.decides.is_some_and(|d| d.contains_range(s.range()))
+                    && self.other_columns(s)
             })
         };
         // A frame is the one compared when it has the same columns, or the same name (it
@@ -222,7 +205,7 @@ impl SemanticModel<'_> {
                 self.frame_columns(&x.value)
                     .agrees(self.frame_columns(frame))
                     || matches!((&*x.value, frame), (Expr::Name(p), Expr::Name(q))
-                        if p.id == q.id && !reshaped(q, c))
+                        if p.id == q.id && !reshaped(frame, c))
             }
             _ => false,
         };
@@ -261,6 +244,31 @@ impl SemanticModel<'_> {
                     && (wb.iter())
                         .any(|(y, _)| ComparableExpr::from(*x) == ComparableExpr::from(*y))
             })
+    }
+
+    /// The step `e` is known to give its frame other columns, or another order
+    /// ([`transform::Transform::reshapes_columns`]; `df[["b", "a"]]`). A list that names
+    /// the same ones (`select("*")`) does not; nothing is known of a step without a row
+    /// (`transform(f)`).
+    fn other_columns(&self, e: &Expr) -> bool {
+        let from = match e {
+            Expr::Call(c) => {
+                let Expr::Attribute(a) = &*c.func else {
+                    return false;
+                };
+                let row = match self.ty_of(&a.value).ty {
+                    Ty::Unknown => transform::frame_row(a.attr.as_str()),
+                    ty => transform::row(ty, a.attr.as_str()),
+                };
+                if !row.is_some_and(|r| r.reshapes_columns(self, c)) {
+                    return false;
+                }
+                &a.value
+            }
+            Expr::Subscript(s) if matches!(&*s.slice, Expr::List(_) | Expr::Tuple(_)) => &s.value,
+            _ => return false,
+        };
+        !self.frame_columns(e).agrees(self.frame_columns(from))
     }
 
     // ---------------------------------------------------------------- lists

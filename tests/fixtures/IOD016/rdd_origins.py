@@ -1,3 +1,4 @@
+import json
 import operator
 
 from pyspark.sql import SparkSession
@@ -31,11 +32,15 @@ j = spark.read.json(sc.wholeTextFiles("/landing/docs").coalesce(8).values())  # 
 k = spark.read.json(sc.wholeTextFiles("/landing/docs").map(lambda kv: kv[0]))  # expect: IOD016 help~"explicit schema (DDL string)"
 l = spark.read.json(sc.textFile("/landing/a").map(lambda s: s.lower()))  # expect: IOD016 help~"explicit schema (DDL string)"
 m = spark.read.json(sc.parallelize(range(3)).map(lambda x: '{"a": %d}' % x))  # expect: IOD016 help~"explicit schema (DDL string)"
-n = spark.read.json(sc.parallelize(load_docs()))  # expect: IOD016 help~"explicit schema (DDL string)"
 
-# A Python list built on the driver is driver data whatever its length (the origin
-# table): no finding.
+# What `parallelize` gets is held by the driver already, whatever its length and type:
+# no finding.
+n = spark.read.json(sc.parallelize(load_docs()))
 rows = []
 for x in range(3):
     rows.append('{"a": %d}' % x)
 o = spark.read.json(sc.parallelize(rows))
+
+
+def score(payload):
+    return spark.read.json(sc.parallelize(payload).map(json.dumps))

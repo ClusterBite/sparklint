@@ -3,7 +3,7 @@ from pyspark.sql import functions as F
 
 spark = SparkSession.builder.getOrCreate()
 
-df = spark.read.parquet("/data")
+df = spark.read.parquet("/data").filter("id > 0")
 # A receiver that spans lines inside its own parentheses keeps them in the fix (its
 # line breaks are only valid inside brackets).
 if (df  # expect: ACT006

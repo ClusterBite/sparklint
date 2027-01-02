@@ -159,7 +159,14 @@ pub fn bitwise_comparison_precedence(ch: &mut Checker, c: &ast::ExprCompare, exp
     }
     let mut d = msg!(COR003, expr.range());
     if let Some(edits) = r.regroup_edits(ch) {
-        d = d.with_fix(Fix::safe("Parenthesise the comparisons", edits));
+        // A chain raises as it stands, so there is no result to change. A single comparison
+        // (`F.col("ok") == False & cond`) can run, with another result.
+        let title = "Parenthesise the comparisons";
+        d = d.with_fix(if r.cmp.chained() {
+            Fix::safe(title, edits)
+        } else {
+            Fix::unsafe_(title, edits)
+        });
     }
     ch.report(d);
 }
@@ -245,7 +252,8 @@ pub fn union_by_position(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) {
     // Two tables (or two sets of files of one format) as they are stored, or two rounds of
     // the same code: often parts of the same data. Nothing in the code says that their
     // columns are in another order.
-    let severity = match (ch.model.stored_as(left), ch.model.stored_as(right)) {
+    let (a, b) = (ch.model.sources(left), ch.model.sources(right));
+    let severity = match (a.stored_as(), b.stored_as()) {
         (Some(a), Some(b)) if a == b => Severity::Info,
         _ if ch.model.made_alike(left, right) => Severity::Info,
         _ => Severity::Warning,

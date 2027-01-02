@@ -16,10 +16,10 @@
 //! site's own function (a nested def or lambda inside a loop does not run per
 //! iteration unless it is called there). [`SemanticModel::runs_counted`] crosses
 //! levels: the site's own loops times how often its function runs (the sum over
-//! its direct calls in this file, each counted the same way), or, for a function
+//! its calls in this file, each counted the same way), or, for a function
 //! never called here, how often its `def` statement runs.
 
-use ruff_text_size::TextSize;
+use ruff_text_size::{Ranged, TextSize};
 
 use crate::loop_exit::LoopExit;
 use crate::model::{BindingId, BindingKind, LoopInfo, MODULE_SCOPE, SemanticModel};
@@ -151,12 +151,12 @@ impl<'a> SemanticModel<'a> {
     }
 
     /// How often the code at `offset` runs at every function level: its own loops
-    /// ([`Self::runs`]) times how often its function runs. A `def` called directly
+    /// ([`Self::runs`]) times how often its function runs. A `def` or method called
     /// in this file runs once per call (the sum over its calls outside itself, each
     /// counted the same way); a `def` never called here runs as often as its `def`
     /// statement; module code and lambdas run once. [`Times::Unknown`] past
     /// [`HELPER_DEPTH`] helper levels. The calls are the model's same-file call
-    /// sites ([`Self::calls_of`]).
+    /// sites ([`Self::calls_to`]).
     pub fn runs_counted(&self, offset: TextSize) -> Counted {
         self.counted(offset, HELPER_DEPTH)
     }
@@ -183,7 +183,7 @@ impl<'a> SemanticModel<'a> {
         let stmt = self.binding(def as BindingId).stmt_range;
         let mut total = Times::Count(0);
         let mut any = false;
-        for site in self.calls_of(def as BindingId) {
+        for site in self.calls_to(fs) {
             let at = site.call.start();
             if stmt.contains(at) {
                 continue;

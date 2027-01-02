@@ -46,3 +46,19 @@ if region is None:
 if city:
     region = None
     i = df.filter(F.col("region") == region)  # expect: COR001
+
+
+# So is a member of an object: its annotation is a hint too.
+class Check:
+    def __init__(self, text: str):
+        self.text = text
+
+    @property
+    def condition(self) -> Column:
+        return F.expr(self.text)
+
+
+def checked(text: str):
+    check = Check(text)
+    assert check.condition is not None
+    return check

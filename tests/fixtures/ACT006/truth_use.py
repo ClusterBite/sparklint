@@ -2,7 +2,7 @@ from pyspark.sql import SparkSession
 
 spark = SparkSession.builder.getOrCreate()
 
-df = spark.read.parquet("/data")
+df = spark.read.parquet("/data").filter("id > 0")
 rows = [1, 2]
 flag = True
 

@@ -1,17 +1,19 @@
 //! ACT — more actions & driver rules: ACT003, ACT005, ACT008, ACT009, ACT011.
 
 use ruff_python_ast::{self as ast, Expr};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::Ranged;
 use sparklint_semantic::call_run::{self, Returns, RunKind, run_of_ty};
 use sparklint_semantic::handle::Kind;
 use sparklint_semantic::pulled::{Holds, PathStep, Pull, Pulled};
 use sparklint_semantic::returns;
+use sparklint_semantic::turns::Turn;
 use sparklint_semantic::{SqlSiteKind, Ty};
 
 use super::Rule;
 use super::describe;
 use super::helpers::*;
 use super::msg::Msg;
+use super::pulls::PullSites;
 use crate::checker::Checker;
 use crate::diagnostic::{Edit, Fix, Severity};
 use crate::msg;
@@ -26,9 +28,12 @@ pub const RULES: &[Rule] = &[
         ACT003_REDUCED,
         ACT003_PS_REDUCED,
     ]),
-    Rule::new("ACT005")
-        .call(action_in_loop)
-        .msgs(&[ACT005_ACTION, ACT005_WRITE]),
+    Rule::new("ACT005").call(action_in_loop).msgs(&[
+        ACT005_ACTION,
+        ACT005_WRITE,
+        ACT005_COLUMN,
+        ACT005_STEP,
+    ]),
     Rule::new("ACT008")
         .call(collect_to_filter_roundtrip)
         .msgs(&[ACT008_ISIN, ACT008_SQL, ACT008_CONDITION]),
@@ -102,8 +107,11 @@ pub fn topandas_unbounded(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
     if !hit || ch.model.frame_size(sc.receiver).fits_driver() || call_run::rejected_on_stream(&sc) {
         return;
     }
-    let (mut m, mut sev) =
-        topandas_message(sc.method, sc.receiver_ty.ty, sc.receiver_ty.facts.reduced);
+    let (mut m, mut sev) = topandas_message(
+        sc.method,
+        sc.receiver_ty.ty,
+        sc.receiver_ty.size().cut_down(),
+    );
     // sklearn and the like take their rows in driver memory: no Spark call to use instead.
     if sev == Severity::Warning && super::platform::feeds_model(ch, expr.range()) {
         (m, sev) = (&ACT003_MODEL, Severity::Info);
@@ -116,7 +124,7 @@ pub fn topandas_unbounded(ch: &mut Checker, _c: &ast::ExprCall, expr: &Expr) {
 }
 
 /// ACT003 message variant and severity for method `m` on a receiver of type `ty`;
-/// `reduced` = filtered / aggregated with no known row bound (info).
+/// `reduced` = [`Size::cut_down`](sparklint_semantic::Size::cut_down) (info).
 fn topandas_message(m: &str, ty: Ty, reduced: bool) -> (&'static Msg, Severity) {
     let ps = ty == Ty::PandasOnSparkFrame;
     match (reduced, ps) {
@@ -143,6 +151,18 @@ const ACT005_WRITE: Msg = Msg::new(
     "write {call} inside a loop runs one job per iteration (N jobs, N scans).",
 )
 .help(ACT005_HELP);
+const ACT005_COLUMN: Msg = Msg::new(
+    "ACT005",
+    "action-per-column",
+    "Spark action {call} inside a loop runs one job per column (N jobs, N scans).",
+)
+.help("Compute all columns in one job, with one expression per column: df.select([F.count(F.when(F.col(c).isNull(), 1)).alias(c) for c in df.columns]). For the values of each column, unpivot the columns first (df.unpivot, Spark 3.4+), then use one groupBy.");
+const ACT005_STEP: Msg = Msg::new(
+    "ACT005",
+    "action-per-step",
+    "{call} runs one job per turn of the loop, and each turn needs the result of the one before, so the jobs cannot be merged.",
+)
+.help("Cache what every turn reads before the loop (df.cache()), or it is read and computed again each time. If a DataFrame is built from itself every turn, also cut its growing plan with localCheckpoint() now and then. For k-means, regression or ALS, pyspark.ml has a ready version.");
 
 pub fn action_in_loop(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
     // A job, a pull, a write or a Delta table operation (`dt.vacuum()`,
@@ -165,14 +185,16 @@ pub fn action_in_loop(ch: &mut Checker, _call: &ast::ExprCall, expr: &Expr) {
     let small_literal = site.small(ch.settings.driver_loop_small_max as usize);
     let varies = site.source_varies;
     let bounded = ch.model.ty_of(recv).size().cheap_action();
-    let m = if kind == RunKind::Write {
-        &ACT005_WRITE
-    } else {
-        &ACT005_ACTION
+    let turn = ch.model.turn_of(site.character.info(), recv);
+    let m = match turn {
+        Turn::Step => &ACT005_STEP,
+        _ if kind == RunKind::Write => &ACT005_WRITE,
+        Turn::Column => &ACT005_COLUMN,
+        Turn::Other => &ACT005_ACTION,
     };
     let call = describe::call(ch, expr);
     let mut d = msg!(m, method_range(expr), call).with_site(expr.range());
-    if small_literal || varies || bounded {
+    if small_literal || varies || bounded || turn == Turn::Step {
         d = d.with_severity(Severity::Info);
     }
     ch.report(d);
@@ -295,21 +317,6 @@ fn unbounded_pulls<'e>(ch: &Checker<'e>, e: &'e Expr) -> Vec<(Pulled<'e>, Pull<'
         .collect()
 }
 
-/// The diagnostic's overlap sites: every distinct pull call (the first is the site).
-fn with_pull_sites(mut d: crate::Diagnostic, pulls: &[Pull]) -> crate::Diagnostic {
-    let mut sites: Vec<TextRange> = Vec::new();
-    for p in pulls {
-        if !sites.contains(&p.call.range()) {
-            sites.push(p.call.range());
-        }
-    }
-    if let Some((first, rest)) = sites.split_first() {
-        d = d.with_site(*first);
-        d.also_sites = rest.to_vec();
-    }
-    d
-}
-
 /// Whether `call` is a driver-side aggregate builtin (the builtin table's `driver` flag).
 fn is_driver_agg(ch: &Checker, c: &ast::ExprCall) -> bool {
     ch.model
@@ -352,12 +359,13 @@ pub fn collect_driver_compute(ch: &mut Checker, c: &ast::ExprCall, expr: &Expr) 
         ));
     }
     let collect = describe::call(ch, pull.call);
-    let pulls: Vec<Pull> = hits.iter().map(|(_, p)| *p).collect();
     // Overlap sites: the pull calls (one finding per collect, see crate::overlap).
-    let mut d = with_pull_sites(
-        msg!(ACT009_AGGREGATE, expr.range(), function = fname, collect),
-        &pulls,
-    );
+    let mut d = PullSites::of(ch.model, hits.iter().map(|(p, _)| p)).tag(msg!(
+        ACT009_AGGREGATE,
+        expr.range(),
+        function = fname,
+        collect
+    ));
     if let Some(f) = fix {
         d = d.with_fix(f);
     }
@@ -410,7 +418,6 @@ pub fn collect_subscript(ch: &mut Checker, s: &ast::ExprSubscript, expr: &Expr) 
         return;
     };
     let (recv, direct) = (pull.frame, first.direct());
-    let pulls: Vec<Pull> = hits.iter().map(|(_, p)| *p).collect();
     let call = describe::call(ch, pull.call);
     let base = paren_src(ch, recv);
     let (d, text) = match pick {
@@ -427,7 +434,7 @@ pub fn collect_subscript(ch: &mut Checker, s: &ast::ExprSubscript, expr: &Expr) 
             format!("{base}.take({n})"),
         ),
     };
-    let mut d = with_pull_sites(d, &pulls);
+    let mut d = PullSites::of(ch.model, hits.iter().map(|(p, _)| p)).tag(d);
     if direct {
         d = d.with_fix(Fix::unsafe_(
             format!("Replace with `{text}`"),

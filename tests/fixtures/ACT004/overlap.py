@@ -8,3 +8,5 @@ spark = SparkSession.builder.getOrCreate()
 df = spark.table("t")
 
 total = sum(r.x for r in df.collect())  # expect: ACT004
+rows = df.collect()
+top = max(r.x for r in rows)  # expect: ACT004

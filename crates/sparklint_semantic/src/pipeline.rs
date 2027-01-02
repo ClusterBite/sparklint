@@ -174,6 +174,25 @@ impl SemanticModel<'_> {
         })
     }
 
+    /// Whether a function of this file makes the pipeline dataset `name` (lower-case,
+    /// without `live.`): `@dlt.view` on `def name()`, `@dp.table(name="name")`.
+    pub(crate) fn defines_dataset(&self, name: &str) -> bool {
+        self.defs.values().any(|f| {
+            f.decorator_list.iter().any(|d| {
+                let Some(d) = self.pipeline_dataset(&d.expression) else {
+                    return false;
+                };
+                d.kind != DatasetKind::Flow
+                    && match d.name {
+                        Some(n) => {
+                            (self.exact_text(n)).is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        }
+                        None => f.name.as_str().eq_ignore_ascii_case(name),
+                    }
+            })
+        })
+    }
+
     /// Whether the code at `at` makes the rules a pipeline checks: it is in a function
     /// whose result goes into an expectation decorator (`@dlt.expect_all(get_rules(t))`,
     /// also through a name), or in that argument itself. A pipeline takes these as a

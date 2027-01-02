@@ -10,6 +10,7 @@ pub mod fix;
 pub mod fix_text;
 pub mod noqa;
 pub mod overlap;
+mod percent_run;
 pub mod project;
 pub mod registry;
 pub mod rewrites;
@@ -19,7 +20,7 @@ pub mod rules;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_parser::parse_unchecked_source;
 use ruff_text_size::{Ranged, TextRange, TextSize};
-use sparklint_semantic::{SemanticOptions, SummaryProvider, TypeInfo, build_model};
+use sparklint_semantic::{Exports, SemanticOptions, SummaryProvider, build_model};
 use sparklint_source::{Copies, SourceFile};
 
 pub use config::{LinterSettings, NotebookMode};
@@ -28,11 +29,13 @@ pub use diagnostic::{Applicability, Diagnostic, Edit, Fix, Severity};
 use crate::checker::Checker;
 use crate::noqa::Suppressions;
 
-/// Semantic options derived from the settings for one file.
+/// Semantic options derived from the settings for one file, and what `index` knows of its
+/// `%run` lines.
 pub fn semantic_options(
     source: &SourceFile,
     settings: &LinterSettings,
     module_name: Option<String>,
+    index: &dyn SummaryProvider,
 ) -> SemanticOptions {
     let is_notebook = match settings.notebook {
         NotebookMode::Auto => source.is_notebook(),
@@ -44,6 +47,10 @@ pub fn semantic_options(
         heuristics: settings.heuristics,
         known_globals: settings.known_globals.clone(),
         module_name,
+        is_package: source.path.file_stem().is_some_and(|s| s == "__init__"),
+        runs: percent_run::lines(source, index),
+        run_module: percent_run::own_module(source, index),
+        for_index: false,
     }
 }
 
@@ -288,7 +295,7 @@ fn lint_parsed(
     let mut diagnostics = Vec::new();
     if p.lintable {
         let module = p.parsed.syntax();
-        let opts = semantic_options(source, settings, module_name);
+        let opts = semantic_options(source, settings, module_name, index);
         let model = build_model(module, TextSize::of(source.text.as_str()), opts, index);
         diagnostics = Checker::new(source, &model, settings, module)
             .with_tokens(p.parsed.tokens())
@@ -370,25 +377,30 @@ pub fn lint_project(files: &[project::ProjectFile]) -> Vec<Vec<Diagnostic>> {
     project::lint(files)
 }
 
-/// Phase A of the project index: function summaries exported by one file.
-pub fn exported_summaries(
+/// Phase A of the project index: what one file tells the others. Only the `%run` lines are
+/// asked of `index`, which has no files yet.
+pub fn exports(
     source: &SourceFile,
     settings: &LinterSettings,
     module_name: Option<String>,
-) -> Vec<(String, TypeInfo)> {
+    index: &dyn SummaryProvider,
+) -> Exports {
     let p = parse_source(source);
     if !p.lintable {
-        return Vec::new();
+        return Exports::default();
     }
     let parsed = &p.parsed;
-    let opts = semantic_options(source, settings, module_name);
+    let opts = SemanticOptions {
+        for_index: true,
+        ..semantic_options(source, settings, module_name, index)
+    };
     let model = build_model(
         parsed.syntax(),
         TextSize::of(source.text.as_str()),
         opts,
         &sparklint_semantic::NoSummaries,
     );
-    model.exported_summaries()
+    model.exports()
 }
 
 /// Result of linting with fixes applied.
@@ -824,6 +836,11 @@ mod tests {
         let out = lint_and_fix(&f, &s, &sparklint_semantic::NoSummaries, None, false);
         let fixed = out.fixed_text.unwrap();
         assert!(fixed.contains("if not df.isEmpty():"), "{fixed}");
+        // `.isNull()` keeps other rows than `== None` did: only with the unsafe fixes
+        assert!(fixed.contains("F.col('a') == None"), "{fixed}");
+        assert_eq!((out.fixes_applied, out.diagnostics.len()), (1, 1));
+        let out = lint_and_fix(&f, &s, &sparklint_semantic::NoSummaries, None, true);
+        let fixed = out.fixed_text.unwrap();
         assert!(fixed.contains("F.col('a').isNull()"), "{fixed}");
         assert_eq!(out.fixes_applied, 2);
         assert!(out.diagnostics.is_empty());

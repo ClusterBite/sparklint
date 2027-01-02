@@ -1,9 +1,10 @@
 //! Public data structures of the semantic model and its query API.
 
-use ruff_python_ast::{Expr, ExprName};
-use ruff_text_size::{Ranged, TextRange, TextSize};
+use ruff_python_ast::{Expr, ExprName, StmtIf, StmtMatch};
+use ruff_text_size::{TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::elsewhere::{Brought, RunFiles};
 use crate::types::{Ty, TypeInfo};
 
 pub type ScopeId = u32;
@@ -25,6 +26,16 @@ pub struct SemanticOptions {
     /// Dotted module name of the file (`pkg.mod`), used for relative imports and to
     /// key cross-file summaries.
     pub module_name: Option<String>,
+    /// The file is the `__init__.py` of the package `module_name`.
+    pub is_package: bool,
+    /// The files that its `%run` lines run, by their module names ([`RunFiles`]).
+    pub runs: Vec<(TextSize, String)>,
+    /// The name for this file alone, when a notebook of the project runs it
+    /// ([`RunFiles::module_of`]).
+    pub run_module: Option<String>,
+    /// The model is read for the project index: a class of another file can be derived
+    /// from any class here.
+    pub for_index: bool,
 }
 
 impl Default for SemanticOptions {
@@ -34,15 +45,103 @@ impl Default for SemanticOptions {
             heuristics: true,
             known_globals: Vec::new(),
             module_name: None,
+            is_package: false,
+            runs: Vec::new(),
+            run_module: None,
+            for_index: false,
         }
     }
 }
 
-/// Source of function return types defined in *other* files (the project index).
+/// What the *other* files of the project define (the project index).
 pub trait SummaryProvider: Sync {
     /// Return type of the function with the given canonical qualified name
     /// (`pkg.mod.func` or `pkg.mod.Class.method`).
     fn function_return(&self, qualified: &str) -> Option<TypeInfo>;
+
+    /// What the name `name` at the top level of the module `module` (canonical, never one
+    /// of a library) stands for, followed through the files that hand it on; `None` where
+    /// no file of the project has it. With `star` it is asked for `from module import *`,
+    /// which leaves some names out, or for a `%run`, which leaves out none.
+    fn top_name(&self, _module: &str, _name: &str, _star: bool) -> Option<Brought> {
+        None
+    }
+
+    /// Which file each `%run` line of the project runs.
+    fn run_files(&self) -> Option<&RunFiles> {
+        None
+    }
+
+    /// Member `name` of a class whose bases are `bases`, by canonical qualified name
+    /// (`pkg.mod.Class`; `None` = a base without a name), in the order Python asks them.
+    fn class_member(&self, _bases: &[Option<&str>], _name: &str) -> ClassAnswer {
+        ClassAnswer::default()
+    }
+}
+
+/// The answer of [`SummaryProvider::class_member`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClassAnswer {
+    /// The member, where a class of the project has it.
+    pub member: Option<ClassMember>,
+    /// Every class asked is one of the project: nothing out of sight can have the name.
+    pub known: bool,
+}
+
+/// A member of a class of another file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClassMember {
+    pub kind: MemberKind,
+    /// Of the value, or of what the method or the property returns.
+    pub t: TypeInfo,
+    /// An annotation says so: it holds for the classes derived from it too.
+    pub fixed: bool,
+}
+
+impl ClassMember {
+    /// `x = None`: the bases are asked too.
+    pub fn is_none(&self) -> bool {
+        self.kind == MemberKind::Value && self.t.ty == Ty::NoneTy
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberKind {
+    Value,
+    Method,
+    /// Read as an attribute.
+    Property,
+}
+
+/// What one file tells the others ([`SemanticModel::exports`]).
+#[derive(Debug, Clone, Default)]
+pub struct Exports {
+    /// Local path (`func`, `Class.method`) and return type.
+    pub functions: Vec<(String, TypeInfo)>,
+    pub classes: Vec<ExportedClass>,
+    /// Its names, for `import *`, `%run` and `from file import name` ([`crate::elsewhere`]).
+    pub top: crate::elsewhere::TopLevel,
+    /// See [`SemanticOptions::run_module`].
+    pub run_module: Option<String>,
+}
+
+/// A class of a file, as the others see it: what it says itself, not its bases.
+#[derive(Debug, Clone, Default)]
+pub struct ExportedClass {
+    /// Local path (`Job`, `Outer.Job`); `None` for a class made in a function.
+    pub path: Option<String>,
+    pub bases: Vec<ExportedBase>,
+    /// Every name the class has, also those of an unknown type: the bases are not asked
+    /// for them.
+    pub members: Vec<(String, ClassMember)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportedBase {
+    /// By its place in [`Exports::classes`].
+    Here(usize),
+    /// By its qualified name; `None` when it has none.
+    Elsewhere(Option<String>),
 }
 
 /// A provider with no cross-file knowledge.
@@ -110,21 +209,6 @@ pub struct Binding<'a> {
     pub def_scope: Option<ScopeId>,
 }
 
-/// One direct call `f(..)` of a function defined in this file
-/// ([`SemanticModel::calls_of`]).
-#[derive(Debug, Clone)]
-pub struct CallSite {
-    /// The whole call.
-    pub call: TextRange,
-    /// The callee name (`f`).
-    pub name: TextRange,
-    /// Types of the positional arguments, as the walk saw them at the call.
-    pub args: Vec<TypeInfo>,
-    /// How many items each positional argument can hold at most
-    /// ([`SemanticModel::item_count`]).
-    pub items: Vec<Option<u64>>,
-}
-
 /// One read of a name.
 #[derive(Debug, Clone)]
 pub struct UseSite {
@@ -179,6 +263,49 @@ pub struct BranchInfo {
     /// The source ranges of each arm, in arm order. An early exit has two arms:
     /// the exiting arms, and the other arms plus the rest of the block.
     pub arms: Vec<Vec<TextRange>>,
+    /// Which of the arms a way through the branch takes.
+    pub through: Through,
+}
+
+/// Which arms of a [`BranchInfo`] a way through the file takes
+/// ([`SemanticModel::on_every_way`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Through {
+    /// One of them, whichever way it runs: an `if` with an `else`, a `match` with a
+    /// `case _`, an if-expression.
+    One,
+    /// One of them or none: an `if` without an `else`, a `match` that may match nothing.
+    OneOrNone,
+    /// This one. The body of `if __name__ == "__main__":` (true when the file is run);
+    /// what follows an early exit (the way that leaves does not come through).
+    Only(u32),
+}
+
+impl Through {
+    pub(crate) fn of_if(i: &StmtIf) -> Through {
+        if is_main_guard(&i.test) {
+            Through::Only(0)
+        } else if i.elif_else_clauses.last().is_some_and(|c| c.test.is_none()) {
+            Through::One
+        } else {
+            Through::OneOrNone
+        }
+    }
+
+    pub(crate) fn of_match(m: &StmtMatch) -> Through {
+        let any = |c: &ruff_python_ast::MatchCase| c.guard.is_none() && c.pattern.is_irrefutable();
+        if m.cases.iter().any(any) {
+            Through::One
+        } else {
+            Through::OneOrNone
+        }
+    }
+}
+
+/// `__name__ == "__main__"`: true when the file is run, which is what it is read for.
+pub fn is_main_guard(test: &Expr) -> bool {
+    matches!(test, Expr::Compare(c)
+        if c.operands.iter().any(|o| matches!(o, Expr::Name(n) if n.id.as_str() == "__name__")))
 }
 
 impl BranchInfo {
@@ -190,6 +317,14 @@ impl BranchInfo {
     }
 }
 
+/// A `try` statement.
+#[derive(Debug, Clone)]
+pub(crate) struct TryInfo {
+    pub body: TextRange,
+    /// The bodies of its `except` handlers: they run only after something failed.
+    pub handlers: Vec<TextRange>,
+}
+
 /// Code that only runs once a test said the value of a name is not `None`
 /// (`if x is not None:`, `x and ..`, after `assert x` or `if x is None: return`).
 #[derive(Debug, Clone)]
@@ -199,9 +334,6 @@ pub(crate) struct NotNone {
     pub reaching: Vec<BindingId>,
     pub region: TextRange,
 }
-
-/// One step of a branch path: (index into [`SemanticModel::branches`], arm index).
-pub type BranchStep = (u32, u32);
 
 /// Per-function summary (DESIGN §3.2 item 6).
 #[derive(Debug, Clone)]
@@ -263,14 +395,19 @@ pub(crate) struct Callbacks {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Prior {
     pub func_returns: FxHashMap<ScopeId, TypeInfo>,
-    pub class_attrs: FxHashMap<(ScopeId, String), TypeInfo>,
-    pub arg_evidence: FxHashMap<ScopeId, Vec<TypeInfo>>,
+    /// What the classes hold ([`crate::members`]).
+    pub members: crate::members::Members,
+    /// The type each parameter (by name range) is given by its calls ([`crate::calls`]).
+    pub given_types: FxHashMap<TextRange, Ty>,
     /// How Spark calls back each def / lambda handed to it ([`crate::callback`]).
     pub callbacks: Callbacks,
     /// Bindings (by target range) with a pandas-only use (`x.iloc`, `x.shape`), and
     /// whether that is their only evidence (no DataFrame-only use): usage evidence
     /// against the DataFrame heuristics (see [`crate::evidence`]).
     pub pandas_used: FxHashMap<TextRange, bool>,
+    /// Bindings (by target range) of no certain type that are used as a Spark frame
+    /// ([`crate::evidence::used_as_frame`]).
+    pub frame_used: FxHashSet<TextRange>,
     /// What later stores add to the container each binding (by target range and
     /// kind) holds, as pass 1's finished model counted it
     /// ([`crate::values`] `stored_count`): while a pass walks the module, the uses
@@ -280,9 +417,6 @@ pub(crate) struct Prior {
     /// How each name holding a reader / writer or a dict literal is used, as pass 1's
     /// finished model saw it ([`crate::reader`]); `None` in pass 1 itself.
     pub holder_uses: Option<crate::reader::HolderUsesMap>,
-    /// [`SemanticModel::subclasses`] and [`SemanticModel::abstract_classes`] of pass 1.
-    pub subclasses: FxHashMap<ScopeId, Vec<ScopeId>>,
-    pub abstract_classes: FxHashSet<ScopeId>,
     /// The temp views pass 1 saw registered ([`SemanticModel::views`]).
     pub views: FxHashMap<String, Vec<(TextRange, crate::facts::Facts)>>,
 }
@@ -310,9 +444,8 @@ pub struct SemanticModel<'a> {
     /// Every `def` statement, by its range (= the def binding's statement range):
     /// the body a fold splices for `df.transform(f)` ([`crate::fold`]).
     pub(crate) defs: FxHashMap<TextRange, &'a ruff_python_ast::StmtFunctionDef>,
-    /// Every direct call of a name some same-file `def` reaches, by the callee
-    /// name's offset (see [`Self::calls_of`]).
-    pub(crate) calls: FxHashMap<TextSize, CallSite>,
+    /// The calls of each function of this file ([`crate::calls`]).
+    pub(crate) calls: crate::calls::Calls<'a>,
     /// Normalised def parameter and return annotations, by annotation range (names and
     /// strings resolved in the scope the def is evaluated in).
     pub(crate) annotations: FxHashMap<TextRange, crate::annotation::Annotation>,
@@ -325,6 +458,7 @@ pub struct SemanticModel<'a> {
     /// offset (see [`crate::values::Store`]).
     pub(crate) stores: FxHashMap<TextSize, crate::values::Store<'a>>,
     pub(crate) branches: Vec<BranchInfo>,
+    pub(crate) tries: Vec<TryInfo>,
     /// Where a test proves a name is not `None` (see [`crate::null_value`]).
     pub(crate) not_none: Vec<NotNone>,
     /// Module names some function assigns through `global`.
@@ -338,26 +472,25 @@ pub struct SemanticModel<'a> {
     pub(crate) spark_args: Vec<TextRange>,
     pub(crate) functions: Vec<FunctionSummary>,
     pub(crate) func_by_scope: FxHashMap<ScopeId, usize>,
-    pub(crate) class_attrs: FxHashMap<(ScopeId, String), TypeInfo>,
-    pub(crate) class_methods: FxHashMap<(ScopeId, String), ScopeId>,
+    /// What the classes of the file hold ([`crate::members`]).
+    pub(crate) members: crate::members::Members,
     /// Expressions no pulled rows reach, with the depth and name hops the walk was at
     /// ([`crate::pulled`]): a frame changed on many branches is reached again behind each.
     pub(crate) not_pulled: std::cell::RefCell<FxHashSet<(TextRange, u32, u32)>>,
-    /// The classes of this file that name each class as a base.
-    pub(crate) subclasses: FxHashMap<ScopeId, Vec<ScopeId>>,
-    /// Classes made to be derived from: an `ABC` / `Protocol` base, an abstract method.
-    pub(crate) abstract_classes: FxHashSet<ScopeId>,
-    pub(crate) arg_evidence: FxHashMap<ScopeId, Vec<TypeInfo>>,
     pub(crate) callbacks: Callbacks,
     pub(crate) prior: Prior,
     pub(crate) external: &'a dyn SummaryProvider,
-    /// Names (by offset) in `assert <name>.count() == 1`.
-    pub(crate) asserted_one_row: FxHashSet<TextSize>,
-    /// `from pyspark.sql.functions import *` seen.
-    pub(crate) star_functions: bool,
-    /// `from delta.tables import *` (or `from delta import *`) seen: a bare
-    /// `DeltaTable` is `delta.tables.DeltaTable`.
-    pub(crate) star_delta: bool,
+    /// Names (by offset) in `assert <name>.count() == 3`, with the number
+    /// ([`crate::checked`]).
+    pub(crate) counted_rows: FxHashMap<TextSize, u64>,
+    /// Frames (by the range of the receiver of the pull) whose pulled rows an assert
+    /// compares with few rows, with their number ([`crate::checked`]).
+    pub(crate) checked_rows: FxHashMap<TextRange, u64>,
+    /// Its `import *` and `%run` lines ([`crate::elsewhere`]).
+    pub(crate) stars: crate::elsewhere::Stars,
+    /// What reaches the end of the module, before any of its functions runs. Only read for
+    /// the project index ([`SemanticOptions::for_index`]).
+    pub(crate) module_end: FxHashMap<String, Vec<BindingId>>,
     /// Every temp view registered in the module: name (lower-case) -> the registering
     /// calls and their frames' facts (see [`Self::view_facts`]).
     pub(crate) views: FxHashMap<String, Vec<(TextRange, crate::facts::Facts)>>,
@@ -394,11 +527,15 @@ pub struct SemanticModel<'a> {
     pub(crate) in_untyped: std::cell::Cell<bool>,
     /// Session-wide cache clears in the module (see [`Self::cache_clears`]).
     pub(crate) cache_clears: Vec<crate::transform::CacheClear>,
+    /// Whether the first binding ends where the second is made, as far as asked
+    /// ([`crate::ways`]).
+    pub(crate) replaced: std::cell::RefCell<FxHashMap<(BindingId, BindingId), bool>>,
 }
 
 impl<'a> SemanticModel<'a> {
     pub(crate) fn empty(opts: SemanticOptions, external: &'a dyn SummaryProvider) -> Self {
         Self {
+            stars: crate::elsewhere::Stars::of_runs(&opts.runs),
             opts,
             scopes: Vec::new(),
             bindings: Vec::new(),
@@ -410,29 +547,27 @@ impl<'a> SemanticModel<'a> {
             partition_calls: FxHashMap::default(),
             frame_steps: FxHashMap::default(),
             defs: FxHashMap::default(),
-            calls: FxHashMap::default(),
+            calls: Default::default(),
             annotations: FxHashMap::default(),
             item_stores: FxHashSet::default(),
             stored_values: FxHashSet::default(),
             stores: FxHashMap::default(),
             branches: Vec::new(),
+            tries: Vec::new(),
             not_none: Vec::new(),
             global_writes: FxHashSet::default(),
             foreign_tested: FxHashSet::default(),
             spark_args: Vec::new(),
             functions: Vec::new(),
             func_by_scope: FxHashMap::default(),
-            class_attrs: FxHashMap::default(),
-            class_methods: FxHashMap::default(),
+            members: Default::default(),
             not_pulled: Default::default(),
-            subclasses: FxHashMap::default(),
-            abstract_classes: FxHashSet::default(),
-            arg_evidence: FxHashMap::default(),
             callbacks: Callbacks::default(),
             prior: Prior::default(),
             external,
-            asserted_one_row: FxHashSet::default(),
-            star_functions: false,
+            counted_rows: FxHashMap::default(),
+            checked_rows: FxHashMap::default(),
+            module_end: FxHashMap::default(),
             assuming: std::cell::Cell::new(false),
             assumed: Default::default(),
             untyped_paths: Default::default(),
@@ -440,13 +575,13 @@ impl<'a> SemanticModel<'a> {
             read_facts: Default::default(),
             views: FxHashMap::default(),
             expectations: Vec::new(),
-            star_delta: false,
             registered_udfs: Vec::new(),
             column_names: Default::default(),
             one_round: Default::default(),
             names_depth: Default::default(),
             in_untyped: Default::default(),
             cache_clears: Vec::new(),
+            replaced: Default::default(),
         }
     }
 
@@ -499,33 +634,6 @@ impl<'a> SemanticModel<'a> {
             .and_then(|i| self.functions.get(*i))
     }
 
-    /// A call of method `name` on an instance of `class` may run another class's: one
-    /// derived from it in this file has its own, or the class is made to be derived from.
-    pub(crate) fn may_be_overridden(&self, class: ScopeId, name: &str) -> bool {
-        if self.abstract_classes.contains(&class) || self.prior.abstract_classes.contains(&class) {
-            return true;
-        }
-        let (mut todo, mut seen) = (vec![class], FxHashSet::default());
-        while let Some(c) = todo.pop() {
-            for map in [&self.subclasses, &self.prior.subclasses] {
-                for s in map.get(&c).into_iter().flatten() {
-                    if self.class_method(*s, name).is_some() {
-                        return true;
-                    }
-                    if seen.insert(*s) {
-                        todo.push(*s);
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// The body scope of method `name` of the class whose scope is `class`.
-    pub fn class_method(&self, class: ScopeId, name: &str) -> Option<ScopeId> {
-        self.class_methods.get(&(class, name.to_string())).copied()
-    }
-
     /// The use record of a `Name` load expression.
     pub fn use_site(&self, name: &ExprName) -> Option<&UseSite> {
         self.uses.get(&name.range.start())
@@ -555,13 +663,9 @@ impl<'a> SemanticModel<'a> {
             .filter_map(|o| self.uses.get(o))
     }
 
-    /// Where the function bound by `def` (a `FunctionDef` binding) is called in this
-    /// file: every direct call `f(..)` whose name it reaches, in source order, with
-    /// the argument types. Calls through other names (`g = f; g()`), attributes or
-    /// other files are not listed.
-    pub fn calls_of(&self, def: BindingId) -> impl Iterator<Item = &CallSite> {
-        self.binding_uses(def)
-            .filter_map(|u| self.calls.get(&u.range.start()))
+    /// The reads of names that nothing in the file binds before them.
+    pub fn unbound_uses(&self) -> impl Iterator<Item = &UseSite> {
+        self.uses.values().filter(|u| u.reaching.is_empty())
     }
 
     /// The binding created by a `Name` *store* target at `range`.
@@ -612,170 +716,21 @@ impl<'a> SemanticModel<'a> {
         &self.branches
     }
 
-    /// The branch arms (same function) containing `offset`, outermost first: `if` /
-    /// `match` arms, if-expression arms, and early exits (see [`BranchInfo`]).
-    pub fn branch_path(&self, offset: TextSize) -> Vec<BranchStep> {
-        let fs = self.function_scope_at(offset);
-        let mut v: Vec<(TextRange, BranchStep)> = self
-            .branches
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| {
-                let arm = b.arm_at(offset)?;
-                (self.function_scope_at(b.range.start()) == fs)
-                    .then_some((b.range, (i as u32, arm as u32)))
-            })
-            .collect();
-        v.sort_by_key(|(r, _)| (r.start(), std::cmp::Reverse(r.end())));
-        v.into_iter().map(|(_, s)| s).collect()
-    }
-
-    /// Whether code at `a` and at `b` can never both run in one pass through their
-    /// function (they sit in different arms of the same branch).
-    pub fn mutually_exclusive(&self, a: TextSize, b: TextSize) -> bool {
-        let pa = self.branch_path(a);
-        let pb = self.branch_path(b);
-        pa.iter()
-            .any(|(bi, arm)| pb.iter().any(|(bj, arm2)| bi == bj && arm != arm2))
-    }
-
-    /// Largest total weight of items that can all run on one execution path, where
-    /// each item carries its [`branch_path`](Self::branch_path). Items in different
-    /// arms of one branch are alternatives (the heavier arm counts); everything else
-    /// adds up.
-    pub fn max_path_weight(items: &[(Vec<BranchStep>, u32)]) -> u32 {
-        type Item<'p> = (&'p [BranchStep], u32);
-        type Arms<'p> = Vec<(u32, Vec<Item<'p>>)>;
-        fn go(items: &[Item<'_>]) -> u32 {
-            let mut total = 0u32;
-            // branch index -> arm -> items below it
-            let mut groups: Vec<(u32, Arms<'_>)> = Vec::new();
-            for (path, w) in items {
-                match path.split_first() {
-                    None => total = total.saturating_add(*w),
-                    Some(((b, arm), rest)) => {
-                        let g = match groups.iter_mut().position(|(gb, _)| gb == b) {
-                            Some(i) => &mut groups[i].1,
-                            None => {
-                                groups.push((*b, Vec::new()));
-                                &mut groups.last_mut().expect("just pushed").1
-                            }
-                        };
-                        match g.iter_mut().position(|(a, _)| a == arm) {
-                            Some(i) => g[i].1.push((rest, *w)),
-                            None => g.push((*arm, vec![(rest, *w)])),
-                        }
-                    }
-                }
-            }
-            for (_, arms) in groups {
-                let best = arms.iter().map(|(_, its)| go(its)).max().unwrap_or(0);
-                total = total.saturating_add(best);
-            }
-            total
-        }
-        let v: Vec<(&[BranchStep], u32)> = items.iter().map(|(p, w)| (p.as_slice(), *w)).collect();
-        go(&v)
-    }
-
-    /// Exported summaries for the project index: (local path, return type).
-    pub fn exported_summaries(&self) -> Vec<(String, TypeInfo)> {
-        self.functions
-            .iter()
-            .filter_map(|f| {
-                let p = f.path.clone()?;
-                let mut r = f.return_type();
-                // The window keys fact names a call of this file.
-                r.facts.win_keys = r.facts.win_keys.exported();
-                // So do the parameters a result's rows depend on.
-                r.facts.few_when = r.facts.few_when.filter(|p| p.is_none_needed());
-                (!r.is_unknown()).then_some((p, r))
-            })
-            .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{NoSummaries, SemanticOptions, build_model};
-
-    /// `(source, def name, calls_of it as source text, first argument type of each)`.
-    const CALLS: &[(&str, &str, &[&str], &[Ty])] = &[
-        // a plain call, in a loop, in a comprehension, in a lambda
-        (
-            "def f(x):\n    pass\nf(1)\nfor t in ts:\n    f(t)\n[f(t) for t in ts]\ng = lambda: f(2)\n",
-            "f",
-            &["f(1)", "f(t)", "f(t)", "f(2)"],
-            &[Ty::Int, Ty::Unknown, Ty::Unknown, Ty::Int],
-        ),
-        // argument types at the call
-        (
-            "from pyspark.sql import SparkSession\nspark = SparkSession.builder.getOrCreate()\ndef f(df):\n    pass\nf(spark.read.table('t'))\n",
-            "f",
-            &["f(spark.read.table('t'))"],
-            &[Ty::DataFrame],
-        ),
-        // a recursive call is a call site (counting skips it)
-        (
-            "def f(n):\n    f(n - 1)\nf(3)\n",
-            "f",
-            &["f(n - 1)", "f(3)"],
-            &[Ty::Unknown, Ty::Int],
-        ),
-        // not calls of f: another name, an attribute, a rebinding, a mere reference
-        (
-            "def f():\n    pass\ng = f\ng()\nobj.f()\nmap(f, xs)\n",
-            "f",
-            &[],
-            &[],
-        ),
-        ("def f():\n    pass\nf = 1\nf()\n", "f", &[], &[]),
-        // a call either def may reach is a call of both
-        (
-            "if c:\n    def f():\n        pass\nelse:\n    def f():\n        pass\nf()\n",
-            "f",
-            &["f()"],
-            &[],
-        ),
-        // a decorator factory call
-        (
-            "def deco(n):\n    pass\n@deco(3)\ndef h():\n    pass\n",
-            "deco",
-            &["deco(3)"],
-            &[Ty::Int],
-        ),
-    ];
-
-    #[test]
-    fn calls_of() {
-        for (src, def, want, args) in CALLS {
-            let m = ruff_python_parser::parse_module(src)
-                .expect("valid test source")
-                .into_syntax();
-            let model = build_model(
-                &m,
-                TextSize::of(*src),
-                SemanticOptions::default(),
-                &NoSummaries,
-            );
-            let mut got: Vec<&str> = Vec::new();
-            let mut tys: Vec<Ty> = Vec::new();
-            for (i, b) in model.bindings().iter().enumerate() {
-                if b.kind != BindingKind::FunctionDef || b.name != *def {
-                    continue;
-                }
-                for c in model.calls_of(i as BindingId) {
-                    let text = &src[c.call];
-                    assert_eq!(&src[c.name], *def, "name: {src}");
-                    got.push(text);
-                    tys.extend(c.args.first().map(|t| t.ty));
-                }
-                // the first def's calls (both defs reach the same call)
-                break;
-            }
-            assert_eq!(got, *want, "calls: {src}");
-            assert_eq!(tys, *args, "arg types: {src}");
+    /// What the project index keeps of this file.
+    pub fn exports(&self) -> Exports {
+        let functions = self.functions.iter().filter_map(|f| {
+            // Called, a UDF gives a Column, whatever its function returns.
+            let t = match f.is_udf {
+                true => TypeInfo::certain(Ty::Column),
+                false => f.return_type().exported(),
+            };
+            (!t.is_unknown()).then_some((f.path.clone()?, t))
+        });
+        Exports {
+            functions: functions.collect(),
+            classes: self.exported_classes(),
+            top: self.top_level(),
+            run_module: self.opts.run_module.clone(),
         }
     }
 }

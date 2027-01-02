@@ -44,6 +44,8 @@ pub mod pipelines;
 pub mod plan;
 pub mod plan_facts;
 pub mod platform;
+pub(crate) mod pulls;
+pub(crate) mod session_master;
 mod session_state;
 pub mod settings;
 pub mod style;
@@ -53,6 +55,7 @@ pub mod truth_use;
 pub mod udf;
 pub mod udf_array;
 pub mod udf_init;
+pub mod udf_return;
 pub mod udf_target;
 pub mod udf_types;
 pub mod write_partitioning;
@@ -148,6 +151,7 @@ pub const TABLE: &[&[Rule]] = &[
     udf::RULES,
     udf_array::RULES,
     udf_types::RULES,
+    udf_return::RULES,
     udf_init::RULES,
     config_stream::RULES,
     conf::RULES,
@@ -226,6 +230,8 @@ pub struct CountVar {
     pub call: String,
     pub uses: u32,
     pub emptiness_uses: u32,
+    /// A check of the count lets the code go on only when there is no row.
+    pub expects_none: bool,
     pub logging_uses: u32,
     /// The counted frame is cached: the count fills the cache for its other readers.
     pub fills_cache: bool,
@@ -253,12 +259,16 @@ pub struct State {
     pub udf_init_seen: FxHashSet<(TextRange, &'static str)>,
     /// The file's settings timeline (`settings::timeline`, built on first use).
     pub(crate) settings: std::cell::OnceCell<settings::Timeline>,
-    /// STM010: no streaming query of the file has a checkpoint (read on first use).
-    pub(crate) streams_uncheckpointed: std::cell::OnceCell<bool>,
+    /// STM010: what holds for every streaming query of the file (read on first use).
+    pub(crate) query_starts: std::cell::OnceCell<config_stream::QueryStarts>,
+    /// The master the file's session starts with ([`session_master`]), read on first use.
+    pub(crate) session_master: std::cell::OnceCell<session_master::SessionMaster>,
     /// DBX001 / DBX002: what ties the file to a cluster of its own ([`platform`]).
     pub(crate) own_cluster: std::cell::OnceCell<platform::OwnCluster>,
     /// Whether the file measures Spark ([`experiment`]), read on first use.
     pub(crate) experiment: std::cell::OnceCell<experiment::Experiment>,
+    /// ACT004: the loops over pulled rows, decided at the end (one finding per pull).
+    pub(crate) row_loops: Vec<pulls::RowLoop>,
     /// IOD019: the file's writes and those setting their own row cap.
     pub record_caps: io::RecordCapWrites,
 }

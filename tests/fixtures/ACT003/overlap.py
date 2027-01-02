@@ -15,3 +15,9 @@ n = len(df.toPandas())  # expect: ACT003
 total = sum(df.toPandas()["x"])  # expect: ACT003
 pdf = df.toPandas()  # expect: ACT003
 top = max(pdf["x"])
+
+# ACT004 at a loop over the name that holds the frame.
+held = df.toPandas()  # expect: ACT003
+for _, r in held.iterrows():
+    print(r)
+held.to_csv("out.csv")

@@ -278,6 +278,35 @@ fn cross_file_helper_return() {
     assert_eq!(v[0]["code"], "ACT002");
 }
 
+/// What `%run` brings counts when the other notebook is part of the check, also after a fix
+/// has moved the lines.
+#[test]
+fn names_of_a_notebook_that_is_run() {
+    let t = tempfile::tempdir().unwrap();
+    let setup = "# Databricks notebook source\ndef load(name):\n    return spark.table(name)\n";
+    let main = "# Databricks notebook source\n# MAGIC %run ./setup\n\n# COMMAND ----------\n\nrows = load('t').collect()\n";
+    write(t.path(), "nb/setup.py", setup);
+    write(t.path(), "nb/main.py", main);
+    let select = ["--select", "ACT002", "--output-format", "json"];
+    let check = |paths: &[&str]| {
+        let args: Vec<&str> = ["check"]
+            .iter()
+            .chain(paths)
+            .chain(&select)
+            .copied()
+            .collect();
+        stdout(&run(t.path(), &args)).matches("\"ACT002\"").count()
+    };
+    assert_eq!(check(&["nb"]), 1);
+    assert_eq!(check(&["nb/../nb"]), 1);
+    assert_eq!(check(&["nb/main.py", "nb/setup.py"]), 1);
+    assert_eq!(check(&["nb/main.py"]), 0);
+    let fixed = [&["check", "nb", "--unsafe-fixes"], &select[..2]].concat();
+    run(t.path(), &fixed);
+    let text = std::fs::read_to_string(t.path().join("nb/main.py")).unwrap();
+    assert!(text.contains("load('t').limit("), "{text}");
+}
+
 #[test]
 fn fix_writes_files_and_syntax_errors_do_not_abort() {
     let t = tempfile::tempdir().unwrap();

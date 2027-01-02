@@ -203,9 +203,7 @@ impl Experiment {
             let Expr::Name(n) = &d.expression else {
                 return false;
             };
-            let Some(def) = (ch.model.single_binding(n))
-                .and_then(|b| ch.fn_defs.get(&ch.model.binding(b).range.start()))
-            else {
+            let Some(def) = (ch.model.single_binding(n)).and_then(|b| ch.model.def_of(b)) else {
                 return false;
             };
             let Some(given) = def.parameters.iter_non_variadic_params().next() else {

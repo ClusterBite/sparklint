@@ -34,6 +34,7 @@
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::TextRange;
 
+use crate::functions::Function;
 use crate::model::{BindingKind, SemanticModel};
 use crate::values::Hops;
 
@@ -78,8 +79,8 @@ pub struct FnBody<'e> {
     pub plain: bool,
     /// Names assigned in the body (`name = value`), by target range.
     locals: Vec<(&'e str, TextRange)>,
-    /// The parameters a caller fills by position or keyword (no `*args` / `**kwargs`).
-    params: Vec<(&'e str, TextRange)>,
+    /// The parameters the caller fills by position or keyword (no `*args` / `**kwargs`).
+    params: Vec<&'e ast::Parameter>,
 }
 
 /// The ways through a plain body from some point on.
@@ -168,7 +169,7 @@ impl<'e> FnBody<'e> {
         while let Some(at) = self.target(model, e)
             && let Some((name, _)) = self.locals.iter().find(|(_, r)| *r == at)
             && self.locals.iter().filter(|(n, _)| n == name).count() == 1
-            && !self.params.iter().any(|(n, _)| n == name)
+            && !self.params.iter().any(|p| p.name.as_str() == *name)
             && let Some((value, left)) = model.hop_one(e, hops)
         {
             e = value;
@@ -181,7 +182,12 @@ impl<'e> FnBody<'e> {
     /// binding of which is the parameter itself.
     pub fn param<'a: 'e>(&self, model: &SemanticModel<'a>, e: &'e Expr) -> Option<usize> {
         let at = self.target(model, self.follow(model, e))?;
-        self.params.iter().position(|(_, r)| *r == at)
+        self.params.iter().position(|p| p.name.range == at)
+    }
+
+    /// The parameter [`Self::param`] gave the position of.
+    pub fn param_at(&self, i: usize) -> Option<&'e ast::Parameter> {
+        self.params.get(i).copied()
     }
 
     /// Whether `e` is a name the body itself (re)binds.
@@ -313,20 +319,21 @@ impl<'a> SemanticModel<'a> {
     where
         'a: 'e,
     {
-        let params = match f {
-            Func::Def(d) => Some(&*d.parameters),
-            Func::Lambda(l) => l.parameters.as_deref(),
-        }
-        .into_iter()
-        .flat_map(|p| p.iter_non_variadic_params())
-        .map(|p| (p.parameter.name.as_str(), p.parameter.name.range))
-        .collect();
+        self.body_of(&f.into())
+    }
+
+    /// [`Self::fn_body`] of a function some parameters of which are taken: those are no
+    /// parameters of its caller's.
+    pub fn body_of<'e>(&self, function: &Function<'e>) -> FnBody<'e>
+    where
+        'a: 'e,
+    {
         let mut r = Reader {
             returns: Vec::new(),
             locals: Vec::new(),
             plain: true,
         };
-        match f {
+        match function.func {
             Func::Lambda(l) => r.returns.push(Returned {
                 value: Value::Expr(&l.body),
                 tests: Vec::new(),
@@ -345,7 +352,7 @@ impl<'a> SemanticModel<'a> {
             returns: r.returns,
             plain,
             locals: r.locals,
-            params,
+            params: function.params().collect(),
         }
     }
 

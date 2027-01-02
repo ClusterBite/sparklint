@@ -112,13 +112,25 @@ Per module, flow-sensitive-lite, single forward pass per scope with loop re-visi
    loop targets (`for row in df.collect()` → Row; `for c in df.columns` → str).
 6. **Functions**: a summary per function: return type (join of `return` exprs), and
    *parameter usage* evidence (`p.select(...)`, `p.groupBy` ⇒ parameter is a DataFrame,
-   `Likely`). Calls to a summarised function propagate the return type. `df.transform(f)`
+   `Likely`). A parameter that says nothing itself gets the Spark type its calls in this
+   file hand it, also `Likely` (`sparklint_semantic::calls`: `f(d=x)`, `self.f(x)`,
+   `Tools.f(x)`, `Class(x)`; read off the finished first pass; not for a
+   function Spark runs, nor a method behind a decorator). Calls to a summarised function propagate the return type. `df.transform(f)`
    → f's return type (DataFrame by contract). `functools.reduce(DataFrame.unionByName,
    dfs)` → DataFrame.
 7. **Project index (cross-file)**: phase A parses all files in parallel and builds
    summaries keyed by qualified name (`pkg.mod.func`, `pkg.mod.Class.method`); phase B lints
-   with the index available, resolving `from pkg.mod import func`. One level of fixpoint is
-   enough in practice (summaries computed in dependency order where possible, else 2 rounds).
+   with the index available, resolving `from pkg.mod import func`. Phase A runs once, without an
+   index: a type that needs another file stays unknown there. Classes are exported too (what each
+   holds itself and the names of its bases), and the index walks the bases across files. So is the
+   top level of each file: what every name stands for at its end (a definition, another name, a
+   value with its type), its `import *` lines and `__all__`. `sparklint_semantic::elsewhere` is the
+   one module that asks for such a name (`import *`, `%run`, `from file import name`,
+   `module.name`); the index follows it through the files that hand it on. A `%run ./setup` line
+   is a star import that leaves nothing out. `sparklint_linter::percent_run` finds its file among
+   the files of the check, once per project, and such a file has a module name of its own
+   (`RunFiles`), because many projects hold copies of a notebook under one relative path. The star imports of Spark modules are
+   answered by the API model, and no file of the project stands for a library.
 8. **Heuristic fallback** (confidence `Likely`): names matching `df`, `*_df`, `df_*`,
    `sdf`; receivers of unmistakable DataFrame-only methods (`withColumn`, `groupBy`,
    `withColumnRenamed`, `unionByName`, `toPandas`, `createOrReplaceTempView`) are
@@ -248,7 +260,10 @@ pyspark.
   `overlap::PRECEDENCE` lists `(higher, lower)` pairs (ACT009 > ACT002/ACT004, ACT004 >
   ACT002/ACT003, PRF001 > PRF002, PRF008 > PRF009, IOD003 > PRF010). After all rules ran
   for a file, `overlap::resolve` drops a lower finding whose site carries a higher one
-  (before `noqa`, so a suppressed higher finding still wins). With the higher rule
+  (with several sites: when each of them does; before `noqa`, so a suppressed higher
+  finding still wins). Findings about rows on the driver all take the pull calls as their
+  sites, from one place (`rules/pulls.rs`), which also picks the one loop ACT004 reports
+  per pull. With the higher rule
   disabled the lower one fires. The fixture harness's preset pass lints every fixture
   with `ALL` and the default preset and checks exactly this; `<CODE>/overlap.py`
   fixtures hold the cases where `<CODE>` must lose.
@@ -328,8 +343,8 @@ hook on the same `Rule` (CFG008's JDBC reader option, IOD019's writer option).
   metadata is `spec/syntax_error.json`, read by the registry and the docs generator.
 - Every cylint rule (CY001-CY038) has its mapped rule running.
 - Dataflow for the def-use rules: the semantic model records `if`/`match` arms
-  (`branch_path`, `mutually_exclusive`, `max_path_weight`) so counts are per execution
-  path; the linter classifies every load of a DataFrame binding by the chain it heads
+  and `ways.rs` answers on which ways through the function a use still reads a binding
+  (`reads`, `ways_to`, `Ways::heaviest`), so counts are per way; the linter classifies every load of a DataFrame binding by the chain it heads
   (action / derived binding / cache / unpersist / escape, `rules::flow`). PRF006, PRF009
   and PRF022 are computed from those records at the end of the file.
 - Oracle facts: aggregate-only SQL without `GROUP BY`, `DESCRIBE DETAIL` and

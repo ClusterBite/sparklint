@@ -555,7 +555,8 @@ mod tests {
         let parsed = parse_unchecked_source(&file.text, file.py_source_type());
         assert!(parsed.errors().is_empty(), "{body}");
         let module = parsed.syntax();
-        let opts = crate::semantic_options(&file, &settings, None);
+        let opts =
+            crate::semantic_options(&file, &settings, None, &sparklint_semantic::NoSummaries);
         let model = build_model(module, TextSize::of(src.as_str()), opts, &NoSummaries);
         let ch = Checker::new(&file, &model, &settings, module);
         let expr: &Expr = match module.body.last()? {

@@ -95,6 +95,9 @@ pub struct Format {
     pub sink: SinkKind,
     /// What one partition of a frame written to it becomes.
     pub lands: Lands,
+    /// A stream from it can give the same rows again after a restart. `socket` keeps
+    /// nothing, `rate` makes its rows up: a checkpoint cannot bring the place back.
+    pub replays: bool,
 }
 
 /// What one partition of a written frame becomes at a sink ([`Format::lands`],
@@ -142,6 +145,7 @@ const fn fmt(
         costly,
         sink: SinkKind::Stored,
         lands: Lands::Files,
+        replays: true,
     }
 }
 
@@ -171,6 +175,15 @@ const fn bus(name: &'static str) -> Format {
     }
 }
 
+/// A streaming source that keeps nothing to read again (no reader/writer method, never
+/// written to).
+const fn passing(name: &'static str) -> Format {
+    Format {
+        replays: false,
+        ..fmt(name, false, false, SchemaFrom::Source, false)
+    }
+}
+
 /// Every format the linter knows something about.
 pub const FORMATS: &[Format] = &[
     fmt("csv", true, true, SchemaFrom::Sampled, true),
@@ -185,11 +198,14 @@ pub const FORMATS: &[Format] = &[
     sink("console", SinkKind::Debug),
     sink("memory", SinkKind::Debug),
     sink("noop", SinkKind::Benchmark),
+    passing("socket"),
+    passing("rate"),
+    passing("rate-micro-batch"),
 ];
 
 /// The columns of the sources that always have the same ones, by format name. Beside
-/// [`FORMATS`], because `binaryfile` and `rate` have no row there (nothing else is known
-/// about them). What changes the list is [`Chain::fixed_columns`]' business.
+/// [`FORMATS`], because `binaryfile` has no row there (nothing else is known about it).
+/// What changes the list is [`Chain::fixed_columns`]' business.
 const FIXED_COLUMNS: &[(&str, &[&str])] = &[
     (
         "binaryfile",
@@ -327,6 +343,20 @@ pub fn counts_rows(name: &str) -> bool {
 /// counts the lines of a CSV file, and asks a database for rows without columns.
 pub fn counts_unparsed(name: &str) -> bool {
     ["csv", "jdbc"].iter().any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// Whether a format (any case) names a table wherever it is kept: its directory has the
+/// table's own schema and log, so `load("/p")` reads what `spark.table(name)` would.
+pub fn table_format(name: &str) -> bool {
+    ["delta", "iceberg"]
+        .iter()
+        .any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// Whether a stream from a format (any case) can give the same rows again after a
+/// restart ([`Format::replays`]); a format without a row is taken to.
+pub fn replays(name: &str) -> bool {
+    format(name).is_none_or(|f| f.replays)
 }
 
 /// What happens again each time a plan over a costly read ([`costly_format`]) runs:
@@ -541,6 +571,38 @@ pub fn step_format(model: &SemanticModel, class: Ty, m: &str, c: &ast::ExprCall)
     format_arg(class, m, c)
         .and_then(|e| model.const_str(e))
         .map(format_name)
+}
+
+impl SemanticModel<'_> {
+    /// The format of the read `<receiver>.<m>(..)` (`c` its call, `class` the reader's
+    /// type) on each path the reader was built on, the one closest to the read; `None`
+    /// where none is in sight. [`Chain::format`] is the one format of them all.
+    pub(crate) fn read_formats(
+        &self,
+        class: Ty,
+        m: &str,
+        c: &ast::ExprCall,
+        receiver: &Expr,
+    ) -> Vec<Option<String>> {
+        if let Some(f) = step_format(self, class, m, c) {
+            return vec![Some(f)];
+        }
+        let walk = Walk {
+            budget: Budget::Bindings,
+            ..Walk::DEFAULT
+        };
+        let tree = self.chain(receiver, walk, &mut |e| {
+            let (_, recv, _) = method_call(e)?;
+            is_reader(self.ty_of(recv).ty).then_some(recv)
+        });
+        let format = |e| {
+            let (c, _, m) = method_call(e)?;
+            step_format(self, class, m, c)
+        };
+        (tree.paths().iter())
+            .map(|p| p.steps.iter().find_map(|s| format(s.expr)))
+            .collect()
+    }
 }
 
 // ------------------------------------------------------------------- chain reading
@@ -1477,11 +1539,23 @@ mod tests {
             names(|f| f.lands == Lands::Nothing),
             ["console", "memory", "noop"]
         );
+        // (nothing is written to a source that keeps nothing)
         assert!(
             FORMATS
                 .iter()
+                .filter(|f| f.replays)
                 .all(|f| (f.lands == Lands::Files) == f.file_based)
         );
+        assert_eq!(
+            names(|f| !f.replays),
+            ["socket", "rate", "rate-micro-batch"]
+        );
+        assert!(!replays("Rate") && replays("kafka") && replays("delta"));
+        for f in ["socket", "rate", "rate-micro-batch"] {
+            assert_eq!(sink_kind(f), SinkKind::Stored);
+            assert!(format_method(f).is_none() && !file_format(f) && !costly_format(f));
+        }
+        assert!(table_format("Delta") && table_format("iceberg") && !table_format("parquet"));
         assert!(
             FORMATS
                 .iter()

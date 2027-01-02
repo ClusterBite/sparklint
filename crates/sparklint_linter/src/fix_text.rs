@@ -73,7 +73,7 @@ impl<'a> FixText<'a> {
     ///   before a direct import (`col`, `c` for `import col as c`), in import order.
     /// - Session: `spark`, then any other name, bound to a certain `SparkSession`;
     ///   an unbound name counts when it is a notebook global (or a configured
-    ///   known global) of that type.
+    ///   known global) of that type, or a session that an `import *` brings.
     ///
     /// A name "surely refers" when every binding of it in the scope Python resolves
     /// it from at `site` qualifies (at module level outside loops, only bindings
@@ -277,7 +277,10 @@ fn session_name(model: &SemanticModel, site: TextRange) -> Option<String> {
         .into_iter()
         .find(|n| match visible_bindings(model, n, site) {
             Some(bs) => bs.iter().all(|b| is_session(b)),
-            None => global_type(model, n) == Some(Ty::SparkSession),
+            None => match model.star_value(n, site.start()) {
+                Some(t) => t.ty == Ty::SparkSession && t.is_certain(),
+                None => global_type(model, n) == Some(Ty::SparkSession),
+            },
         })
         .map(str::to_string)
 }
@@ -662,6 +665,49 @@ mod tests {
                 *want,
                 "{what:?} in {src:?}"
             );
+        }
+    }
+
+    /// A session that `from tools import *` brings: (notebook, type of `spark` there, name).
+    #[test]
+    fn session_from_a_star_import() {
+        use sparklint_semantic::{
+            Exports, ProjectIndex, SemanticOptions, TopLevel, TopName, TypeInfo, build_model,
+        };
+        let session = TypeInfo::certain(Ty::SparkSession);
+        let guess = TypeInfo::likely(Ty::SparkSession);
+        let cases: &[(bool, Option<TypeInfo>, Option<&str>)] = &[
+            (false, Some(session), Some("spark")),
+            (false, Some(guess), None),
+            (true, Some(TypeInfo::certain(Ty::Dict)), None),
+            // nothing is known of it: the global of the notebook, as without the import
+            (true, None, Some("spark")),
+            (false, None, None),
+        ];
+        for (is_notebook, there, want) in cases {
+            let mut top = TopLevel::default();
+            let value = TopName::Value(there.map(Box::new));
+            top.names.insert("spark".into(), value);
+            let mut index = ProjectIndex::new();
+            index.add_module(
+                "tools",
+                Exports {
+                    top,
+                    ..Exports::default()
+                },
+            );
+            let src = "from tools import *\nSITE\n";
+            let parsed = parse_module(src).unwrap();
+            let opts = SemanticOptions {
+                is_notebook: *is_notebook,
+                ..SemanticOptions::default()
+            };
+            let len = ruff_text_size::TextSize::of(src);
+            let model = build_model(parsed.syntax(), len, opts, &index);
+            let site = TextRange::new(20.into(), 24.into());
+            let ft = FixText::new(src, parsed.tokens()).with_model(&model);
+            let got = ft.name_for(Named::Session, site);
+            assert_eq!(got.as_deref(), *want, "{is_notebook} {there:?}");
         }
     }
 

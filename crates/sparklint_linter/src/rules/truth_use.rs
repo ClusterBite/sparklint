@@ -12,9 +12,12 @@
 //! - `None`: the value itself is used (assigned, passed, returned, the last operand of
 //!   a chain whose value is used, an `assert` message).
 //!
+//! [`required`] (asked as `Checker::required`) says which truth value the code insists
+//! on: `assert x` wants true, `if x: raise ..` wants false.
+//!
 //! Never walk parents for `if` / `while` / `not` / `and` in a rule: ask this.
 
-use ruff_python_ast::{self as ast, Expr, Stmt, UnaryOp};
+use ruff_python_ast::{self as ast, BoolOp, Expr, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Node;
@@ -91,6 +94,43 @@ pub fn truth_use<'a>(
     converted.then_some(TruthUse::Converted)
 }
 
+/// The truth value the expression at `range` has whenever the code goes on after it:
+/// true in `assert x`, false in `if x: raise ..`. `None` when both values pass, also for
+/// one part of a test that another part can satisfy (`assert x or y`). Ancestors as for
+/// [`truth_use`].
+pub fn required<'a>(
+    range: TextRange,
+    ancestors: &mut dyn Iterator<Item = Node<'a>>,
+) -> Option<bool> {
+    let raises = |body: &[Stmt]| matches!(body.last(), Some(Stmt::Raise(_)));
+    match ancestors.next()? {
+        Node::Stmt(Stmt::Assert(s)) if s.test.range() == range => Some(true),
+        Node::Stmt(Stmt::If(s)) => {
+            let (body, rest) = if s.test.range() == range {
+                (&s.body, &s.elif_else_clauses[..])
+            } else {
+                let i = (s.elif_else_clauses.iter())
+                    .position(|c| c.test.as_ref().is_some_and(|t| t.range() == range))?;
+                let (own, rest) = s.elif_else_clauses[i..].split_first()?;
+                (&own.body, rest)
+            };
+            if raises(body) {
+                return Some(false);
+            }
+            (rest.first()).and_then(|c| (c.test.is_none() && raises(&c.body)).then_some(true))
+        }
+        Node::Expr(Expr::BoolOp(b)) => {
+            let whole = required(b.range, ancestors)?;
+            (whole == (b.op == BoolOp::And)).then_some(whole)
+        }
+        Node::Expr(Expr::UnaryOp(u)) if u.op == UnaryOp::Not => {
+            required(u.range, ancestors).map(|whole| !whole)
+        }
+        Node::Expr(Expr::Named(n)) if n.value.range() == range => required(n.range, ancestors),
+        _ => None,
+    }
+}
+
 /// The generators of a comprehension expression.
 fn generators(e: &Expr) -> Option<&[ast::Comprehension]> {
     match e {
@@ -108,8 +148,9 @@ mod tests {
     use ruff_python_ast::visitor::{self, Visitor};
     use ruff_python_parser::parse_module;
 
-    /// The truth use of the (first) expression whose source is `needle`.
-    fn use_of(src: &str, needle: &str) -> Option<TruthUse> {
+    /// The truth use and the required value of the (first) expression whose source is
+    /// `needle`.
+    fn use_of(src: &str, needle: &str) -> (Option<TruthUse>, Option<bool>) {
         struct V<'a, 's> {
             src: &'s str,
             needle: &'s str,
@@ -141,7 +182,8 @@ mod tests {
         };
         v.visit_body(&parsed.syntax().body);
         let (range, ancestors) = v.found.unwrap_or_else(|| panic!("{needle:?} in {src:?}"));
-        truth_use(range, ancestors)
+        let wanted = required(range, &mut ancestors.iter().copied());
+        (truth_use(range, ancestors), wanted)
     }
 
     const T: Option<TruthUse> = Some(TruthUse::Test { named: false });
@@ -182,7 +224,35 @@ mod tests {
             ("if a:\n    x\n", "x", None),
         ];
         for (src, needle, want) in cases {
-            assert_eq!(use_of(src, needle), *want, "{needle:?} in {src:?}");
+            assert_eq!(use_of(src, needle).0, *want, "{needle:?} in {src:?}");
+        }
+    }
+
+    #[test]
+    fn required_values() {
+        let cases: &[(&str, Option<bool>)] = &[
+            ("assert x\n", Some(true)),
+            ("assert not x, 'm'\n", Some(false)),
+            ("assert a and x\n", Some(true)),
+            ("assert a or x\n", None),
+            ("assert not (a or x)\n", Some(false)),
+            ("assert f(x)\n", None),
+            ("assert a, x\n", None),
+            ("if x:\n    log()\n    raise E\n", Some(false)),
+            ("if not x:\n    raise E\n", Some(true)),
+            ("if a or x:\n    raise E\n", Some(false)),
+            ("if a and x:\n    raise E\n", None),
+            ("if (n := x):\n    raise E\n", Some(false)),
+            ("if x:\n    ok()\nelse:\n    raise E\n", Some(true)),
+            ("if x:\n    ok()\nelif a:\n    raise E\n", None),
+            ("if a:\n    ok()\nelif x:\n    raise E\n", Some(false)),
+            ("if a:\n    raise E\nelif x:\n    ok()\n", None),
+            ("if x:\n    ok()\n", None),
+            ("if a:\n    x\n    raise E\n", None),
+            ("while x:\n    raise E\n", None),
+        ];
+        for (src, want) in cases {
+            assert_eq!(use_of(src, "x").1, *want, "{src:?}");
         }
     }
 }
